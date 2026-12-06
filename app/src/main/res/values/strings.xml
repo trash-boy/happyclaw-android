@@ -285,7 +285,7 @@
     <string name="feature_usage_subtitle">Token 消耗、缓存命中率、分模型统计与套餐额度</string>
     <string name="feature_monitor">系统监控</string>
     <string name="feature_monitor_subtitle">服务健康度、活跃会话、容器运行状态与诊断</string>
-    <string name="feature_appearance">主题、字体与液态玻璃</string>
+    <string name="feature_appearance">主题、字体与阅读</string>
     <string name="feature_appearance_subtitle">7 套双态阅读主题、日夜独立配色、代码块与实时画廊</string>
     <string name="feature_voice_input">语音输入与离线模型</string>
     <string name="feature_voice_input_subtitle">服务端 Qwen3-ASR / OpenAI 兼容 / 豆包 2.0 / 端侧按需离线模型</string>
@@ -350,4 +350,23 @@
     <string name="model_provider_default">由中转站决定</string>
     <string name="model_default_connection">默认连接</string>
     <string name="status_cancelled">已取消</string>
+    <string name="time_now">刚刚</string>
+    <string name="time_minutes">%1$d 分钟前</string>
+    <string name="time_hours">%1$d 小时前</string>
+    <string name="time_days">%1$d 天前</string>
+    <string name="steps_label">推理与工具</string>
+    <string name="steps_count">推理与工具 · %1$d 步</string>
+    <string name="step_duration">%1$.1f 秒</string>
+    <string name="copy_code">复制代码</string>
+    <string name="code_copied">已复制</string>
+    <string name="show_password">显示密码</string>
+    <string name="hide_password">隐藏密码</string>
+    <string name="chat_empty">从一个想法开始，交给 HappyClaw。</string>
+    <string name="sessions_empty">暂无会话，创建一个开始吧。</string>
+    <string name="daily_schedule">每天 %1$s</string>
+    <string name="weekday_schedule">工作日 %1$s</string>
+    <string name="queued_count">%1$d 条消息已排队</string>
+    <string name="last_run">上次 · %1$s</string>
+    <string name="loading_state">正在加载</string>
+    <string name="diagnostics_subtitle">连接状态与近期事件，支持复制脱敏日志</string>
 </resources>

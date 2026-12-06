@@ -1,4 +1,5 @@
 plugins {
+    alias(libs.plugins.paparazzi)
     alias(libs.plugins.android.application)
     alias(libs.plugins.kotlin.android)
     alias(libs.plugins.kotlin.compose)
@@ -29,6 +30,8 @@ dependencies {
     implementation(platform(libs.compose.bom))
     implementation(libs.compose.material3)
     implementation(libs.compose.ui)
+    implementation(libs.compose.preview)
+    debugImplementation(libs.compose.tooling)
     implementation(libs.markdown.m3)
     testImplementation(libs.junit)
     testImplementation(libs.coroutines.test)

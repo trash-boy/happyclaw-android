@@ -7,8 +7,7 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.layout.*
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.*
-import androidx.compose.material.icons.automirrored.filled.List
+import androidx.compose.material.icons.rounded.*
 import androidx.compose.material3.*
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.*
@@ -31,11 +30,11 @@ internal fun AppTab.label() = when (this) {
     AppTab.platform -> R.string.platform
 }
 private fun AppTab.icon(): ImageVector = when (this) {
-    AppTab.chat -> Icons.Default.Home
-    AppTab.workspaces -> Icons.AutoMirrored.Filled.List
-    AppTab.agents -> Icons.Default.Person
-    AppTab.automations -> Icons.Default.DateRange
-    AppTab.platform -> Icons.Default.Settings
+    AppTab.chat -> Icons.Rounded.ChatBubbleOutline
+    AppTab.workspaces -> Icons.Rounded.FolderOpen
+    AppTab.agents -> Icons.Rounded.SmartToy
+    AppTab.automations -> Icons.Rounded.Schedule
+    AppTab.platform -> Icons.Rounded.Apps
 }
 
 private fun NavDestination.isPlatform() = hierarchy.any { it.route == AppTab.platform.name }
@@ -56,7 +55,9 @@ internal fun MainShell(model: AppViewModel, state: AppState, appearance: Appeara
     BoxWithConstraints(Modifier.fillMaxSize()) {
         val wide = maxWidth >= 600.dp
         Row(Modifier.fillMaxSize()) {
-            if (wide) NavigationRail {
+            if (wide) NavigationRail(containerColor = MaterialTheme.colorScheme.surfaceContainerLow, header = {
+                BrandMark(Modifier.padding(top = 12.dp, bottom = 24.dp).size(40.dp))
+            }) {
                 AppTab.entries.forEach { item ->
                     NavigationRailItem(selected = item == tab, onClick = { navigate(item) },
                         icon = { Icon(item.icon(), contentDescription = null) }, label = { Text(stringResource(item.label())) })
@@ -117,7 +118,7 @@ private fun TabContent(tab: AppTab, state: AppState, model: AppViewModel, open: 
         if (state.showConnectionRecovery) {
             Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp), horizontalArrangement = Arrangement.SpaceBetween) {
                 Text(stringResource(if (state.wsConnected) R.string.request_failed else R.string.reconnecting))
-                TextButton(onClick = model::reconnect) { Text(stringResource(R.string.retry)) }
+                ActionIcon(Icons.Rounded.Refresh, stringResource(R.string.retry), onClick = model::reconnect)
             }
         }
     }

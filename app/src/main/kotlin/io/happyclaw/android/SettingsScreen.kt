@@ -7,6 +7,9 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
+import io.happyclaw.design.HappyClawSwitch
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
@@ -73,8 +76,8 @@ internal fun AppearanceScreen(preferences: AppearancePreferences, update: (Appea
     val p = preferences
     val isDark = LocalHappyClawTokens.current.isDark
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) {
-        TextButton(onClick = back) { Text(stringResource(R.string.back)) }
-        Text(stringResource(R.string.appearance), style = MaterialTheme.typography.headlineMedium)
+        ActionIcon(Icons.Rounded.ArrowBack, stringResource(R.string.back), onClick = back)
+        Text(stringResource(R.string.appearance), style = MaterialTheme.typography.titleLarge)
         Card(Modifier.fillMaxWidth()) {
             Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 Text(stringResource(R.string.preview_title), color = LocalHappyClawBrandAccent.current, style = MaterialTheme.typography.titleLarge)
@@ -134,7 +137,7 @@ private fun PalettePicker(title: Int, selected: HappyClawColorScheme, dark: Bool
 @Composable
 private fun SettingSwitch(title: String, selected: Boolean, change: (Boolean) -> Unit) {
     Row(Modifier.fillMaxWidth(), verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
-        Text(title, Modifier.weight(1f)); Switch(selected, change)
+        Text(title, Modifier.weight(1f)); HappyClawSwitch(selected, change)
     }
 }
 
@@ -142,8 +145,8 @@ private fun SettingSwitch(title: String, selected: Boolean, change: (Boolean) ->
 internal fun AccountScreen(state: AppState, logout: () -> Unit, scan: () -> Unit, back: () -> Unit) {
     var confirmLogout by remember { mutableStateOf(false) }
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) {
-        TextButton(onClick = back) { Text(stringResource(R.string.back)) }
-        Text(stringResource(R.string.settings), style = MaterialTheme.typography.headlineMedium)
+        ActionIcon(Icons.Rounded.ArrowBack, stringResource(R.string.back), onClick = back)
+        Text(stringResource(R.string.settings), style = MaterialTheme.typography.titleLarge)
         AccountRow(R.string.current_account, state.currentUser?.displayName ?: state.currentUser?.username ?: stringResource(R.string.not_logged_in))
         AccountRow(R.string.role, state.currentUser?.role.orEmpty())
         AccountRow(R.string.server_url, state.serverURL.ifEmpty { stringResource(R.string.not_set) })

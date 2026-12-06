@@ -6,6 +6,10 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.layout.*
 import androidx.compose.material3.*
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.*
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.ui.Alignment
 import androidx.compose.runtime.*
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.Modifier
@@ -68,13 +72,19 @@ class MainActivity : ComponentActivity() {
             val state by model.state.collectAsStateWithLifecycle()
             val appearance by model.appearance.collectAsStateWithLifecycle()
             HappyClawTheme(appearance) {
-                CompositionLocalProvider(LocalChatAppearance provides appearance) {
+                val visualTime by produceState(System.currentTimeMillis()) {
+                    while (true) { kotlinx.coroutines.delay(60_000); value = System.currentTimeMillis() }
+                }
+                CompositionLocalProvider(LocalChatAppearance provides appearance, LocalVisualTime provides visualTime) {
                     Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
                         Column(Modifier.fillMaxSize().safeDrawingPadding()) {
                             state.banner?.let { message ->
-                                Card(Modifier.fillMaxWidth()) {
-                                    Text(message.text(), Modifier.padding(horizontal = 16.dp))
-                                    TextButton(onClick = model::dismissBanner) { Text(androidx.compose.ui.res.stringResource(R.string.dismiss)) }
+                                Surface(Modifier.fillMaxWidth().padding(12.dp), shape = RoundedCornerShape(24.dp), tonalElevation = 3.dp, shadowElevation = 4.dp) {
+                                    Row(Modifier.padding(start = 16.dp), verticalAlignment = Alignment.CenterVertically) {
+                                        Icon(Icons.Rounded.Info, null, tint = MaterialTheme.colorScheme.primary)
+                                        Text(message.text(), Modifier.weight(1f).padding(horizontal = 12.dp), style = MaterialTheme.typography.bodySmall)
+                                        ActionIcon(Icons.Rounded.Close, androidx.compose.ui.res.stringResource(R.string.dismiss), onClick = model::dismissBanner)
+                                    }
                                 }
                             }
                             Box(Modifier.weight(1f)) {

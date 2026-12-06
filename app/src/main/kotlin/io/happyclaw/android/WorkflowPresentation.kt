@@ -27,3 +27,12 @@ internal fun formatAutomationTime(value: String, pattern: String, zone: ZoneId =
     try {
         OffsetDateTime.parse(value).atZoneSameInstant(zone).format(DateTimeFormatter.ofPattern(pattern, Locale.CHINA))
     } catch (_: DateTimeException) { null }
+
+/** Recognize only unambiguous daily/weekday five-field crons; leave others verbatim. */
+internal fun humanSchedule(expression: String?): Pair<String, Boolean>? {
+    val parts = expression?.trim()?.split(Regex("\\s+")) ?: return null
+    if (parts.size != 5 || parts[2] != "*" || parts[3] != "*" || parts[4] !in listOf("*", "1-5")) return null
+    val minute = parts[0].toIntOrNull()?.takeIf { it in 0..59 } ?: return null
+    val hour = parts[1].toIntOrNull()?.takeIf { it in 0..23 } ?: return null
+    return String.format(Locale.ROOT, "%02d:%02d", hour, minute) to (parts[4] == "1-5")
+}

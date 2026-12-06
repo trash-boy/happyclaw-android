@@ -56,6 +56,12 @@ class WorkflowPresentationTest {
         assertNull(formatAutomationTime("", "M月d日 HH:mm"))
     }
 
+    @Test fun humanizesOnlyUnambiguousDailyAndWeekdayCrons() {
+        assertEquals("20:00" to false, humanSchedule("0 20 * * *"))
+        assertEquals("09:05" to true, humanSchedule("5 9 * * 1-5"))
+        for (value in listOf(null, "", "*/5 * * * *", "0 20 * * 0", "0 24 * * *", "60 9 * * *", "0 0 9 * * *")) assertNull(humanSchedule(value))
+    }
+
     @Test fun connectionRecoveryIsHiddenWhenHealthyOrInDemo() {
         for (demo in listOf(false, true)) for (connected in listOf(false, true)) for (failed in listOf(false, true)) {
             val state = AppState(isDemo = demo, wsConnected = connected, refreshFailed = failed)

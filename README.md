@@ -120,3 +120,22 @@ Platform endpoints share the round-4b server capability cache. A 404 displays **
 The polish pass adds lifecycle-aware Flow collection, saved search/form/answer state, stable lazy-list keys, resource-backed UI copy and a terracotta adaptive vector launcher icon. IO and image decoding remain off the main dispatcher; jobs are owned by composition, session or application lifetime.
 
 Known limits: no device/layout/instrumentation validation in this round; live server behavior is covered by fakes and MockWebServer rather than a connected instance. Draft/image persistence and the advanced Web automation policies listed above remain outside this platform round.
+
+
+## Round 7 visual design and JVM snapshots
+
+The UI follows Apple’s floating-control / warm-paper hierarchy using native Material 3 tonal surfaces. Windows at least 840dp wide show a 320dp session pane beside chat; phones retain the session sheet. The composer keeps the entire control surface above the IME. User messages are right-aligned accent bubbles; assistant prose uses the reading canvas, optional serif typography, task disclosures and copyable code blocks. Rounded action icons include descriptions and long-press/hover tooltips. All seven palettes and independent day/night preferences remain available.
+
+`app/src/debug/kotlin/io/happyclaw/android/DesignPreviews.kt` exposes six production-screen previews, each in light/dark and 390dp phone/1100dp tablet sizes. Chat includes a streaming turn, thinking/tool steps, code, context usage and the running composer. The previews use ported offline fixtures and a fixed clock. Production Demo continues to support the same screens and interactions offline; its initial response also includes a code block.
+
+Paparazzi 1.3.5 records 24 JVM screenshots with the existing AGP 8.9.1, Kotlin 2.1.10 and JDK 17 toolchain:
+
+```sh
+./gradlew :app:recordPaparazziDebug
+./gradlew :app:verifyPaparazziDebug
+./gradlew assembleDebug testDebugUnitTest :core:kit:test :core:domain:test lintDebug
+```
+
+Golden PNGs live in `app/src/test/snapshots/images`; the generated review report is `app/build/reports/paparazzi/debug/index.html`. Review intentional visual changes before recording new goldens. Screenshot tests share real screen composables, supply no network service, and require no emulator/device. They supplement local logic tests; they do not validate physical keyboard/IME behavior, Photo Picker or device haptics.
+
+The HappyClaw logo is copied from the MIT-licensed Web `public/icons/icon-192.png`; the copyright and license notice ships in `app/src/main/assets/happyclaw-brand-LICENSE.txt`. References in sibling repositories remain read-only.

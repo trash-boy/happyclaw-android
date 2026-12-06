@@ -31,7 +31,7 @@ object HappyClawFixtures {
             ),
             WorkspaceGroup(
                 jid = "web:ios-redesign",
-                name = "iOS 26 Liquid Glass",
+                name = "Android 暖纸阅读体验",
                 folder = "happyclaw-ios",
                 interactionMode = "assistant",
                 workMode = "host",
@@ -39,8 +39,8 @@ object HappyClawFixtures {
                 isHome = false,
                 isMyHome = false,
                 executionMode = "host",
-                agentProfileName = "iOS 架构师",
-                agentProfileAvatarEmoji = "",
+                agentProfileName = "客户端架构师",
+                agentProfileAvatarEmoji = "✦",
                 lastMessageTime = "2026-12-05T10:45:00Z",
             ),
             WorkspaceGroup(
@@ -68,11 +68,11 @@ object HappyClawFixtures {
                 createdAt = "2026-12-05T08:00:00Z",
                 lastActiveAt = "2026-12-05T11:30:00Z",
                 pinnedAt = "2026-12-05T08:01:00Z",
-                lastMessagePreview = "已完成 4 层 SwiftPM 架构与 15 个功能模块映射",
+                lastMessagePreview = "已完成 4 层 Kotlin 架构与 15 个功能模块映射",
             ),
             SessionInfo(
                 id = "sess-design",
-                name = "Liquid Glass 视觉验收",
+                name = "暖纸与悬浮控件视觉验收",
                 kind = "conversation",
                 status = "running",
                 createdAt = "2026-12-05T09:20:00Z",
@@ -98,14 +98,20 @@ object HappyClawFixtures {
                 senderName = "HappyClaw",
                 content =
                     """
-            已完成全站能力盘点，当前 iOS 客户端已与 HappyClaw Web 实现 **1:1 能力映射**：
+            已完成全站能力盘点，当前 Android 客户端已与 HappyClaw Web 实现 **1:1 能力映射**：
 
             - **核心工作流**：流式对话、工作区与多会话隔离、AgentProfile 智能体、自动化定时任务
             - **知识与任务**：工作区持久记忆（事实/决策/经验/待办）、跨会话工作项队列
             - **扩展能力**：Skills 技能库、MCP 服务器、插件市场、IM 多渠道挂载
             - **可观测性**：Token 用量与计费统计、系统健康监控与容器运行状态
 
-            你可以在底部液态玻璃导航栏直接切换核心页，或进入「平台」中心一键管理全部模块。
+            依赖方向保持清晰，业务逻辑可独立测试：
+
+            ```kotlin
+            implementation(project(":core:domain"))
+            ```
+
+            你可以在导航栏直接切换核心页，或进入「平台」中心管理全部模块。
             """
                         .trimIndent(),
                 timestamp = "2026-12-05T11:29:00Z",
@@ -147,10 +153,10 @@ object HappyClawFixtures {
             ),
             AgentProfile(
                 id = "agent-ios-architect",
-                name = "iOS 架构师",
-                avatarEmoji = "",
+                name = "客户端架构师",
+                avatarEmoji = "✦",
                 avatarColor = "#0D9488",
-                identityPrompt = "专注 Apple 平台 Swift 6、SwiftUI 与 iOS 26 Liquid Glass 体验的客户端架构师。",
+                identityPrompt = "专注 Apple 平台 Swift 6、SwiftUI 与 Android 暖纸阅读体验 体验的客户端架构师。",
                 soulPrompt = "崇尚简洁分层、严格并发安全与原生质感。",
                 agentsPrompt = "先对齐设计 Token 与 SwiftPM 边界，再实现可测业务模块并跑通 CI。",
                 toolsPrompt = "XcodeGen、SwiftPM、GitHub Actions CI。",
@@ -188,7 +194,7 @@ object HappyClawFixtures {
                         timezone = "Asia/Shanghai",
                     ),
                 silentWhenIdle = true,
-                nextRunAt = "明天 09:00",
+                nextRunAt = "2026-12-06T01:00:00Z",
                 lastRunAt = "今天 09:00",
                 lastRunStatus = "succeeded",
             ),
@@ -199,7 +205,7 @@ object HappyClawFixtures {
                 status = "active",
                 schedule = AutomationSchedule(kind = "interval", intervalMs = 1_800_000),
                 silentWhenIdle = true,
-                nextRunAt = "24 分钟后",
+                nextRunAt = "2026-12-05T12:00:00Z",
                 lastRunAt = "6 分钟前",
                 lastRunStatus = "succeeded",
             ),
@@ -215,7 +221,7 @@ object HappyClawFixtures {
                         timezone = "Asia/Shanghai",
                     ),
                 silentWhenIdle = false,
-                nextRunAt = "已暂停",
+                nextRunAt = null,
                 lastRunAt = "上周日 20:00",
                 lastRunStatus = "succeeded",
             ),
@@ -226,7 +232,7 @@ object HappyClawFixtures {
                 id = "wi-1",
                 title = "审批 iOS TestFlight 1.2 构建发布",
                 status = "waiting_human",
-                workspaceName = "iOS 26 Liquid Glass",
+                workspaceName = "Android 暖纸阅读体验",
                 summary = "CI 已通过全部单元测试与 Swift 6 严格并发编译，等待确认上传外部测试组。",
                 updatedAt = "10 分钟前",
             ),

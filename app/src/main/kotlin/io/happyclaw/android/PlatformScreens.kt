@@ -1,6 +1,14 @@
 package io.happyclaw.android
 
 import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.GridItemSpan
+import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.*
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.Alignment
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.*
@@ -8,6 +16,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
+import io.happyclaw.design.HappyClawSwitch
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Modifier
@@ -22,33 +31,77 @@ import io.happyclaw.kit.*
 internal fun PlatformHub(state: AppState, store: PlatformStore, open: (String) -> Unit) {
     var query by rememberSaveable { mutableStateOf("") }
     LaunchedEffect(state.data.selectedWorkspaceJid) { store.overview(); store.inbox() }
-    LazyColumn(Modifier.fillMaxSize().padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-        item { Text(stringResource(R.string.platform_hub), style = MaterialTheme.typography.headlineLarge) }
-        item { OutlinedTextField(query, { query = it }, label = { Text(stringResource(R.string.platform_search)) }, modifier = Modifier.fillMaxWidth()) }
-        item { TextButton(onClick = { store.overview(true); store.inbox(true) }) { Text(stringResource(R.string.platform_refresh)) } }
-        item { OutlinedCard(onClick = { open("inbox") }, Modifier.fillMaxWidth()) { Text(stringResource(R.string.platform_inbox) + " · " + state.inboxItems().count { it.kind != InboxKind.running }, Modifier.padding(16.dp)) } }
-        if (query.isBlank()) item { OutlinedCard(onClick = { open(PlatformDestination.settings.name) }, Modifier.fillMaxWidth()) { Column(Modifier.padding(16.dp)) {
-            Text(state.currentUser?.displayName ?: state.currentUser?.username.orEmpty(), style = MaterialTheme.typography.titleMedium)
-            Text(if (state.isDemo) stringResource(R.string.demo_mode) else state.serverURL)
-        } } }
+    PlatformHubContent(state, query, { query = it }, { store.overview(true); store.inbox(true) }, open)
+}
+
+@Composable
+internal fun PlatformHubContent(state: AppState, query: String, search: (String) -> Unit, refresh: () -> Unit, open: (String) -> Unit) {
+    val diagnosticsTitle = stringResource(R.string.platform_diagnostics)
+    Box(Modifier.fillMaxSize()) {
+    LazyVerticalGrid(columns = GridCells.Fixed(if (androidx.compose.ui.platform.LocalConfiguration.current.screenWidthDp >= 840) 2 else 1), modifier = Modifier.fillMaxSize(),
+        contentPadding = PaddingValues(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+        item(span = { GridItemSpan(maxLineSpan) }) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(stringResource(R.string.platform_hub), Modifier.weight(1f), style = MaterialTheme.typography.titleLarge)
+                ActionIcon(Icons.Rounded.Refresh, stringResource(R.string.platform_refresh), onClick = refresh)
+            }
+        }
+        item(span = { GridItemSpan(maxLineSpan) }) { SearchField(query, search, stringResource(R.string.platform_search)) }
+        item(span = { GridItemSpan(maxLineSpan) }) {
+            HubTile(Icons.Rounded.Inbox, stringResource(R.string.platform_inbox), state.currentUser?.displayName ?: stringResource(R.string.app_name), state.inboxItems().count { it.kind != InboxKind.running }.toString()) { open("inbox") }
+        }
+        if (state.platform.busy.isNotEmpty()) item(span = { GridItemSpan(maxLineSpan) }) { LoadingSkeleton() }
         FeatureCategory.entries.filter { it != FeatureCategory.coreWorkflow }.forEach { category ->
             val entries = FeatureRegistry.features(category).filter { it.platformDestination != PlatformDestination.voiceInput && (query.isBlank() || it.title.contains(query, true) || it.subtitle.contains(query, true) || it.webRoute.contains(query, true)) }
-            if (entries.isNotEmpty()) item(key = "category:${category.name}") { Text(stringResource(when (category) {
-                FeatureCategory.knowledgeAndTasks -> R.string.platform_category_knowledge
-                FeatureCategory.capabilities -> R.string.platform_category_capabilities
-                FeatureCategory.observability -> R.string.platform_category_observability
-                else -> R.string.platform_category_personalization
-            }), style = MaterialTheme.typography.titleMedium) }
-            items(entries, key = { it.id }) { descriptor -> OutlinedCard(onClick = { open(descriptor.platformDestination!!.name) }, Modifier.fillMaxWidth()) {
-                Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    Row { Text(stringResource(descriptor.titleResource()), Modifier.weight(1f), style = MaterialTheme.typography.titleMedium); Text(platformBadge(descriptor.platformDestination!!, state)) }
-                    Text(stringResource(descriptor.subtitleResource()), style = MaterialTheme.typography.bodySmall)
-                    if (descriptor.platformDestination!!.capability() in state.workflow.unsupported) Text(stringResource(R.string.server_unsupported))
-                }
-            } }
+            if (entries.isNotEmpty()) item(key = "category:${category.name}", span = { GridItemSpan(maxLineSpan) }) {
+                Text(stringResource(when (category) {
+                    FeatureCategory.knowledgeAndTasks -> R.string.platform_category_knowledge
+                    FeatureCategory.capabilities -> R.string.platform_category_capabilities
+                    FeatureCategory.observability -> R.string.platform_category_observability
+                    else -> R.string.platform_category_personalization
+                }), Modifier.padding(top = 12.dp, bottom = 4.dp), style = MaterialTheme.typography.titleSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+            items(entries, key = { it.id }) { descriptor ->
+                val destination = descriptor.platformDestination!!
+                HubTile(destination.icon(), stringResource(descriptor.titleResource()), stringResource(descriptor.subtitleResource()), platformBadge(destination, state)) { open(destination.name) }
+            }
+            if (category == FeatureCategory.observability && (query.isBlank() || diagnosticsTitle.contains(query, true))) item(key = "diagnostics") {
+                HubTile(Icons.Rounded.BugReport, diagnosticsTitle, stringResource(R.string.diagnostics_subtitle), "") { open(PlatformDestination.monitor.name) }
+            }
         }
-        items(state.platform.errors.keys.sorted(), key = { "error:$it" }) { key -> Text(state.platform.errors.getValue(key).text(), color = MaterialTheme.colorScheme.error) }
+        items(state.platform.errors.keys.sorted(), key = { "error:$it" }, span = { GridItemSpan(maxLineSpan) }) { key -> Text(state.platform.errors.getValue(key).text(), color = MaterialTheme.colorScheme.error) }
     }
+    }
+}
+
+@Composable
+private fun HubTile(icon: ImageVector, title: String, subtitle: String, badge: String, open: () -> Unit) {
+    Card(onClick = open, colors = CardDefaults.cardColors(containerColor = io.happyclaw.design.LocalHappyClawTokens.current.elevated)) {
+        Row(Modifier.fillMaxWidth().padding(16.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+            Surface(shape = androidx.compose.foundation.shape.RoundedCornerShape(12.dp), color = MaterialTheme.colorScheme.primaryContainer) { Icon(icon, null, Modifier.padding(10.dp).size(22.dp), tint = MaterialTheme.colorScheme.primary) }
+            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Text(title, style = MaterialTheme.typography.titleSmall)
+                Text(subtitle, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 2, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis)
+            }
+            if (badge.isNotBlank()) Badge(containerColor = MaterialTheme.colorScheme.surfaceContainer, contentColor = MaterialTheme.colorScheme.onSurfaceVariant) { Text(badge) }
+            Icon(Icons.Rounded.ChevronRight, null, Modifier.size(18.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+    }
+}
+
+private fun PlatformDestination.icon(): ImageVector = when (this) {
+    PlatformDestination.memory -> Icons.Rounded.Psychology
+    PlatformDestination.workItems -> Icons.Rounded.TaskAlt
+    PlatformDestination.skills -> Icons.Rounded.AutoAwesome
+    PlatformDestination.mcpServers -> Icons.Rounded.Hub
+    PlatformDestination.plugins -> Icons.Rounded.Extension
+    PlatformDestination.channels -> Icons.Rounded.Forum
+    PlatformDestination.usage -> Icons.Rounded.BarChart
+    PlatformDestination.monitor -> Icons.Rounded.MonitorHeart
+    PlatformDestination.webParityRegistry -> Icons.Rounded.AccountTree
+    PlatformDestination.appearance -> Icons.Rounded.Palette
+    PlatformDestination.settings -> Icons.Rounded.Settings
+    else -> Icons.Rounded.BugReport
 }
 
 @Composable
@@ -97,11 +150,11 @@ internal fun PlatformPage(destination: PlatformDestination?, inbox: Boolean, sta
     }
     val cap = destination?.capability()
     Column(Modifier.fillMaxSize().padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        Row { TextButton(onClick = back) { Text(stringResource(R.string.back)) }; Spacer(Modifier.weight(1f)); TextButton(onClick = { if (inbox) store.inbox(true) else destination?.let { store.load(it, true) } }) { Text(stringResource(R.string.platform_refresh)) } }
-        Text(stringResource(if (inbox) R.string.platform_inbox else FeatureRegistry.descriptor(destination!!)!!.titleResource()), style = MaterialTheme.typography.headlineMedium)
+        Row { ActionIcon(Icons.Rounded.ArrowBack, stringResource(R.string.back), onClick = back); Spacer(Modifier.weight(1f)); ActionIcon(Icons.Rounded.Refresh, stringResource(R.string.platform_refresh)) { if (inbox) store.inbox(true) else destination?.let { store.load(it, true) } } }
+        Text(stringResource(if (inbox) R.string.platform_inbox else FeatureRegistry.descriptor(destination!!)!!.titleResource()), style = MaterialTheme.typography.titleLarge)
         DomainMessages(state, cap?.name ?: "workItems", "inbox")
         if (cap in state.workflow.unsupported) { Text(stringResource(R.string.server_unsupported)); if (destination != PlatformDestination.monitor && destination != PlatformDestination.usage) return@Column }
-        if (cap?.name in state.platform.busy || "memory" in state.platform.busy) LinearProgressIndicator(Modifier.fillMaxWidth())
+        if (cap?.name in state.platform.busy || "memory" in state.platform.busy) LoadingSkeleton()
         when (destination) {
             PlatformDestination.usage -> UsagePage(state)
             PlatformDestination.monitor -> MonitorPage(state)
@@ -122,7 +175,7 @@ internal fun PlatformPage(destination: PlatformDestination?, inbox: Boolean, sta
                     when (destination) {
                         PlatformDestination.memory -> {
                             val values = state.platform.memories.filter { (selectedKind == null || it.kind.name == selectedKind) && (it.title.contains(query, true) || it.content.contains(query, true)) }
-                            if (values.isEmpty()) item { Text(stringResource(R.string.platform_empty)) }
+                            if (values.isEmpty()) item { EmptyState(destination?.icon() ?: Icons.Rounded.Inbox, stringResource(R.string.platform_empty), stringResource(R.string.platform_refresh), { destination?.let { store.load(it, true) } }) }
                             items(values, key = { it.id }) { item -> OutlinedCard(onClick = { detail = item.id }, Modifier.fillMaxWidth()) { Column(Modifier.padding(12.dp)) {
                                 Text(stringResource(item.kind.label()), style = MaterialTheme.typography.labelMedium); Text(item.title, style = MaterialTheme.typography.titleMedium); Text(item.content, maxLines = 4)
                                 TextButton(onClick = { forget = item.id }) { Text(stringResource(R.string.memory_forget)) }
@@ -130,25 +183,25 @@ internal fun PlatformPage(destination: PlatformDestination?, inbox: Boolean, sta
                         }
                         PlatformDestination.skills -> {
                             val values = state.workflow.skills.filter { it.name.contains(query, true) || it.description.orEmpty().contains(query, true) }
-                            if (values.isEmpty()) item { Text(stringResource(R.string.platform_empty)) }
+                            if (values.isEmpty()) item { EmptyState(destination?.icon() ?: Icons.Rounded.Inbox, stringResource(R.string.platform_empty), stringResource(R.string.platform_refresh), { destination?.let { store.load(it, true) } }) }
                             if (ServerCapability.skillToggle in state.workflow.unsupported) item { Text(stringResource(R.string.server_unsupported)) }
                             items(values, key = { it.id }) { item -> ToggleCard(item.name, listOfNotNull(item.source, item.description).joinToString("\n"), item.enabled, "skill:${item.id}" !in state.platform.busy && ServerCapability.skillToggle !in state.workflow.unsupported, { store.toggle(item) }); DomainMessages(state, "skill:${item.id}") }
                         }
                         PlatformDestination.mcpServers -> {
                             val values = state.platform.mcp.filter { it.name.contains(query, true) }
-                            if (values.isEmpty()) item { Text(stringResource(R.string.platform_empty)) }
+                            if (values.isEmpty()) item { EmptyState(destination?.icon() ?: Icons.Rounded.Inbox, stringResource(R.string.platform_empty), stringResource(R.string.platform_refresh), { destination?.let { store.load(it, true) } }) }
                             if (ServerCapability.mcpToggle in state.workflow.unsupported) item { Text(stringResource(R.string.server_unsupported)) }
                             items(values, key = { it.id }) { item -> ToggleCard(item.name, listOfNotNull(item.transport, item.status, item.toolCount?.let { stringResource(R.string.platform_tools, it) }).joinToString(" · "), item.enabled, "mcp:${item.id}" !in state.platform.busy && ServerCapability.mcpToggle !in state.workflow.unsupported, { store.toggle(item) }); DomainMessages(state, "mcp:${item.id}") }
                         }
                         PlatformDestination.plugins -> {
                             val values = state.platform.plugins.filter { it.name.contains(query, true) || it.description.orEmpty().contains(query, true) }
-                            if (values.isEmpty()) item { Text(stringResource(R.string.platform_empty)) }
+                            if (values.isEmpty()) item { EmptyState(destination?.icon() ?: Icons.Rounded.Inbox, stringResource(R.string.platform_empty), stringResource(R.string.platform_refresh), { destination?.let { store.load(it, true) } }) }
                             items(values, key = { it.id }) { item -> ToggleCard(item.name, listOfNotNull(item.marketplace, item.description).joinToString("\n"), item.enabled, "plugin:${item.id}" !in state.platform.busy && ServerCapability.pluginToggle !in state.workflow.unsupported, { store.toggle(item) }); DomainMessages(state, "plugin:${item.id}") }
                             if (ServerCapability.pluginToggle in state.workflow.unsupported) item { Text(stringResource(R.string.server_unsupported)) }
                         }
                         PlatformDestination.channels -> {
                             val values = state.platform.channels.filter { it.name.contains(query, true) || it.provider.contains(query, true) }
-                            if (values.isEmpty()) item { Text(stringResource(R.string.platform_empty)) }
+                            if (values.isEmpty()) item { EmptyState(destination?.icon() ?: Icons.Rounded.Inbox, stringResource(R.string.platform_empty), stringResource(R.string.platform_refresh), { destination?.let { store.load(it, true) } }) }
                             items(values, key = { it.id }) { item -> InfoCard(item.name, stringResource(R.string.platform_channel, item.provider, item.status, item.pairedCount) + "\n" + stringResource(if (item.enabled) R.string.platform_enabled else R.string.platform_disabled)) }
                         }
                         else -> {
@@ -164,7 +217,7 @@ internal fun PlatformPage(destination: PlatformDestination?, inbox: Boolean, sta
                                 }, Modifier.fillMaxWidth()) { Column(Modifier.padding(12.dp)) { Text(pendingItem.title ?: stringResource(R.string.platform_pending_running), style = MaterialTheme.typography.titleMedium); Text(pendingItem.subtitle) } } }
                             } else {
                             val values = state.workflow.workItems.filter { (!inbox || !it.isEnded) && (it.title.contains(query, true) || it.summary.orEmpty().contains(query, true) || it.workspaceName.orEmpty().contains(query, true)) }
-                            if (values.isEmpty()) item { Text(stringResource(R.string.platform_empty)) }
+                            if (values.isEmpty()) item { EmptyState(destination?.icon() ?: Icons.Rounded.Inbox, stringResource(R.string.platform_empty), stringResource(R.string.platform_refresh), { destination?.let { store.load(it, true) } }) }
                             items(values, key = { it.id }) { item -> OutlinedCard(onClick = { store.workItem(item); detail = item.id }, Modifier.fillMaxWidth()) { Column(Modifier.padding(12.dp)) { Text(item.title, style = MaterialTheme.typography.titleMedium); Text(workStage(item)); Text(item.attention ?: item.summary.orEmpty()); Text(item.workspaceName.orEmpty()) } } }
                             }
                         }
@@ -185,7 +238,7 @@ private fun DomainMessages(state: AppState, vararg keys: String) { keys.distinct
 private fun InfoCard(title: String, text: String) { OutlinedCard(Modifier.fillMaxWidth()) { Column(Modifier.padding(12.dp)) { Text(title, style = MaterialTheme.typography.titleMedium); Text(text) } } }
 @Composable
 private fun ToggleCard(title: String, text: String, checked: Boolean, enabled: Boolean, toggle: () -> Unit) {
-    OutlinedCard(Modifier.fillMaxWidth()) { Row(Modifier.padding(12.dp)) { Column(Modifier.weight(1f)) { Text(title, style = MaterialTheme.typography.titleMedium); Text(text, style = MaterialTheme.typography.bodySmall) }; Switch(checked, { toggle() }, enabled = enabled) } }
+    OutlinedCard(Modifier.fillMaxWidth()) { Row(Modifier.padding(12.dp)) { Column(Modifier.weight(1f)) { Text(title, style = MaterialTheme.typography.titleMedium); Text(text, style = MaterialTheme.typography.bodySmall) }; HappyClawSwitch(checked, { toggle() }, enabled = enabled) } }
 }
 @Composable
 private fun ConfirmAction(title: Int, message: Int, dismiss: () -> Unit, confirm: () -> Unit) {
@@ -229,7 +282,7 @@ private fun MemoryDetail(original: WorkspaceMemoryItem, ws: String?, state: AppS
     LaunchedEffect(item.id, ws) { ws?.let { store.memoryDetails(item, it); store.versions(item, it) } }
     val page = state.platform.versions[item.id]
     LazyColumn(Modifier.fillMaxSize().padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-        item { TextButton(onClick = back) { Text(stringResource(R.string.back)) }; Text(stringResource(R.string.memory_detail), style = MaterialTheme.typography.headlineMedium) }
+        item { TextButton(onClick = back) { Text(stringResource(R.string.back)) }; Text(stringResource(R.string.memory_detail), style = MaterialTheme.typography.titleLarge) }
         item { DomainMessages(state, "memoryDetail:${item.id}", "versions:${item.id}", "memoryAction") }
         if (ServerCapability.memoryDetails in state.workflow.unsupported) item { Text(stringResource(R.string.server_unsupported)) }
         item { Text(stringResource(R.string.memory_revision, item.revision, item.title), style = MaterialTheme.typography.titleMedium); SelectionContainer { Text(item.content) } }
@@ -251,7 +304,7 @@ private fun WorkDetail(original: WorkItem, state: AppState, store: PlatformStore
     LaunchedEffect(item.id) { store.workItem(item) }
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
         TextButton(onClick = back) { Text(stringResource(R.string.back)) }
-        Text(item.title, style = MaterialTheme.typography.headlineMedium)
+        Text(item.title, style = MaterialTheme.typography.titleLarge)
         DomainMessages(state, "workItem:${item.id}")
         if (ServerCapability.workItemDetails in state.workflow.unsupported) Text(stringResource(R.string.server_unsupported))
         Text(workStage(item)); item.workspaceName?.let { Text(it) }
@@ -334,7 +387,7 @@ private fun AutomationRunsPage(id: String, state: AppState, store: PlatformStore
     var cancel by rememberSaveable { mutableStateOf<String?>(null) }
     LaunchedEffect(id) { store.runs(id) }
     LazyColumn(Modifier.fillMaxSize().padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-        item { TextButton(onClick = back) { Text(stringResource(R.string.back)) }; Text(state.data.automations.firstOrNull { it.id == id }?.name ?: stringResource(R.string.platform_runs), style = MaterialTheme.typography.headlineMedium) }
+        item { TextButton(onClick = back) { Text(stringResource(R.string.back)) }; Text(state.data.automations.firstOrNull { it.id == id }?.name ?: stringResource(R.string.platform_runs), style = MaterialTheme.typography.titleLarge) }
         item { DomainMessages(state, "runs:$id", "runAction:$id") }
         if (ServerCapability.automationRuns in state.workflow.unsupported || ServerCapability.automationRunActions in state.workflow.unsupported) item { Text(stringResource(R.string.server_unsupported)) }
         item { TextButton(onClick = { store.runs(id) }) { Text(stringResource(R.string.platform_refresh)) }; TextButton(onClick = { store.markRunsRead(id) }, enabled = "runAction:$id" !in state.platform.busy && ServerCapability.automationRunActions !in state.workflow.unsupported) { Text(stringResource(R.string.platform_runs_read)) } }

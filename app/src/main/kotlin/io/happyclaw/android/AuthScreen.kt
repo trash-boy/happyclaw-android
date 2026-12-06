@@ -1,6 +1,10 @@
 package io.happyclaw.android
 
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.*
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.text.KeyboardActions
@@ -16,7 +20,6 @@ import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.input.*
 import androidx.compose.ui.unit.dp
-import io.happyclaw.design.LocalHappyClawBrandAccent
 import io.happyclaw.domain.AppearancePreferences
 
 @Composable
@@ -24,6 +27,12 @@ internal fun AppMessage.text(): String = if (detail == null) stringResource(reso
 
 @Composable
 internal fun ServerLoginScreen(model: AppViewModel, state: AppState, appearance: AppearancePreferences, scan: () -> Unit, openAppearance: () -> Unit) {
+    LoginContent(state, scan, openAppearance, model::signIn, model::verify, model::cancelTwoFactor, model::enterDemo)
+}
+
+@Composable
+internal fun LoginContent(state: AppState, scan: () -> Unit, openAppearance: () -> Unit,
+    signIn: (String, String, String) -> Unit, verify: (String) -> Unit, cancelTwoFactor: () -> Unit, enterDemo: () -> Unit) {
     var server by rememberSaveable { mutableStateOf(state.serverURL) }
     var username by rememberSaveable { mutableStateOf("") }
     // Secrets intentionally stay out of saved instance state and disk snapshots.
@@ -36,47 +45,54 @@ internal fun ServerLoginScreen(model: AppViewModel, state: AppState, appearance:
     val keyboard = LocalSoftwareKeyboardController.current
     val canSignIn = !busy && server.isNotBlank() && username.isNotBlank() && password.isNotEmpty()
     val submit = {
-        if (canSignIn) { keyboard?.hide(); model.signIn(server, username, password) }
+        if (canSignIn) { keyboard?.hide(); signIn(server, username, password) }
     }
     LaunchedEffect(state.serverURL) { if (server.isBlank()) server = state.serverURL }
-    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).imePadding().padding(24.dp),
-        horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(16.dp)) {
-        Text(stringResource(R.string.app_name), style = MaterialTheme.typography.headlineLarge, color = LocalHappyClawBrandAccent.current)
-        Text(stringResource(R.string.tagline), style = MaterialTheme.typography.bodyMedium)
-        Column(Modifier.widthIn(max = 480.dp).fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+    var passwordVisible by remember { mutableStateOf(false) }
+    Box(Modifier.fillMaxSize().imePadding()) {
+        Box(Modifier.align(Alignment.TopEnd).padding(12.dp)) {
+            ActionIcon(Icons.Rounded.Palette, stringResource(R.string.appearance), onClick = openAppearance)
+        }
+        Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = 24.dp, vertical = 64.dp),
+            horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.Center) {
+        PaperCard(Modifier.widthIn(max = 440.dp).fillMaxWidth()) {
+            Column(Modifier.fillMaxWidth().padding(vertical = 8.dp), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                BrandMark(Modifier.size(64.dp))
+                Text(stringResource(R.string.app_name), style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold)
+                Text(stringResource(R.string.tagline), style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
             if (state.mfaChallenge == null) {
                 OutlinedTextField(server, { server = it }, Modifier.fillMaxWidth(), enabled = !busy,
-                    label = { Text(stringResource(R.string.server_url)) }, singleLine = true,
+                    label = { Text(stringResource(R.string.server_url)) }, leadingIcon = { Icon(Icons.Rounded.Link, null) }, shape = RoundedCornerShape(12.dp), singleLine = true,
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri, autoCorrectEnabled = false, imeAction = ImeAction.Next),
                     keyboardActions = KeyboardActions(onNext = { usernameFocus.requestFocus() }))
                 OutlinedTextField(username, { username = it }, Modifier.fillMaxWidth().focusRequester(usernameFocus), enabled = !busy,
-                    label = { Text(stringResource(R.string.username)) }, singleLine = true,
+                    label = { Text(stringResource(R.string.username)) }, leadingIcon = { Icon(Icons.Rounded.PersonOutline, null) }, shape = RoundedCornerShape(12.dp), singleLine = true,
                     keyboardOptions = KeyboardOptions(autoCorrectEnabled = false, imeAction = ImeAction.Next),
                     keyboardActions = KeyboardActions(onNext = { passwordFocus.requestFocus() }))
                 OutlinedTextField(password, { password = it }, Modifier.fillMaxWidth().focusRequester(passwordFocus), enabled = !busy,
-                    label = { Text(stringResource(R.string.password)) }, singleLine = true,
-                    visualTransformation = PasswordVisualTransformation(), keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, imeAction = ImeAction.Done),
+                    label = { Text(stringResource(R.string.password)) }, leadingIcon = { Icon(Icons.Rounded.Lock, null) }, shape = RoundedCornerShape(12.dp), singleLine = true,
+                    trailingIcon = { ActionIcon(if (passwordVisible) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility, stringResource(if (passwordVisible) R.string.hide_password else R.string.show_password)) { passwordVisible = !passwordVisible } },
+                    visualTransformation = if (passwordVisible) VisualTransformation.None else PasswordVisualTransformation(), keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, imeAction = ImeAction.Done),
                     keyboardActions = KeyboardActions(onDone = { submit() }))
-                Button(onClick = submit, Modifier.fillMaxWidth(), enabled = canSignIn) { Text(stringResource(R.string.login)) }
-                OutlinedButton(onClick = scan, Modifier.fillMaxWidth(), enabled = !busy) { Text(stringResource(R.string.scan_pair)) }
+                Button(onClick = submit, Modifier.fillMaxWidth().height(48.dp), enabled = canSignIn) { Text(stringResource(R.string.login)) }
+                OutlinedButton(onClick = scan, Modifier.fillMaxWidth(), enabled = !busy) { Icon(Icons.Rounded.QrCodeScanner, null, Modifier.size(18.dp)); Spacer(Modifier.width(8.dp)); Text(stringResource(R.string.scan_pair)) }
             } else {
                 Text(stringResource(R.string.two_factor), style = MaterialTheme.typography.titleLarge)
                 Text(stringResource(R.string.two_factor_hint))
                 OutlinedTextField(code, { code = it }, Modifier.fillMaxWidth(), enabled = !busy,
                     label = { Text(stringResource(R.string.two_factor_code)) }, singleLine = true,
                     keyboardOptions = KeyboardOptions(autoCorrectEnabled = false), visualTransformation = PasswordVisualTransformation())
-                Button(onClick = { model.verify(code); code = "" }, Modifier.fillMaxWidth(), enabled = !busy && code.isNotBlank()) { Text(stringResource(R.string.verify)) }
-                TextButton(onClick = model::cancelTwoFactor, enabled = !busy) { Text(stringResource(R.string.back_to_login)) }
+                Button(onClick = { verify(code); code = "" }, Modifier.fillMaxWidth(), enabled = !busy && code.isNotBlank()) { Text(stringResource(R.string.verify)) }
+                TextButton(onClick = cancelTwoFactor, enabled = !busy) { Text(stringResource(R.string.back_to_login)) }
             }
             if (busy) {
                 LinearProgressIndicator(Modifier.fillMaxWidth())
                 Text(stringResource(R.string.connecting))
             }
             state.authError?.let { Text(it.text(), color = MaterialTheme.colorScheme.error) }
-            ChoicePicker(stringResource(R.string.theme), appearance.colorScheme, io.happyclaw.domain.HappyClawColorScheme.entries,
-                { stringResource(it.label()) }) { chosen -> model.updateAppearance(appearance.copy(colorScheme = chosen, lightColorScheme = chosen, darkColorScheme = chosen)) }
-            TextButton(onClick = openAppearance) { Text(stringResource(R.string.appearance)) }
-            Button(onClick = model::enterDemo, Modifier.fillMaxWidth()) { Text(stringResource(R.string.demo)) }
+            TextButton(onClick = enterDemo, Modifier.fillMaxWidth()) { Text(stringResource(R.string.demo)) }
+        }
         }
     }
 }

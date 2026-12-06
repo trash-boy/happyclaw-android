@@ -348,7 +348,7 @@ fun HappyClawTheme(
         preferences.brandAccentPreset.hex?.let { Color(android.graphics.Color.parseColor(it)) }
             ?: tokens.accent
     CompositionLocalProvider(
-        LocalHappyClawTokens provides tokens,
+        LocalHappyClawTokens provides tokens.copy(accent = accent, accentSoft = accent.copy(alpha = if (dark) .18f else .13f)),
         LocalHappyClawBrandAccent provides accent,
     ) {
         val font = when (preferences.fontFamily) {
@@ -360,22 +360,20 @@ fun HappyClawTheme(
         val typography = remember(font, preferences.textSize) {
             happyClawTypography(font, preferences.textSize.multiplier.toFloat())
         }
-        val scheme = preferences.resolvedScheme(dark)
-        MaterialTheme(colorScheme = tokens.colorScheme(), typography = typography,
-            shapes = Shapes(small = RoundedCornerShape(scheme.cardCornerRadius.dp),
-                medium = RoundedCornerShape(scheme.cardCornerRadius.dp),
-                large = RoundedCornerShape(scheme.bubbleCornerRadius.dp)), content = content)
+        MaterialTheme(colorScheme = tokens.copy(accent = accent, accentSoft = accent.copy(alpha = if (dark) .18f else .13f)).colorScheme(), typography = typography,
+            shapes = Shapes(extraSmall = RoundedCornerShape(8.dp), small = RoundedCornerShape(12.dp),
+                medium = RoundedCornerShape(12.dp), large = RoundedCornerShape(24.dp), extraLarge = RoundedCornerShape(28.dp)), content = content)
     }
 }
 
 object HappyClawMetrics {
     const val cornerSmall = 12
-    const val cornerMedium = 18
+    const val cornerMedium = 12
     const val cornerLarge = 24
     const val cornerPill = 999
     const val pagePadding = 16
-    const val cardPadding = 14
-    const val sectionSpacing = 18
+    const val cardPadding = 16
+    const val sectionSpacing = 24
 }
 
 /** Scale Compose typography while preserving the user's Android accessibility font scaling. */
