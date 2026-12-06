@@ -1,6 +1,8 @@
 package io.happyclaw.android
 
 import io.happyclaw.domain.HappyClawFixtures
+import io.happyclaw.domain.messageKind
+import io.happyclaw.domain.MessageKind
 import io.happyclaw.kit.*
 import java.time.Instant
 import java.util.UUID
@@ -59,10 +61,15 @@ internal fun mergeMessage(incoming: ChatMessage, existing: ChatMessage) = incomi
     deliveryRunId = incoming.deliveryRunId ?: existing.deliveryRunId,
     sourceKind = incoming.sourceKind ?: existing.sourceKind,
     workflowRuns = incoming.workflowRuns ?: existing.workflowRuns,
+    automationRunId = incoming.automationRunId ?: existing.automationRunId,
+    automation = incoming.automation ?: existing.automation,
+    sourceJid = incoming.sourceJid ?: existing.sourceJid,
+    channelContext = incoming.channelContext ?: existing.channelContext,
 )
 internal fun favoriteModelKey(option: ModelOptionItem) = "${option.modelConfigId ?: "default"}::${option.model}"
 
 internal fun sameReply(a: ChatMessage, b: ChatMessage) = a.isFromMe && b.isFromMe &&
+    a.messageKind() == MessageKind.Assistant && b.messageKind() == MessageKind.Assistant &&
     ((!a.turnId.isNullOrEmpty() && a.turnId == b.turnId) || (a.content.isNotBlank() && a.content.trim() == b.content.trim()))
 
 internal fun mergeMessageLists(fresh: List<ChatMessage>, existing: List<ChatMessage>): List<ChatMessage> {
@@ -71,8 +78,8 @@ internal fun mergeMessageLists(fresh: List<ChatMessage>, existing: List<ChatMess
     val newest = fresh.maxOf { it.displayTimestamp }
     val merged = fresh.map { msg ->
         val old = existing.find { it.id == msg.id }
-            ?: existing.find { msg.isFromMe && it.isFromMe && !msg.turnId.isNullOrEmpty() && it.turnId == msg.turnId }
-            ?: existing.find { msg.isFromMe && it.isFromMe && it.id.startsWith("reply-") && msg.content.isNotBlank() && it.content.trim() == msg.content.trim() }
+            ?: existing.find { msg.isFromMe && it.isFromMe && msg.messageKind() == MessageKind.Assistant && it.messageKind() == MessageKind.Assistant && !msg.turnId.isNullOrEmpty() && it.turnId == msg.turnId }
+            ?: existing.find { msg.isFromMe && it.isFromMe && it.id.startsWith("reply-") && sameReply(it, msg) }
         if (old == null) msg else mergeMessage(msg, old)
     }.distinctBy { it.id }.toMutableList()
     existing.forEach { old ->
@@ -467,8 +474,16 @@ class WorkflowStore(
         update { it.copy(data = it.data.copy(automations = it.data.automations.filterNot { a -> a.id == item.id })) }
     }
     fun seedDemo() {
-        val key = state().activeKey() ?: return
-        edit(key) { it.copy(messages = HappyClawFixtures.initialMessages, context = ContextUsage(48200, 200000, 24.1), model = HappyClawFixtures.demoModelSelectionState) }
+        state().data.sessionsByWorkspace.forEach { (ws, sessions) -> sessions.forEach { session ->
+            val key = SessionAddress.runtimeJid(ws, session.id)
+            val messages = when (session.id) {
+                "main" -> HappyClawFixtures.initialMessages
+                "sess-auto" -> HappyClawFixtures.initialMessages.drop(2)
+                else -> listOf(ChatMessage("demo-${session.id}", key, "happyclaw-agent", "HappyClaw",
+                    session.lastMessagePreview.orEmpty(), session.lastActiveAt ?: session.createdAt, isFromMe = true))
+            }.map { it.copy(chatJid = key) }
+            edit(key) { it.copy(messages = messages, context = ContextUsage(48200, 200000, 24.1), model = HappyClawFixtures.demoModelSelectionState) }
+        } }
         work { it.copy(files = state().data.workspaces.associate { w -> w.jid to HappyClawFixtures.files }, skills = HappyClawFixtures.skills, workItems = HappyClawFixtures.workItems) }
     }
 }

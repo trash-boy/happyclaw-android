@@ -24,6 +24,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.*
 import io.happyclaw.design.LocalHappyClawTokens
 import io.happyclaw.kit.*
+import io.happyclaw.domain.*
 
 @Composable
 internal fun BrandMark(modifier: Modifier = Modifier.size(40.dp)) {
@@ -114,7 +115,7 @@ internal fun SearchField(value: String, onChange: (String) -> Unit, label: Strin
 
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
-internal fun SessionRow(ws: WorkspaceGroup, session: SessionInfo, selected: Boolean, select: () -> Unit, pin: () -> Unit, rename: (String) -> Unit = {}) {
+internal fun SessionRow(ws: WorkspaceGroup, session: SessionInfo, selected: Boolean, select: () -> Unit, pin: () -> Unit, rename: (String) -> Unit = {}, messages: List<ChatMessage> = emptyList()) {
     var menu by remember { mutableStateOf(false) }
     var renaming by remember { mutableStateOf(false) }
     var name by remember { mutableStateOf("") }
@@ -127,14 +128,32 @@ internal fun SessionRow(ws: WorkspaceGroup, session: SessionInfo, selected: Bool
                     haptic.performHapticFeedback(HapticFeedbackType.LongPress); menu = true
                 })) {
             Row(Modifier.padding(12.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                if (session.isRunning) StatusDot(true) else Icon(Icons.Rounded.ChatBubbleOutline, null, Modifier.size(18.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                val colors = listOf(MaterialTheme.colorScheme.primary, MaterialTheme.colorScheme.secondary, MaterialTheme.colorScheme.tertiary)
+                val color = colors[Math.floorMod(session.name.hashCode(), colors.size)]
+                Surface(Modifier.size(32.dp), shape = CircleShape, color = color.copy(alpha = .12f), contentColor = color) {
+                    Box(contentAlignment = Alignment.Center) {
+                        when {
+                            session.isRunning -> StatusDot(true)
+                            session.latestIsAutomation(messages) -> Icon(Icons.Rounded.Bolt, stringResource(R.string.automation_only), Modifier.size(20.dp))
+                            else -> Text(sessionMonogram(session.name), style = MaterialTheme.typography.titleSmall)
+                        }
+                    }
+                }
                 Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                     Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                         Text(session.name.ifBlank { stringResource(R.string.new_session) }, modifier = Modifier.weight(1f).alignByBaseline(), style = MaterialTheme.typography.titleSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
                         if (session.isPinned) Icon(Icons.Rounded.PushPin, stringResource(R.string.pinned), Modifier.size(14.dp).align(Alignment.CenterVertically), tint = LocalHappyClawTokens.current.accent)
                         Text(relativeTime(session.lastActiveAt), modifier = Modifier.alignByBaseline(), style = MaterialTheme.typography.labelSmall, color = LocalHappyClawTokens.current.textMuted)
                     }
-                    Text(plainTextPreview(session.lastMessagePreview.orEmpty()), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    val latest = session.latestActivityMessage(messages)
+                    val preview = plainTextPreview(latest?.content ?: session.lastMessagePreview.orEmpty())
+                    val labeledPreview = when (session.previewRole(messages)) {
+                        PreviewRole.Automation -> stringResource(R.string.preview_automation, preview)
+                        PreviewRole.Human -> stringResource(R.string.preview_human, preview)
+                        PreviewRole.Other -> stringResource(R.string.preview_other, preview)
+                        PreviewRole.Assistant -> preview
+                    }
+                    Text(labeledPreview, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
             }
         }

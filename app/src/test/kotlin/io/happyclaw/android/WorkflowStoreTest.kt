@@ -119,6 +119,20 @@ class WorkflowStoreTest {
         val newer = msg("new", 2, "same", true, "new-turn")
         assertNull(mergeMessageLists(listOf(newer), listOf(older)).last().steps)
     }
+    @Test fun automationOriginSurvivesTailRefreshAndNoticesStaySeparateFromReplies() {
+        val prompt = msg("automation-run-r1", 1, source = "automation_prompt").copy(sender = "automation", automationRunId = "r1", automation = AutomationOrigin("a", "每日签到", "r1"))
+        val sparse = prompt.copy(automation = null, automationRunId = null, sourceKind = null)
+        assertEquals(prompt.automation, mergeMessage(sparse, prompt).automation)
+        assertEquals("r1", mergeMessage(sparse, prompt).automationRunId)
+        val answer = msg("reply-r1", 2, "answer", true, "automation-run-r1")
+        val notice = msg("notice", 3, "notice", true, "automation-run-r1", "provider_fallback_notice")
+        assertFalse(sameReply(answer, notice))
+        val merged = mergeMessageLists(listOf(notice, answer.copy(id = "db-r1", sourceKind = "sdk_final")), listOf(prompt, answer))
+        assertEquals(listOf("automation-run-r1", "db-r1", "notice"), merged.map { it.id })
+        assertEquals(2, conversationRows(merged).size)
+        assertEquals("db-r1", conversationRows(merged).first().replies.single().id)
+    }
+
     @Test fun runFinishedBeforePersistedReplyNeverBlanksAndProgressDoesNotReset() = runTest {
         val s = live()
         s.event(HappyClawSocketEvent.RunStarted(key, "r99")); s.delta("thinking_delta", "检查中"); s.delta("text_delta", "完整回复")

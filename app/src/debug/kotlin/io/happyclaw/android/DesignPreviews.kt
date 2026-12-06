@@ -19,7 +19,7 @@ import io.happyclaw.kit.*
 @Retention(AnnotationRetention.BINARY)
 internal annotation class DesignPreviews
 
-enum class PreviewScreen { Login, Chat, Sessions, Workspaces, Automations, Platform, Agents, Appearance, Account, ChatEmpty, ChatDraft, ShellChat, ShellWorkspaces, ShellAgents, ShellAutomations, ShellPlatform, Memory, WorkItems, Skills, McpServers, Plugins, Channels, Usage, Monitor, Registry, Inbox }
+enum class PreviewScreen { Login, Chat, Sessions, Workspaces, Automations, Platform, Agents, Appearance, Account, ChatEmpty, ChatDraft, ShellChat, ShellWorkspaces, ShellAgents, ShellAutomations, ShellPlatform, Memory, WorkItems, Skills, McpServers, Plugins, Channels, Usage, Monitor, Registry, Inbox, OrganizedSessions, AutomationChat, MessageSources, LongUserMessage }
 
 /** Uses the production screen composables with offline ported fixtures, never a network service. */
 @Composable
@@ -98,6 +98,23 @@ internal fun DesignPreview(screen: PreviewScreen, dark: Boolean? = null, preview
                     }
                     PreviewScreen.Login -> LoginContent(AppState(), {}, {}, { _, _, _ -> }, {}, {}, {})
                     PreviewScreen.Chat -> AdaptiveChat(state, store) { _, _ -> }
+                    PreviewScreen.OrganizedSessions -> Column(Modifier.padding(16.dp)) {
+                        WorkspacesScreen(state.copy(data = state.data.copy(workspaces = state.data.workspaces.take(1),
+                            sessionsByWorkspace = state.data.sessionsByWorkspace.filterKeys { it == state.data.workspaces.first().jid })), store, { _, _ -> }, compact = true)
+                    }
+                    PreviewScreen.AutomationChat, PreviewScreen.MessageSources, PreviewScreen.LongUserMessage -> {
+                        val key = state.composerKey()!!
+                        val messages = when (screen) {
+                            PreviewScreen.AutomationChat -> HappyClawFixtures.initialMessages.drop(2)
+                            PreviewScreen.LongUserMessage -> listOf(HappyClawFixtures.initialMessages[0].copy(content = (1..16).joinToString("\n") { "第 $it 行：请帮助整理会话与项目计划。" }))
+                            else -> listOf(
+                                ChatMessage("im", key, "feishu:u1", "小林", "发布清单已同步到群里。", "2026-12-05T11:28:00Z", sourceJid = "feishu:group"),
+                                ChatMessage("system", key, "system", "系统", "已接收工作项，准备开始执行。", "2026-12-05T11:29:00Z", sourceKind = "work_item_input"),
+                                ChatMessage("notice", key, "happyclaw-agent", "HappyClaw", "正在使用备用模型继续回答。", "2026-12-05T11:30:00Z", isFromMe = true, sourceKind = "provider_fallback_notice"),
+                                ChatMessage("steer", key, "demo", "我", "优先检查会话分组。", "2026-12-05T11:31:00Z", deliveryMode = "steer", deliveryStatus = "released"))
+                        }
+                        AdaptiveChat(state.copy(workflow = state.workflow.copy(chats = mapOf(key to ChatSessionState(messages = messages)))), store) { _, _ -> }
+                    }
                     PreviewScreen.Sessions -> Column(Modifier.padding(16.dp)) { WorkspacesScreen(state, store, { _, _ -> }, compact = true) }
                     PreviewScreen.Workspaces -> Column(Modifier.padding(16.dp)) {
                         Text(androidx.compose.ui.res.stringResource(R.string.workspaces), Modifier.padding(bottom = 16.dp), style = MaterialTheme.typography.titleLarge)
@@ -124,7 +141,7 @@ internal fun designPreviewState(): AppState {
         StreamingStep("preview-tool", StepKind.tool, at = 0.0, status = StepStatus.running, toolName = "workspace_feature_audit", summary = "正在核对功能映射与构建结果…"),
     )
     val chat = ChatSessionState(
-        messages = listOf(fixture.initialMessages[0].copy(content = "帮我检查模块划分。")),
+        messages = listOf(fixture.initialMessages[0].copy(content = "帮我检查模块划分。")) + fixture.initialMessages.drop(2),
         partial = "模块边界已对齐，下面是依赖方向：\n\n```kotlin\nimplementation(project(\":core:domain\"))\n```\n\n正在检查各屏幕的视觉与可访问性…",
         streaming = true, phase = "tool", steps = steps, context = ContextUsage(48200, 200000, 24.1), model = fixture.demoModelSelectionState)
     return AppState(isDemo = true, connection = ConnectionState.connected, currentUser = fixture.demoUser,

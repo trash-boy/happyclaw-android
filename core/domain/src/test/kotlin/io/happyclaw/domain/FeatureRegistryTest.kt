@@ -52,7 +52,8 @@ class FeatureRegistryTest {
             )
         domains.forEach { assertTrue(it.isNotEmpty()) }
         assertEquals(3, HappyClawFixtures.workspaces.size)
-        assertEquals(2, HappyClawFixtures.initialMessages.size)
+        assertEquals(2, HappyClawFixtures.initialMessages.count { it.sourceKind == "automation_prompt" })
+        assertEquals(2, conversationRows(HappyClawFixtures.initialMessages).count { it.automation && it.replies.isNotEmpty() })
         assertEquals("Claude Opus 4.6", HappyClawFixtures.demoModelSelectionState.triggerLabel)
     }
 

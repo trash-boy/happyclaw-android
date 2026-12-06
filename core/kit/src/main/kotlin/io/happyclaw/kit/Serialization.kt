@@ -34,6 +34,9 @@ internal fun normalizeModel(type: String, element: JsonElement): JsonElement {
     when (type) {
         "SessionInfo" -> {
             val latest = m["latest_message"] as? JsonObject
+            val latestBot = latest?.get("is_from_me") as? JsonPrimitive
+            if (latestBot != null) m["latest_message"] = JsonObject(latest + ("is_from_me" to
+                (latestBot.booleanOrNull?.let { JsonPrimitive(it) } ?: latestBot.intOrNull?.let { JsonPrimitive(it != 0) } ?: JsonNull)))
             if (m["last_active_at"] == null || m["last_active_at"] == JsonNull)
                 latest?.get("timestamp")?.let { m["last_active_at"] = it }
             if (m["last_message_preview"] == null || m["last_message_preview"] == JsonNull)

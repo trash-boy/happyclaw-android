@@ -79,7 +79,7 @@ class ChatRestoreScrollTest {
         val base = designPreviewState().copy(isDemo = false)
         val key = base.composerKey()!!
         fun messages(count: Int) = List(count) { i ->
-            ChatMessage("restored-$i", key, "user", "User", "Message $i\n\n" + "Long cached paragraph. ".repeat(12), "2026-12-06T00:00:00Z")
+            ChatMessage("restored-$i", key, "user", "User", "Message $i\n\n" + "Long cached paragraph. ".repeat(12), "2026-12-06T00:00:00Z", isFromMe = true)
         }
         var state by mutableStateOf(base.copy(workflow = WorkflowState(chats = mapOf(key to ChatSessionState(messages = messages(55))))))
         fun edit(block: (ChatSessionState) -> ChatSessionState) {
@@ -116,7 +116,7 @@ class ChatRestoreScrollTest {
         val secondId = "second-session"
         val secondKey = io.happyclaw.kit.SessionAddress.runtimeJid(base.data.selectedWorkspaceJid!!, secondId)
         fun chat(k: String, count: Int) = ChatSessionState(latestPageLoaded = true, hasMore = true,
-            messages = List(count) { i -> ChatMessage("$k-$i", k, "user", "User", "Paragraph. ".repeat(50) + "\n\nSession message $i", "2026-12-06T00:00:00Z") })
+            messages = List(count) { i -> ChatMessage("$k-$i", k, "user", "User", "Paragraph. ".repeat(50) + "\n\nSession message $i", "2026-12-06T00:00:00Z", isFromMe = true) })
         var state by mutableStateOf(base.copy(workflow = WorkflowState(chats = mapOf(key to chat(key, 60), secondKey to chat(secondKey, 70)))))
         val view = conversation { state }
         var checked = false

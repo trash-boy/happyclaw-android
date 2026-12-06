@@ -1,0 +1,130 @@
+package io.happyclaw.android
+
+import app.cash.paparazzi.DeviceConfig
+import app.cash.paparazzi.HtmlReportWriter
+import app.cash.paparazzi.Paparazzi
+import androidx.compose.foundation.layout.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.ComposeView
+import androidx.compose.ui.platform.ViewRootForTest
+import androidx.compose.ui.semantics.*
+import com.android.resources.Density
+import io.happyclaw.design.HappyClawTheme
+import io.happyclaw.domain.*
+import io.happyclaw.kit.*
+import org.junit.Assert.*
+import org.junit.Rule
+import org.junit.Test
+
+/** Production interactions over local layoutlib frames; no connected device is used. */
+class ConversationOrganizationUiTest {
+    @get:Rule val paparazzi = Paparazzi(
+        deviceConfig = DeviceConfig.PIXEL_5.copy(screenWidth = 393, screenHeight = 873, softButtons = false,
+            density = Density.MEDIUM, xdpi = 160, ydpi = 160, locale = "zh"),
+        theme = "android:style/Theme.Material.Light.NoActionBar", snapshotHandler = HtmlReportWriter())
+
+    @Test fun longHumanTextExpandsAndCollapses() {
+        val message = HappyClawFixtures.initialMessages.first().copy(content = "用户消息内容".repeat(40))
+        val view = ComposeView(paparazzi.context).apply { setContent {
+            HappyClawTheme(AppearancePreferences()) { Column(Modifier.fillMaxSize()) { MessageSurface(message) { CollapsibleUserText(message) } } }
+        } }
+        var collapsedHeight = 0f
+        var checks = 0
+        frames(view) { frame ->
+            when (frame) {
+                5 -> { collapsedHeight = textNode(view, message.content).boundsInRoot.height; clickText(view, "展开"); checks++ }
+                10 -> { assertTrue(textNode(view, message.content).boundsInRoot.height > collapsedHeight); clickText(view, "收起"); checks++ }
+                15 -> { assertEquals(collapsedHeight, textNode(view, message.content).boundsInRoot.height, .1f); assertNotNull(textNode(view, "展开")); checks++ }
+            }
+        }
+        assertEquals(3, checks)
+    }
+
+    @Test fun automationPromptExpandsInlineAndRepliesRemainInItsCard() {
+        val rows = conversationRows(HappyClawFixtures.initialMessages.drop(2))
+        val prompt = rows.first().message
+        val view = ComposeView(paparazzi.context).apply { setContent {
+            val scope = rememberCoroutineScope()
+            val store = remember { WorkflowStore({ null }, { scope }, { AppState() }, {}, {}) }
+            HappyClawTheme(AppearancePreferences()) { Column(Modifier.fillMaxSize()) { AutomationTurnCard(rows.first(), AppState(), store) } }
+        } }
+        var collapsedHeight = 0f
+        var checks = 0
+        frames(view) { frame -> when (frame) {
+            5 -> { collapsedHeight = textNode(view, prompt.content).boundsInRoot.height; clickText(view, prompt.content); checks++ }
+            10 -> { assertTrue(textNode(view, prompt.content).boundsInRoot.height > collapsedHeight); assertNotNull(textNodeContaining(view, "签到完成")); checks++ }
+        } }
+        assertEquals(2, checks)
+    }
+
+    @Test fun chatFiltersKeepWholeAutomationTurnsTogether() {
+        val base = designPreviewState()
+        val key = base.composerKey()!!
+        val human = HappyClawFixtures.initialMessages.first().copy(content = "人工对话标记")
+        val chat = ChatSessionState(messages = listOf(human) + HappyClawFixtures.initialMessages.takeLast(2))
+        val state = base.copy(workflow = WorkflowState(chats = mapOf(key to chat)))
+        val view = ComposeView(paparazzi.context).apply { setContent {
+            val scope = rememberCoroutineScope()
+            val store = remember { WorkflowStore({ null }, { scope }, { state }, {}, {}) }
+            HappyClawTheme(AppearancePreferences()) { Column(Modifier.fillMaxSize()) { ChatConversation(state, store, { _, _ -> }) } }
+        } }
+        var checks = 0
+        frames(view) { frame -> when (frame) {
+            5 -> { clickText(view, "对话"); checks++ }
+            10 -> { assertNotNull(textNode(view, human.content)); assertFalse(hasTextContaining(view, "今日重点")); clickText(view, "定时任务"); checks++ }
+            18 -> { assertFalse(hasTextContaining(view, human.content)); assertNotNull(textNodeContaining(view, "今日重点")); checks++ }
+        } }
+        assertEquals(3, checks)
+    }
+
+    @Test fun sessionSearchRemainsAboveTheScrollingViewport() {
+        val state = designPreviewState()
+        val view = ComposeView(paparazzi.context).apply { setContent {
+            val scope = rememberCoroutineScope()
+            val store = remember { WorkflowStore({ null }, { scope }, { state }, {}, {}) }
+            HappyClawTheme(AppearancePreferences()) { WorkspacesScreen(state, store, { _, _ -> }, compact = true) }
+        } }
+        fun checkBounds() {
+            val all = nodes(view)
+            val search = all.single { it.config.contains(SemanticsProperties.EditableText) }
+            val list = all.single { it.config.contains(SemanticsProperties.VerticalScrollAxisRange) }
+            assertTrue("Search must occupy space above the list", list.boundsInRoot.top >= search.boundsInRoot.bottom)
+        }
+        var checks = 0
+        frames(view) { frame -> when (frame) {
+            5 -> {
+                checkBounds()
+                val list = nodes(view).single { it.config.contains(SemanticsProperties.VerticalScrollAxisRange) }
+                assertTrue(list.config[SemanticsActions.ScrollBy].action!!.invoke(0f, 500f))
+                checks++
+            }
+            18 -> { checkBounds(); assertTrue(nodes(view).single { it.config.contains(SemanticsProperties.VerticalScrollAxisRange) }.config[SemanticsProperties.VerticalScrollAxisRange].value() > 0f); checks++ }
+        } }
+        assertEquals(2, checks)
+    }
+
+    private fun nodes(view: ComposeView): List<SemanticsNode> {
+        fun walk(node: SemanticsNode): List<SemanticsNode> = listOf(node) + node.children.flatMap(::walk)
+        return walk((view.getChildAt(0) as ViewRootForTest).semanticsOwner.unmergedRootSemanticsNode)
+    }
+    private fun hasText(node: SemanticsNode, text: String, exact: Boolean = true) = node.config.getOrNull(SemanticsProperties.Text)?.any {
+        if (exact) it.text == text else text in it.text
+    } == true
+    private fun textNode(view: ComposeView, text: String) = nodes(view).first { hasText(it, text) }
+    private fun textNodeContaining(view: ComposeView, text: String) = nodes(view).first { hasText(it, text, false) }
+    private fun hasTextContaining(view: ComposeView, text: String) = nodes(view).any { hasText(it, text, false) }
+    private fun clickText(view: ComposeView, text: String) {
+        fun contains(node: SemanticsNode): Boolean = hasText(node, text) || node.children.any(::contains)
+        val action = nodes(view).last { it.config.contains(SemanticsActions.OnClick) && contains(it) }.config[SemanticsActions.OnClick]
+        assertTrue(action.action!!.invoke())
+    }
+    private fun frames(view: ComposeView, onFrame: (Int) -> Unit) {
+        val root = object : android.widget.FrameLayout(paparazzi.context) {
+            var frame = 0
+            override fun dispatchDraw(canvas: android.graphics.Canvas) { super.dispatchDraw(canvas); onFrame(frame++); invalidate() }
+        }
+        root.addView(view)
+        paparazzi.gif(root, end = 800, fps = 30)
+    }
+}

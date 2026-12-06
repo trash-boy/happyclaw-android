@@ -85,6 +85,20 @@ data class WorkspaceGroup(
     fun withPinnedAt(value: String?) = copy(pinnedAt = value)
 }
 
+@Serializable
+data class AutomationOrigin(val id: String = "", val name: String = "", val runId: String? = null)
+
+@Serializable
+data class SessionLatestMessage(
+    val content: String = "",
+    val timestamp: String? = null,
+    val sender: String? = null,
+    @SerialName("is_from_me") val isFromMe: Boolean? = null,
+    @SerialName("source_kind") val sourceKind: String? = null,
+    @SerialName("turn_id") val turnId: String? = null,
+    @SerialName("automation_run_id") val automationRunId: String? = null,
+)
+
 @Serializable(with = SessionInfoSerializer::class)
 data class SessionInfo(
     val id: String,
@@ -96,6 +110,7 @@ data class SessionInfo(
     @SerialName("pinned_at") val pinnedAt: String? = null,
     @SerialName("last_message_preview") val lastMessagePreview: String? = null,
     @SerialName("source_kind") val sourceKind: String? = null,
+    @SerialName("latest_message") val latestMessage: SessionLatestMessage? = null,
 ) {
     val isPinned
         get() = !pinnedAt.isNullOrEmpty()
@@ -117,6 +132,7 @@ internal data class SessionInfoWire(
     @SerialName("pinned_at") val pinnedAt: String? = null,
     @SerialName("last_message_preview") val lastMessagePreview: String? = null,
     @SerialName("source_kind") val sourceKind: String? = null,
+    @SerialName("latest_message") val latestMessage: SessionLatestMessage? = null,
 )
 
 object SessionInfoSerializer : KSerializer<SessionInfo> {
@@ -139,6 +155,7 @@ object SessionInfoSerializer : KSerializer<SessionInfo> {
             pinnedAt = v.pinnedAt,
             lastMessagePreview = v.lastMessagePreview,
             sourceKind = v.sourceKind,
+            latestMessage = v.latestMessage,
         )
     }
 
@@ -155,6 +172,7 @@ object SessionInfoSerializer : KSerializer<SessionInfo> {
                 pinnedAt = v.pinnedAt,
                 lastMessagePreview = v.lastMessagePreview,
                 sourceKind = v.sourceKind,
+                latestMessage = v.latestMessage,
             ),
         )
     }
@@ -210,6 +228,10 @@ data class ChatMessage(
     @SerialName("delivery_updated_at") val deliveryUpdatedAt: String? = null,
     @SerialName("delivery_run_id") val deliveryRunId: String? = null,
     @SerialName("source_kind") val sourceKind: String? = null,
+    @SerialName("automation_run_id") val automationRunId: String? = null,
+    val automation: AutomationOrigin? = null,
+    @SerialName("source_jid") val sourceJid: String? = null,
+    @SerialName("channel_context") val channelContext: kotlinx.serialization.json.JsonObject? = null,
     val steps: List<StreamingStep>? = null,
     val attachments: List<MessageAttachment>? = null,
     @SerialName("workflow_runs") val workflowRuns: List<WorkflowRunSnapshot>? = null,
@@ -240,6 +262,10 @@ internal data class ChatMessageWire(
     @SerialName("delivery_updated_at") val deliveryUpdatedAt: String? = null,
     @SerialName("delivery_run_id") val deliveryRunId: String? = null,
     @SerialName("source_kind") val sourceKind: String? = null,
+    @SerialName("automation_run_id") val automationRunId: String? = null,
+    val automation: AutomationOrigin? = null,
+    @SerialName("source_jid") val sourceJid: String? = null,
+    @SerialName("channel_context") val channelContext: kotlinx.serialization.json.JsonObject? = null,
     val steps: List<StreamingStep>? = null,
     val attachments: List<MessageAttachment>? = null,
     @SerialName("workflow_runs") val workflowRuns: List<WorkflowRunSnapshot>? = null,
@@ -270,6 +296,10 @@ object ChatMessageSerializer : KSerializer<ChatMessage> {
             deliveryUpdatedAt = v.deliveryUpdatedAt,
             deliveryRunId = v.deliveryRunId,
             sourceKind = v.sourceKind,
+            automationRunId = v.automationRunId,
+            automation = v.automation,
+            sourceJid = v.sourceJid,
+            channelContext = v.channelContext,
             steps = v.steps,
             attachments = v.attachments,
             workflowRuns = v.workflowRuns,
@@ -294,6 +324,10 @@ object ChatMessageSerializer : KSerializer<ChatMessage> {
                 deliveryUpdatedAt = v.deliveryUpdatedAt,
                 deliveryRunId = v.deliveryRunId,
                 sourceKind = v.sourceKind,
+                automationRunId = v.automationRunId,
+                automation = v.automation,
+                sourceJid = v.sourceJid,
+                channelContext = v.channelContext,
                 steps = v.steps,
                 attachments = v.attachments,
                 workflowRuns = v.workflowRuns,

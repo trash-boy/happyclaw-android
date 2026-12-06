@@ -21,6 +21,7 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.*
 import io.happyclaw.design.LocalHappyClawTokens
 import io.happyclaw.kit.*
+import io.happyclaw.domain.*
 
 @Composable
 internal fun AssistantSurface(name: String, time: String, content: @Composable ColumnScope.() -> Unit) {
@@ -38,7 +39,17 @@ internal fun AssistantSurface(name: String, time: String, content: @Composable C
 @Composable
 internal fun MessageSurface(message: ChatMessage, content: @Composable ColumnScope.() -> Unit) {
     // HappyClaw's wire field means "sent by the bot", consistently with Swift/Web.
-    if (message.isFromMe) AssistantSurface(message.senderName, relativeTime(message.timestamp), content)
+    if (message.messageKind() == MessageKind.Assistant) AssistantSurface(message.senderName, relativeTime(message.displayTimestamp), content)
+    else if (message.messageKind() != MessageKind.Human) {
+        Column(Modifier.fillMaxWidth().padding(vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                Icon(if (message.messageKind() == MessageKind.Channel) Icons.Rounded.Forum else Icons.Rounded.Info, null, Modifier.size(16.dp))
+                Text(messageSourceLabel(message), style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Text(localMessageTime(message.displayTimestamp), style = MaterialTheme.typography.labelSmall, color = LocalHappyClawTokens.current.textMuted)
+            }
+            CompositionLocalProvider(LocalContentColor provides MaterialTheme.colorScheme.onSurfaceVariant, LocalAssistantReading provides false) { content() }
+        }
+    }
     else BoxWithConstraints(Modifier.fillMaxWidth().padding(vertical = 8.dp), contentAlignment = Alignment.CenterEnd) {
         Surface(Modifier.widthIn(max = maxWidth * .7f), shape = RoundedCornerShape(18.dp, 18.dp, 4.dp, 18.dp), color = LocalHappyClawTokens.current.accentSoft) {
             Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {

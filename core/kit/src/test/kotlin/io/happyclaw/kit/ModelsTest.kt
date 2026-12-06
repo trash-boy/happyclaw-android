@@ -102,6 +102,26 @@ class ModelsTest {
         )
     }
 
+    @Test fun automationAndChannelMetadataSurviveRoundTrip() {
+        val raw = """{"id":"automation-run-r1","chat_jid":"web:home#agent:main","sender":"automation","sender_name":"签到","timestamp":"2026-12-05T00:00:00Z","is_from_me":0,"source_kind":"automation_prompt","automation_run_id":"r1","automation":{"id":"a1","name":"每日签到","runId":"r1"},"source_jid":"feishu:group","channel_context":{"provider":"feishu","schemaVersion":1}}"""
+        val message = HappyClawJson.decodeFromString<ChatMessage>(raw)
+        assertEquals("r1", message.automationRunId)
+        assertEquals("每日签到", message.automation?.name)
+        assertEquals("feishu:group", message.sourceJid)
+        assertEquals("feishu", message.channelContext?.get("provider")?.jsonPrimitive?.content)
+        assertEquals(message, HappyClawJson.decodeFromString<ChatMessage>(HappyClawJson.encodeToString(message)))
+    }
+
+    @Test fun optionalSessionSenderAndAutomationPreviewMetadata() {
+        val session = HappyClawJson.decodeFromString<SessionInfo>("""{"id":"s","name":"s","latest_message":{"content":"prompt","sender":"automation","source_kind":"automation_prompt","automation_run_id":"r","turn_id":"automation-run-r","is_from_me":false}}""")
+        assertEquals("automation", session.latestMessage?.sender)
+        assertEquals("r", session.latestMessage?.automationRunId)
+        assertEquals(false, session.latestMessage?.isFromMe)
+        val sqlite = HappyClawJson.decodeFromString<SessionInfo>("""{"id":"s","name":"s","latest_message":{"is_from_me":1}}""")
+        assertEquals(true, sqlite.latestMessage?.isFromMe)
+        assertEquals(session, HappyClawJson.decodeFromString<SessionInfo>(HappyClawJson.encodeToString(session)))
+    }
+
     private val message =
         """{"id":"m","chat_jid":"web:home#agent:main","sender":"u1","sender_name":"Cosine","timestamp":"2026-12-06T08:00:00Z"}"""
 

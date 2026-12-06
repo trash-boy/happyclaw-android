@@ -79,6 +79,10 @@ object HappyClawFixtures {
                 lastActiveAt = "2026-12-05T11:10:00Z",
                 lastMessagePreview = "对比 Claude 暖陶土与翡翠青两套色板",
             ),
+            SessionInfo("sess-today", "📋 今日计划", createdAt = "2026-12-05T07:00:00Z", lastActiveAt = "2026-12-05T10:00:00Z", lastMessagePreview = "下午讨论一下发布计划", latestMessage = SessionLatestMessage(sender = "demo", isFromMe = false)),
+            SessionInfo("sess-auto", "每日签到与日报", createdAt = "2026-12-02T01:00:00Z", lastActiveAt = "2026-12-04T01:30:00Z", lastMessagePreview = "签到完成，获得 20 积分", sourceKind = "automation"),
+            SessionInfo("sess-week", "上周接口整理", createdAt = "2026-12-01T01:00:00Z", lastActiveAt = "2026-12-01T09:00:00Z", lastMessagePreview = "接口清单已整理完成"),
+            SessionInfo("sess-earlier", "十一月设计归档", createdAt = "2026-11-20T01:00:00Z", lastActiveAt = "2026-11-20T09:00:00Z", lastMessagePreview = "保留这版设计记录"),
         )
     val initialMessages =
         listOf(
@@ -134,6 +138,16 @@ object HappyClawFixtures {
                         ),
                     ),
             ),
+            ChatMessage("automation-run-demo-checkin", "web:home#agent:main", "automation", "极氪每日签到",
+                "请打开签到页面，检查今天的签到状态。若尚未签到则完成签到，并汇总积分变化。\n".repeat(8), "2026-12-05T11:30:00Z",
+                sourceKind = "automation_prompt", automationRunId = "demo-checkin", automation = AutomationOrigin("auto-checkin", "极氪每日签到", "demo-checkin")),
+            ChatMessage("demo-checkin-reply", "web:home#agent:main", "happyclaw-agent", "HappyClaw",
+                "签到完成，今日获得 **20 积分**。", "2026-12-05T11:30:20Z", isFromMe = true, turnId = "automation-run-demo-checkin", sourceKind = "sdk_final"),
+            ChatMessage("automation-run-demo-digest", "web:home#agent:main", "automation", "研发晨报",
+                "汇总过去一天的研发动态与待办，按优先级整理成简短日报。", "2026-12-05T11:31:00Z",
+                sourceKind = "automation_prompt", automationRunId = "demo-digest", automation = AutomationOrigin("auto-digest", "研发晨报", "demo-digest")),
+            ChatMessage("demo-digest-reply", "web:home#agent:main", "happyclaw-agent", "HappyClaw",
+                "今日重点：完成会话整理，核对自动化投递。所有服务运行正常。", "2026-12-05T11:31:20Z", isFromMe = true, turnId = "automation-run-demo-digest", sourceKind = "sdk_final"),
         )
     val agentProfiles =
         listOf(
