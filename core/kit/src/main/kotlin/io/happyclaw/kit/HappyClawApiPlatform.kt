@@ -274,7 +274,12 @@ suspend fun HappyClawApiClient.fetchMcpServers(): List<McpServerItem> =
         McpServerItem(
             id = it.required("id"),
             name = it.str("name") ?: it.required("id"),
-            transport = it.str("transport") ?: it.str("type"),
+            // Older servers omit transport/type for stdio entries; infer from command/url.
+            transport =
+                it.str("transport")
+                    ?: it.str("type")
+                    ?: if (it.str("command") != null) "stdio"
+                    else if (it.str("url") != null) "http" else null,
             status = status,
             enabled = enabled,
             toolCount = it.int("toolCount"),

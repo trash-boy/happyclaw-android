@@ -250,8 +250,51 @@ class WorkflowStoreTest {
         assertFalse(s.state.value.offline); assertEquals("keep draft", s.state.value.activeChat().draft)
     }
     @Test fun missingContextEndpointDoesNotBlockModelsOrFiles() = runTest {
-        api.contextError = HappyClawApiError.ServerError(404, "not supported"); api.modelValue = SessionModelSelectionState(options = emptyList())
-        val s = live(); assertNotNull(s.chat().model); assertEquals(api.fileList, s.state.value.workflow.files[ws]); assertEquals("not supported", s.chat().error)
+        api.contextError = HappyClawApiError.UnsupportedEndpoint(ServerCapability.contextUsage); api.modelValue = SessionModelSelectionState(options = emptyList())
+        val s = live(); assertNotNull(s.chat().model); assertEquals(api.fileList, s.state.value.workflow.files[ws]); assertNull(s.chat().error); assertTrue(ServerCapability.contextUsage in s.state.value.workflow.unsupported)
+    }
+    @Test fun absentSessionBundleFetchesEveryWorkspaceAndLoadsActiveChat() = runTest {
+        api.bundled = false
+        api.workspaceList = listOf(WorkspaceGroup(ws, "Main", "main"), WorkspaceGroup("web:second", "Second", "second"))
+        api.page = HappyClawApiClient.MessagesPage(listOf(msg("history", 1)), false)
+        val s = live()
+        assertEquals(listOf(ws, "web:second"), api.fetchedWorkspaces)
+        assertEquals(setOf(ws, "web:second"), s.state.value.data.sessionsByWorkspace.keys)
+        assertEquals("s1", s.state.value.data.selectedSessionId)
+        assertEquals("history", s.chat().messages.single().id)
+        assertNull(s.state.value.banner)
+    }
+    @Test fun unsupportedMetadataAndTraceLeaveHistoryAndFilesUsableWithoutBanners() = runTest {
+        api.page = HappyClawApiClient.MessagesPage(listOf(msg("history", 1)), false)
+        api.contextError = HappyClawApiError.UnsupportedEndpoint(ServerCapability.contextUsage)
+        api.modelError = HappyClawApiError.UnsupportedEndpoint(ServerCapability.modelSelection)
+        api.queueError = HappyClawApiError.UnsupportedEndpoint(ServerCapability.followUps)
+        api.traceError = HappyClawApiError.UnsupportedEndpoint(ServerCapability.turnTraces)
+        val s = live()
+        s.workflows.trace(msg("history", 1, turn = "turn")); advanceUntilIdle()
+        assertEquals(setOf(ServerCapability.contextUsage, ServerCapability.modelSelection, ServerCapability.followUps, ServerCapability.turnTraces), s.state.value.workflow.unsupported)
+        assertEquals("history", s.chat().messages.single().id)
+        assertEquals(api.fileList, s.state.value.workflow.files[ws])
+        assertNull(s.chat().error); assertNull(s.state.value.workflow.error); assertNull(s.state.value.banner)
+        assertTrue(s.state.value.workflow.traceErrors.isEmpty()); assertTrue(s.state.value.workflow.loadingTraces.isEmpty())
+        assertNull(s.workflows.trace(msg("history", 1, turn = "turn"), force = true)); assertEquals(1, api.traceCalls)
+    }
+    @Test fun unsupportedPlatformReadsDoNotSetErrorBanners() = runTest {
+        val s = live()
+        api.agentError = HappyClawApiError.UnsupportedEndpoint(ServerCapability.agentProfiles)
+        s.selectTab(AppTab.agents); advanceUntilIdle()
+        assertNull(s.state.value.banner)
+        api.workItemsError = HappyClawApiError.UnsupportedEndpoint(ServerCapability.workItems)
+        s.selectTab(AppTab.automations); advanceUntilIdle()
+        assertNull(s.state.value.banner)
+        assertEquals("auto", s.state.value.data.automations.single().id)
+        assertTrue(s.state.value.workflow.unsupported.containsAll(setOf(ServerCapability.agentProfiles, ServerCapability.workItems)))
+    }
+    @Test fun metadataServerErrorsStillSurfaceAndDoNotDisableFeatures() = runTest {
+        api.contextError = HappyClawApiError.ServerError(500, "try again")
+        val s = live()
+        assertEquals("try again", s.chat().error)
+        assertTrue(s.state.value.workflow.unsupported.isEmpty())
     }
     @Test fun favoriteModelsAreAccountScopedAndToggleWithoutLosingOrder() = runTest {
         val s = live(); val one = ModelOptionItem("c1", "m1", "One"); val two = ModelOptionItem("c2", "m2", "Two")
@@ -302,6 +345,8 @@ class WorkflowStoreTest {
     private inner class WorkflowFake : AppService {
         var sessionList = listOf(SessionInfo("s1", "one"), SessionInfo("s2", "two"))
         var bundled = true; var sessionFetches = 0
+        var workspaceList = listOf(WorkspaceGroup(ws, "Main", "main"))
+        val fetchedWorkspaces = mutableListOf<String>()
         var page = HappyClawApiClient.MessagesPage(emptyList(), false); var older = page
         var beforeMessages: suspend () -> Unit = {}; var before: String? = null; var messageCalls = 0
         var beforeSend: suspend () -> Unit = {}; var sendError: Exception? = null; var sentMode: FollowUpMode? = null; var sentText: String? = null; var sentSid: String? = null; var sentImages = emptyList<OutgoingImageAttachment>()
@@ -310,6 +355,7 @@ class WorkflowStoreTest {
         var meError: Exception? = null; var agentError: Exception? = null; var mutationError: Exception? = null
         var expectedRun: String? = null; var followResponse = FollowUpActionResponse(true); var followError: Exception? = null
         var queue = listOf(QueuedFollowUp("q1", key, "u", "User", "authoritative", "2026-12-06T01:00:00Z"))
+        var modelError: Exception? = null; var queueError: Exception? = null
         var traceError: Exception? = null; var traceCalls = 0; var modelValue: SessionModelSelectionState? = null
         var fileList = listOf(WorkspaceFileEntry("src", "src", "directory")); var uploadPath: String? = null; var ran: String? = null
         override suspend fun login(username: String, password: String) = LoginOutcome.Authenticated(UserPublic("u", "alice"), "token")
@@ -318,15 +364,15 @@ class WorkflowStoreTest {
         override suspend fun me(): UserPublic { beforeMe(); meError?.let { throw it }; return UserPublic("u", "alice") }
         override suspend fun logout() {}
         override fun close() {}
-        override suspend fun workspaces() = HappyClawApiClient.WorkspacesWithSessions(listOf(WorkspaceGroup(ws, "Main", "main")), if (bundled) mapOf(ws to sessionList) else null)
-        override suspend fun sessions(ws: String): List<SessionInfo> { sessionFetches++; if (ws == sessionError) throw IOException("session failed"); return sessionList }
+        override suspend fun workspaces() = HappyClawApiClient.WorkspacesWithSessions(workspaceList, if (bundled) workspaceList.associate { it.jid to sessionList } else null)
+        override suspend fun sessions(ws: String): List<SessionInfo> { sessionFetches++; fetchedWorkspaces += ws; if (ws == sessionError) throw IOException("session failed"); return sessionList }
         override suspend fun messages(ws: String, sid: String, before: String?): HappyClawApiClient.MessagesPage { messageCalls++; this.before = before; beforeMessages(); return if (before == null) page else older }
         override suspend fun send(ws: String, sid: String, text: String, images: List<OutgoingImageAttachment>, mode: FollowUpMode, clientId: String): MessageCreateResponse { beforeSend(); sendError?.let { throw it }; sentMode = mode; sentText = text; sentImages = images; sentSid = sid; return MessageCreateResponse(messageId = "sent", disposition = "started", runId = "r1") }
-        override suspend fun followUps(key: String) = queue
+        override suspend fun followUps(key: String): List<QueuedFollowUp> { queueError?.let { throw it }; return queue }
         override suspend fun followUp(key: String, id: String, action: FollowUpQueueAction, run: String?, content: String?): FollowUpActionResponse { expectedRun = run; followError?.let { throw it }; return followResponse }
         override suspend fun trace(key: String, turn: String): TurnTraceData { traceCalls++; traceError?.let { throw it }; return TurnTraceData(turn, thinking = "thinking") }
         override suspend fun context(ws: String, sid: String): ContextUsage { contextError?.let { throw it }; return ContextUsage(1, 100, 1.0) }
-        override suspend fun model(ws: String, sid: String) = modelValue
+        override suspend fun model(ws: String, sid: String): SessionModelSelectionState? { modelError?.let { throw it }; return modelValue }
         override suspend fun setModel(ws: String, sid: String, config: String?, model: String?, effort: String?) = (modelValue ?: SessionModelSelectionState(options = emptyList())).copy(selectedModelConfigId = config, selectedModel = model, selectedEffort = effort)
         override suspend fun pinWorkspace(ws: String, pinned: Boolean) = if (pinned) "2026-12-06T00:00:00Z" else null
         override suspend fun pinSession(ws: String, sid: String, pinned: Boolean) = if (pinned) "2026-12-06T00:00:00Z" else null

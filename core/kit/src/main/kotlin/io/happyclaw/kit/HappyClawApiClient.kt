@@ -27,6 +27,9 @@ sealed class HappyClawApiError(message: String) : Exception(message) {
 
     class DecodingError(detail: String) : HappyClawApiError("数据解析失败：$detail")
 
+    class UnsupportedEndpoint(val capability: ServerCapability) :
+        HappyClawApiError("当前服务端版本不支持")
+
     class MissingSessionToken :
         HappyClawApiError(
             "已收到登录响应，但未获取到会话凭证。请检查反向代理是否透传了 Set-Cookie 头，或升级至支持 Bearer Token 的 HappyClaw 服务端。"
@@ -65,12 +68,18 @@ class HappyClawApiClient(
     private val etags = LinkedHashMap<String, Pair<String, Wire>>()
     private val inFlight = mutableMapOf<String, Deferred<Wire>>()
     private var cacheGeneration = 0L
+    // Negative capability cache is client/account scoped, independent of response TTLs.
+    private val unsupportedCapabilities = mutableSetOf<ServerCapability>()
+
+    fun isUnsupported(capability: ServerCapability): Boolean =
+        synchronized(lock) { capability in unsupportedCapabilities }
 
     fun currentSessionToken(): String? = token
 
     fun setSessionToken(value: String?) {
         synchronized(lock) {
             token = value
+            unsupportedCapabilities.clear()
             clearResponseCache()
         }
     }
@@ -134,6 +143,9 @@ class HappyClawApiClient(
         authenticated: Boolean = true,
         headers: Map<String, String> = emptyMap(),
     ): Wire {
+        val capability = ServerCapability.forRequest(method, path)
+        if (capability != null && isUnsupported(capability))
+            throw HappyClawApiError.UnsupportedEndpoint(capability)
         val url =
             baseUrl
                 .newBuilder()
@@ -223,6 +235,10 @@ class HappyClawApiClient(
         if (result.code == 401) {
             clearResponseCache()
             throw HappyClawApiError.Unauthorized()
+        }
+        if (result.code == 404 && capability != null) {
+            synchronized(lock) { unsupportedCapabilities += capability }
+            throw HappyClawApiError.UnsupportedEndpoint(capability)
         }
         if (result.code !in 200..299) {
             val error =

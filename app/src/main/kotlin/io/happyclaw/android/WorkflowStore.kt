@@ -26,6 +26,7 @@ data class ChatSessionState(
 )
 
 data class WorkflowState(
+    val unsupported: Set<ServerCapability> = emptySet(),
     val chats: Map<String, ChatSessionState> = emptyMap(),
     val files: Map<String, List<WorkspaceFileEntry>> = emptyMap(),
     val filePaths: Map<String, String> = emptyMap(),
@@ -101,6 +102,9 @@ class WorkflowStore(
     private fun chat(key: String) = state().workflow.chats[key] ?: ChatSessionState()
     private fun edit(key: String, block: (ChatSessionState) -> ChatSessionState) = update { it.copy(workflow = it.workflow.copy(chats = it.workflow.chats + (key to block(it.workflow.chats[key] ?: ChatSessionState())))) }
     private fun work(block: (WorkflowState) -> WorkflowState) = update { it.copy(workflow = block(it.workflow)) }
+    fun unsupported(error: HappyClawApiError.UnsupportedEndpoint) {
+        work { it.copy(unsupported = it.unsupported + error.capability) }
+    }
     private fun reducer(key: String) = reducers.getOrPut(key) { StreamTurnReducer() }
     private fun publish(key: String) { val r = reducer(key); edit(key) { it.copy(partial = r.partialText, steps = r.steps, streaming = r.isStreaming, phase = r.phaseLabel) } }
     private fun command(id: String, block: suspend () -> Unit): Job? {
@@ -109,6 +113,7 @@ class WorkflowStore(
         return scope().launch {
             try { block(); ensureActive(); onMutation() }
             catch (e: CancellationException) { throw e }
+            catch (e: HappyClawApiError.UnsupportedEndpoint) { ensureActive(); unsupported(e) }
             catch (e: Exception) { ensureActive(); if (e is HappyClawApiError.Unauthorized) unauthorized() else work { it.copy(error = e.message ?: "") } }
             finally { if (isActive) work { it.copy(busy = it.busy - id) } }
         }
@@ -243,6 +248,7 @@ class WorkflowStore(
                         try { block() }
                         catch (e: CancellationException) { throw e }
                         catch (e: HappyClawApiError.Unauthorized) { throw e }
+                        catch (e: HappyClawApiError.UnsupportedEndpoint) { currentCoroutineContext().ensureActive(); unsupported(e) }
                         catch (e: Exception) { currentCoroutineContext().ensureActive(); edit(key) { it.copy(error = e.message) } }
                     }
                     part { val queue = guarded { api.followUps(key) }; handle(HappyClawSocketEvent.FollowUpUpdate(key, queue, null)) }
@@ -348,6 +354,7 @@ class WorkflowStore(
         }
     }
     fun trace(message: ChatMessage, force: Boolean = false): Job? {
+        if (ServerCapability.turnTraces in state().workflow.unsupported) return null
         val turn = message.turnId ?: return null; val key = "${message.chatJid}:$turn"
         if (!force && key in state().workflow.traces || key in state().workflow.loadingTraces) return null
         return command("trace:$key") {
@@ -356,6 +363,7 @@ class WorkflowStore(
                 val result = if (state().isDemo) TurnTraceData(turn, steps = message.steps) else guarded { service()!!.trace(message.chatJid, turn) }
                 work { it.copy(traces = it.traces + (key to result)) }
             } catch (e: CancellationException) { throw e }
+            catch (e: HappyClawApiError.UnsupportedEndpoint) { currentCoroutineContext().ensureActive(); unsupported(e) }
             catch (e: Exception) { currentCoroutineContext().ensureActive(); work { it.copy(traceErrors = it.traceErrors + key) }; throw e }
             finally { if (currentCoroutineContext().isActive) work { it.copy(loadingTraces = it.loadingTraces - key) } }
         }

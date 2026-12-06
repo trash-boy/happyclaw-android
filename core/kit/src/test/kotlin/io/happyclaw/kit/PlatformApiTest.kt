@@ -104,11 +104,11 @@ class PlatformApiTest {
         c.toggleSkill("s", false)
         assertEquals("PATCH", s.takeRequest(2, TimeUnit.SECONDS)!!.method)
         s.reply(
-            """{"items":[{"id":"a","type":"stdio","runtimeAvailable":false},{"id":"b","enabled":false},{"id":"c","enabled":false,"status":"custom"}]}"""
+            """{"items":[{"id":"a","type":"stdio","runtimeAvailable":false},{"id":"b","enabled":false},{"id":"c","enabled":false,"status":"custom"},{"id":"d","command":"npx","args":[]},{"id":"e","url":"https://x"}]}"""
         )
         val mcp = c.fetchMcpServers()
-        assertEquals(listOf("unavailable", "disabled", "custom"), mcp.map { it.status })
-        assertEquals("stdio", mcp.first().transport)
+        assertEquals(listOf("unavailable", "disabled", "custom", "connected", "connected"), mcp.map { it.status })
+        assertEquals(listOf("stdio", null, null, "stdio", "http"), mcp.map { it.transport })
         assertEquals("/api/mcp-servers", s.path())
         s.reply()
         c.toggleMcpServer("a", true)

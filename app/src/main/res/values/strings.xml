@@ -1,4 +1,5 @@
 <resources>
+    <string name="server_unsupported">当前服务端版本不支持</string>
     <string name="app_name">HappyClaw</string>
     <string name="tagline">原生 Android 工作台</string>
     <string name="server_url">服务器地址</string>

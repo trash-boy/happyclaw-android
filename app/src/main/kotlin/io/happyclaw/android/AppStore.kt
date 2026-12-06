@@ -316,10 +316,16 @@ class AppStore(
                     }
                     AppTab.agents -> { val items = client.agents(); ensureActive(); mutableState.update { it.copy(banner = null, data = it.data.copy(agents = items)) } }
                     AppTab.automations -> {
-                        val items = client.automations()
-                        ensureActive()
-                        mutableState.update { it.copy(banner = null, data = it.data.copy(automations = items)) }
-                        persistSnapshot()
+                        try {
+                            val items = client.automations()
+                            ensureActive()
+                            mutableState.update { it.copy(banner = null, data = it.data.copy(automations = items)) }
+                            persistSnapshot()
+                        } catch (e: HappyClawApiError.UnsupportedEndpoint) {
+                            ensureActive()
+                            workflows.unsupported(e)
+                            mutableState.update { it.copy(banner = null) }
+                        }
                         val work = client.workItems()
                         ensureActive()
                         mutableState.update { it.copy(workflow = it.workflow.copy(workItems = work)) }
@@ -329,6 +335,11 @@ class AppStore(
                 persistSnapshot()
                 if (key == AppTab.workspaces) workflows.loadSession()
             } catch (e: CancellationException) { throw e }
+            catch (e: HappyClawApiError.UnsupportedEndpoint) {
+                ensureActive()
+                workflows.unsupported(e)
+                mutableState.update { it.copy(banner = null) }
+            }
             catch (e: Exception) {
                 ensureActive()
                 if (e is HappyClawApiError.Unauthorized) expire(R.string.login_expired)

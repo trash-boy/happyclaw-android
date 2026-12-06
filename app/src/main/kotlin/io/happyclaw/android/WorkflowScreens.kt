@@ -36,7 +36,7 @@ internal fun WorkflowContent(tab: io.happyclaw.domain.AppTab, state: AppState, m
         when (tab) {
             io.happyclaw.domain.AppTab.chat -> ChatScreen(state, workflows, select)
             io.happyclaw.domain.AppTab.workspaces -> WorkspacesScreen(state, workflows, select)
-            io.happyclaw.domain.AppTab.agents -> AgentsScreen(state)
+            io.happyclaw.domain.AppTab.agents -> if (ServerCapability.agentProfiles in state.workflow.unsupported) Text(stringResource(R.string.server_unsupported)) else AgentsScreen(state)
             io.happyclaw.domain.AppTab.automations -> AutomationsScreen(state, workflows)
             else -> Unit
         }
@@ -86,15 +86,17 @@ private fun ColumnScope.ChatScreen(state: AppState, store: WorkflowStore, select
         Column(Modifier.padding(20.dp).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp)) {
             Text(stringResource(R.string.inspector), style = MaterialTheme.typography.titleLarge)
             Text(key.orEmpty())
-            Row(horizontalArrangement = Arrangement.spacedBy(16.dp)) {
+            if (chat.context != null && ServerCapability.contextUsage !in state.workflow.unsupported) Row(horizontalArrangement = Arrangement.spacedBy(16.dp)) {
                 CircularProgressIndicator(progress = { ((chat.context?.percentage ?: 0.0) / 100).toFloat().coerceIn(0f, 1f) }, modifier = Modifier.size(44.dp))
                 Text(stringResource(R.string.context_usage, chat.context?.usedTokens ?: 0, chat.context?.contextWindow ?: 0, chat.context?.percentage ?: 0.0))
             }
             Text(state.data.workspaces.find { it.jid == state.data.selectedWorkspaceJid }?.let { "${it.agentProfileName.orEmpty()} · ${it.executionMode.orEmpty()} · ${it.folder}" }.orEmpty())
-            TextButton(onClick = { inspector = false; models = true }) { Text(chat.model?.triggerLabel ?: stringResource(R.string.model_picker)) }
+            if (chat.model != null && ServerCapability.modelSelection !in state.workflow.unsupported && ServerCapability.modelOptions !in state.workflow.unsupported) {
+                TextButton(onClick = { inspector = false; models = true }) { Text(chat.model.triggerLabel) }
+            } else if (ServerCapability.modelSelection in state.workflow.unsupported || ServerCapability.modelOptions in state.workflow.unsupported) Text(stringResource(R.string.server_unsupported))
         }
     }
-    if (models) ModelPicker(chat, state.data.favoriteModelKeys, state.workflow.busy.any { it.startsWith("model:") }, store, { models = false })
+    if (models && ServerCapability.modelSelection !in state.workflow.unsupported && ServerCapability.modelOptions !in state.workflow.unsupported) ModelPicker(chat, state.data.favoriteModelKeys, state.workflow.busy.any { it.startsWith("model:") }, store, { models = false })
     val listState = rememberLazyListState()
     val nearBottom by remember { derivedStateOf { listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index?.let { it >= listState.layoutInfo.totalItemsCount - 3 } ?: true } }
     LaunchedEffect(key) { if (chat.messages.isNotEmpty()) listState.scrollToItem((chat.messages.size - 1).coerceAtLeast(0)) }
@@ -114,7 +116,7 @@ private fun ColumnScope.ChatScreen(state: AppState, store: WorkflowStore, select
         }
         chat.error?.let { error -> item { Text(error, color = MaterialTheme.colorScheme.error) } }
     }
-    if (chat.followUps.isNotEmpty()) {
+    if (chat.followUps.isNotEmpty() && ServerCapability.followUps !in state.workflow.unsupported) {
         LazyColumn(Modifier.heightIn(max = 140.dp)) {
             items(chat.followUps, key = { it.id }) { item -> FollowUpRow(item, store, item.id.let { "follow:$it" in state.workflow.busy }) }
         }
@@ -128,7 +130,7 @@ private fun ColumnScope.ChatScreen(state: AppState, store: WorkflowStore, select
     Row(Modifier.fillMaxWidth().imePadding(), horizontalArrangement = Arrangement.SpaceBetween) {
         TextButton(onClick = { imageTarget = Triple(key, store, store.generation); photoPicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)) }, enabled = key != null && chat.images.size < 10) { Text(stringResource(R.string.attach_image)) }
         if (chat.streaming) {
-            TextButton(onClick = { store.mode(if (chat.mode == FollowUpMode.queue) FollowUpMode.steer else FollowUpMode.queue) }) { Text(stringResource(if (chat.mode == FollowUpMode.queue) R.string.queue else R.string.steer)) }
+            if (ServerCapability.followUps !in state.workflow.unsupported) TextButton(onClick = { store.mode(if (chat.mode == FollowUpMode.queue) FollowUpMode.steer else FollowUpMode.queue) }) { Text(stringResource(if (chat.mode == FollowUpMode.queue) R.string.queue else R.string.steer)) }
             TextButton(onClick = { store.stop() }) { Text(stringResource(R.string.stop)) }
         }
         Button(onClick = { store.send() }, enabled = (!chat.sending || state.isDemo && chat.streaming) && !state.offline && (chat.draft.isNotBlank() || chat.images.isNotEmpty())) { Text(stringResource(R.string.send)) }
@@ -165,8 +167,9 @@ private fun MessageCard(message: ChatMessage, state: AppState, store: WorkflowSt
                 if (details) {
                     val steps = state.workflow.traces[traceKey]?.resolvedSteps ?: message.steps.orEmpty()
                     Steps(steps) { store.send(it) }
+                    if (ServerCapability.turnTraces in state.workflow.unsupported) Text(stringResource(R.string.server_unsupported))
                     if (traceKey in state.workflow.loadingTraces) LinearProgressIndicator()
-                    if (traceKey in state.workflow.traceErrors) TextButton(onClick = { store.trace(message, true) }) { Text(stringResource(R.string.trace_retry)) }
+                    if (traceKey in state.workflow.traceErrors && ServerCapability.turnTraces !in state.workflow.unsupported) TextButton(onClick = { store.trace(message, true) }) { Text(stringResource(R.string.trace_retry)) }
                 }
             }
             message.workflowRuns.orEmpty().forEach { run -> Text("${run.workflowName.orEmpty()} · ${run.summary} · ${run.status}") }
@@ -386,11 +389,13 @@ private fun AutomationsScreen(state: AppState, store: WorkflowStore) {
     Row {
         FilterChip(!workItems, { workItems = false }, label = { Text(stringResource(R.string.scheduled)) })
         FilterChip(workItems, { workItems = true }, label = { Text(stringResource(R.string.work_items)) })
-        TextButton(onClick = { create = true }, enabled = state.data.workspaces.isNotEmpty()) { Text(stringResource(R.string.create)) }
+        if (ServerCapability.automations !in state.workflow.unsupported) TextButton(onClick = { create = true }, enabled = state.data.workspaces.isNotEmpty()) { Text(stringResource(R.string.create)) }
     }
     OutlinedTextField(search, { search = it }, Modifier.fillMaxWidth(), label = { Text(stringResource(R.string.search)) })
     LazyColumn(verticalArrangement = Arrangement.spacedBy(10.dp), contentPadding = PaddingValues(vertical = 12.dp)) {
-        if (workItems) {
+        if ((workItems && ServerCapability.workItems in state.workflow.unsupported) || (!workItems && ServerCapability.automations in state.workflow.unsupported)) {
+            item { Text(stringResource(R.string.server_unsupported)) }
+        } else if (workItems) {
             items(state.workflow.workItems.filter { it.title.contains(search, true) || it.summary.orEmpty().contains(search, true) || it.workspaceName.orEmpty().contains(search, true) }, key = { it.id }) { item -> Card(Modifier.fillMaxWidth()) { Column(Modifier.padding(12.dp)) { Text(item.title, style = MaterialTheme.typography.titleMedium); Text(if (item.status == "waiting_human") stringResource(R.string.waiting_human) else workflowStatus(item.status)); Text(item.summary.orEmpty()); Text("${item.workspaceName.orEmpty()} · ${item.updatedAt.orEmpty()}") } } }
         } else {
             items(state.data.automations.filter { it.name.contains(search, true) || it.prompt.orEmpty().contains(search, true) }, key = { it.id }) { item -> Card(Modifier.fillMaxWidth()) { Column(Modifier.padding(12.dp)) {

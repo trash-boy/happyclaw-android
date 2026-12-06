@@ -1,7 +1,6 @@
 package io.happyclaw.kit
 
 import java.util.concurrent.TimeUnit
-import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeoutOrNull
@@ -41,114 +40,129 @@ class LiveE2ETest {
             }
             .build()
         try {
-            endpoint("API") {
+            val checks = LiveEndpointChecks()
+            checks.endpoint("API") {
                 HappyClawApiClient(env("HAPPYCLAW_E2E_URL")!!, client = transport, enableResponseCache = false)
-            }.use { client ->
-                assertTrue("authStatus", endpoint("authStatus") { client.authStatus() }.initialized)
-                val login = endpoint("login") {
-                    when (val outcome = client.login(env("HAPPYCLAW_E2E_USERNAME")!!, env("HAPPYCLAW_E2E_PASSWORD")!!)) {
+            }?.use { client ->
+                checks.endpoint("authStatus") { assertTrue(client.authStatus().initialized) }
+                val login = checks.endpoint("login") {
+                    val outcome = client.login(env("HAPPYCLAW_E2E_USERNAME")!!, env("HAPPYCLAW_E2E_PASSWORD")!!)
+                    val authenticated = when (outcome) {
                         is LoginOutcome.Authenticated -> outcome
                         is LoginOutcome.MfaRequired -> {
                             val code = env("HAPPYCLAW_E2E_2FA")
                             assertNotNull("login/2fa requires HAPPYCLAW_E2E_2FA", code)
-                            endpoint("login/2fa") { client.verifyTwoFactor(outcome.challenge, code!!) }
+                            client.verifyTwoFactor(outcome.challenge, code!!)
                         }
                     }
+                    // Accept bearer or cookie credentials. Stock servers only send Set-Cookie.
+                    assertTrue(authenticated.sessionToken.isNotEmpty())
+                    authenticated
                 }
-                // Accept either bearer or cookie credentials. Stock servers only send Set-Cookie.
-                assertTrue("login", login.sessionToken.isNotEmpty())
-                assertTrue("me", endpoint("me") { client.me() }.user.username.isNotEmpty())
-
-                val bundle = endpoint("fetchWorkspacesWithSessions") { client.fetchWorkspacesWithSessions() }
-                count("fetchWorkspacesWithSessions", bundle.workspaces.size)
-                assertTrue("fetchWorkspacesWithSessions", bundle.workspaces.isNotEmpty())
-                val workspaces = endpoint("fetchWorkspaces") { client.fetchWorkspaces() }
-                count("fetchWorkspaces", workspaces.size)
-
-                // Exercise the standalone sessions read even when the bundle includes sessions.
-                var firstSession: Pair<WorkspaceGroup, SessionInfo>? = null
-                for (workspace in bundle.workspaces) {
-                    val sessions = endpoint("fetchSessions") { client.fetchSessions(workspace.jid) }
-                    count("fetchSessions", sessions.size)
-                    if (sessions.isNotEmpty()) {
-                        firstSession = workspace to sessions.first()
-                        break
+                checks.endpoint("me") { assertTrue(client.me().user.username.isNotEmpty()) }
+                val bundle = checks.endpoint("fetchWorkspacesWithSessions") {
+                    client.fetchWorkspacesWithSessions().also {
+                        count("fetchWorkspacesWithSessions", it.workspaces.size)
+                        assertTrue(it.workspaces.isNotEmpty())
                     }
                 }
-                assertNotNull("fetchSessions count=0", firstSession)
-                val (workspace, session) = firstSession!!
-                val runtimeJid = SessionAddress.runtimeJid(workspace.jid, session.id)
-                val page = endpoint("fetchMessagesPage") {
-                    client.fetchMessagesPage(workspace.jid, session.id, limit = 10)
-                }
-                count("fetchMessagesPage", page.messages.size)
-                assertChronological(page.messages)
-                if (page.hasMore && page.messages.isNotEmpty()) {
-                    val cursor = page.messages.first().timestamp
-                    val older = endpoint("fetchMessagesPage/before") {
-                        client.fetchMessagesPage(workspace.jid, session.id, limit = 3, before = cursor)
+                val workspaces = checks.endpoint("fetchWorkspaces") {
+                    client.fetchWorkspaces().also { count("fetchWorkspaces", it.size) }
+                } ?: bundle?.workspaces.orEmpty()
+                // Exercise standalone reads even when bundled sessions are present. A failed
+                // workspace must not prevent checking other workspaces or platform endpoints.
+                val candidates = mutableListOf<Pair<WorkspaceGroup, SessionInfo>>()
+                for (workspace in workspaces) {
+                    val sessions = checks.endpoint("fetchSessions") {
+                        client.fetchSessions(workspace.jid).also { count("fetchSessions", it.size) }
                     }
-                    count("fetchMessagesPage/before", older.messages.size)
-                    assertChronological(older.messages)
-                    assertTrue("fetchMessagesPage/before", older.messages.all { it.timestamp <= cursor })
+                    (sessions ?: bundle?.sessionsByWorkspace?.get(workspace.jid).orEmpty())
+                        .forEach { candidates += workspace to it }
                 }
-                val messages = endpoint("fetchMessages") { client.fetchMessages(workspace.jid, session.id, limit = 20) }
-                count("fetchMessages", messages.size)
-                assertChronological(messages)
-                messages.lastOrNull { it.isFromMe && it.turnId != null }?.turnId?.let { turnId ->
-                    val trace = endpoint("fetchTurnTrace") { client.fetchTurnTrace(runtimeJid, turnId) }
-                    assertTrue("fetchTurnTrace", trace.turnId == turnId)
-                }
-                count("fetchFollowUps", endpoint("fetchFollowUps") { client.fetchFollowUps(runtimeJid) }.size)
-                // Swift permits context usage to be unavailable for an idle/uninitialized session.
-                endpoint("fetchContextUsage") {
-                    try {
-                        client.fetchContextUsage(workspace.jid, session.id)
-                    } catch (_: HappyClawApiError.ServerError) {
-                        null
+                checks.endpoint("fetchSessions/nonempty") { assertTrue(candidates.isNotEmpty()) }
+                val populated = firstPopulatedSession(candidates, checks) { (workspace, session) ->
+                    client.fetchMessagesPage(workspace.jid, session.id, limit = 10).also {
+                        count("fetchMessagesPage", it.messages.size)
+                        assertChronological(it.messages)
                     }
                 }
-                count("fetchFiles", endpoint("fetchFiles") { client.fetchFiles(workspace.jid, session.id) }.size)
-                val options = endpoint("fetchModelOptions") { client.fetchModelOptions(workspace.jid) }
-                count("fetchModelOptions", options.size)
-                assertTrue("fetchModelOptions", options.isNotEmpty())
-                endpoint("fetchModelSelection") { client.fetchModelSelection(workspace.jid, session.id) }
-                count("fetchMemoryItems", endpoint("fetchMemoryItems") { client.fetchMemoryItems(workspace.jid) }.size)
-                count("fetchMemoryItems/search", endpoint("fetchMemoryItems/search") {
-                    client.fetchMemoryItems(workspace.jid, query = "e2e_mem")
-                }.size)
-
-                val profiles = endpoint("fetchAgentProfiles") { client.fetchAgentProfiles() }
-                count("fetchAgentProfiles", profiles.size)
-                assertTrue("fetchAgentProfiles", profiles.isNotEmpty())
-                assertTrue("fetchAgentProfiles", profiles.any { it.isBuiltIn })
-                val automations = endpoint("fetchAutomations") { client.fetchAutomations() }
-                count("fetchAutomations", automations.size)
-                automations.firstOrNull()?.let { automation ->
-                    val runs = endpoint("fetchAutomationRuns") { client.fetchAutomationRuns(automation.id) }
-                    count("fetchAutomationRuns", runs.size)
-                    assertTrue("fetchAutomationRuns", runs.firstOrNull()?.let { it.startedAt != null } ?: true)
+                if (populated == null) println("[E2E] fetchMessagesPage/before skipped (no messages in first 5 sessions)")
+                // Other session endpoints still run when all five sampled sessions are empty.
+                val selected = populated?.first ?: candidates.firstOrNull()
+                selected?.let { (workspace, session) ->
+                    val runtimeJid = SessionAddress.runtimeJid(workspace.jid, session.id)
+                    val page = populated?.second
+                    if (page != null) {
+                        // Exercise the cursor even if this session fits in the first page.
+                        val cursor = page.messages.first().timestamp
+                        checks.endpoint("fetchMessagesPage/before") {
+                            val older = client.fetchMessagesPage(workspace.jid, session.id, limit = 3, before = cursor)
+                            count("fetchMessagesPage/before", older.messages.size)
+                            assertChronological(older.messages)
+                            assertTrue(older.messages.all { it.timestamp <= cursor })
+                        }
+                    }
+                    val messages = checks.endpoint("fetchMessages") {
+                        client.fetchMessages(workspace.jid, session.id, limit = 20).also {
+                            count("fetchMessages", it.size)
+                            assertChronological(it)
+                        }
+                    }
+                    (messages ?: page?.messages.orEmpty()).lastOrNull { it.isFromMe && it.turnId != null }?.turnId?.let { turnId ->
+                        checks.endpoint("fetchTurnTrace", optional = true) { assertEquals(turnId, client.fetchTurnTrace(runtimeJid, turnId).turnId) }
+                    }
+                    checks.endpoint("fetchFollowUps", optional = true) { count("fetchFollowUps", client.fetchFollowUps(runtimeJid).size) }
+                    checks.endpoint("fetchContextUsage", optional = true) { client.fetchContextUsage(workspace.jid, session.id) }
+                    checks.endpoint("fetchFiles") { count("fetchFiles", client.fetchFiles(workspace.jid, session.id).size) }
+                    checks.endpoint("fetchModelOptions", optional = true) {
+                        val options = client.fetchModelOptions(workspace.jid)
+                        count("fetchModelOptions", options.size)
+                        assertTrue(options.isNotEmpty())
+                    }
+                    checks.endpoint("fetchModelSelection", optional = true) { client.fetchModelSelection(workspace.jid, session.id) }
+                    checks.endpoint("fetchMemoryItems", optional = true) { count("fetchMemoryItems", client.fetchMemoryItems(workspace.jid).size) }
+                    checks.endpoint("fetchMemoryItems/search", optional = true) { count("fetchMemoryItems/search", client.fetchMemoryItems(workspace.jid, query = "e2e_mem").size) }
                 }
-                count("fetchWorkItems", endpoint("fetchWorkItems") { client.fetchWorkItems() }.size)
-                count("fetchSkills", endpoint("fetchSkills") { client.fetchSkills() }.size)
-                val mcps = endpoint("fetchMcpServers") { client.fetchMcpServers() }
-                count("fetchMcpServers", mcps.size)
-                assertTrue("fetchMcpServers", mcps.firstOrNull()?.let { it.transport != null } ?: true)
-                count("fetchPlugins", endpoint("fetchPlugins") { client.fetchPlugins() }.size)
-                count("fetchChannelAccounts", endpoint("fetchChannelAccounts") { client.fetchChannelAccounts() }.size)
-                val usage = endpoint("fetchUsageSummary") { client.fetchUsageSummary() }
-                count("fetchUsageSummary", usage.totalTokens)
-                count("fetchUsageSummary/byModel", usage.byModel.size)
-                val monitor = endpoint("fetchMonitorStatus") { client.fetchMonitorStatus() }
-                assertTrue("fetchMonitorStatus", monitor.healthy)
-                assertTrue("fetchMonitorStatus", monitor.uptimeDisplay.isNotEmpty())
-
-                endpoint("ws") {
+                checks.endpoint("fetchAgentProfiles", optional = true) {
+                    val profiles = client.fetchAgentProfiles()
+                    count("fetchAgentProfiles", profiles.size)
+                    assertTrue(profiles.isNotEmpty())
+                    assertTrue(profiles.any { it.isBuiltIn })
+                }
+                val automations = checks.endpoint("fetchAutomations", optional = true) {
+                    client.fetchAutomations().also { count("fetchAutomations", it.size) }
+                }
+                automations?.firstOrNull()?.let { automation ->
+                    checks.endpoint("fetchAutomationRuns", optional = true) {
+                        val runs = client.fetchAutomationRuns(automation.id)
+                        count("fetchAutomationRuns", runs.size)
+                        assertTrue(runs.firstOrNull()?.let { it.startedAt != null } ?: true)
+                    }
+                }
+                checks.endpoint("fetchWorkItems", optional = true) { count("fetchWorkItems", client.fetchWorkItems().size) }
+                checks.endpoint("fetchSkills", optional = true) { count("fetchSkills", client.fetchSkills().size) }
+                checks.endpoint("fetchMcpServers", optional = true) {
+                    val mcps = client.fetchMcpServers()
+                    count("fetchMcpServers", mcps.size)
+                    assertTrue(mcps.firstOrNull()?.let { it.transport != null } ?: true)
+                }
+                checks.endpoint("fetchPlugins", optional = true) { count("fetchPlugins", client.fetchPlugins().size) }
+                checks.endpoint("fetchChannelAccounts", optional = true) { count("fetchChannelAccounts", client.fetchChannelAccounts().size) }
+                checks.endpoint("fetchUsageSummary", optional = true) {
+                    val usage = client.fetchUsageSummary()
+                    count("fetchUsageSummary", usage.totalTokens)
+                    count("fetchUsageSummary/byModel", usage.byModel.size)
+                }
+                checks.endpoint("fetchMonitorStatus", optional = true) {
+                    val monitor = client.fetchMonitorStatus()
+                    assertTrue(monitor.healthy)
+                    assertTrue(monitor.uptimeDisplay.isNotEmpty())
+                }
+                if (login != null) checks.endpoint("ws") {
                     HappyClawWebSocketClient(env("HAPPYCLAW_E2E_URL")!!, login.sessionToken, client = transport).use { socket ->
                         var connected = false
                         var snapshots = 0
                         try {
-                            // One total wall-clock deadline. Older servers may omit the snapshot.
                             withTimeoutOrNull(15_000) {
                                 socket.events().first { event ->
                                     when (event) {
@@ -162,13 +176,14 @@ class LiveE2ETest {
                             }
                             count("ws/Connected", if (connected) 1 else 0)
                             count("ws/active_run_snapshot", snapshots)
-                            assertTrue("ws/Connected count=0", connected)
+                            assertTrue(connected)
                         } finally {
                             socket.disconnect()
                         }
                     }
                 }
             }
+            checks.assertNoFailures()
         } finally {
             transport.dispatcher.cancelAll()
             transport.connectionPool.evictAll()
@@ -182,21 +197,4 @@ class LiveE2ETest {
 
     private fun count(endpoint: String, count: Int) = println("[E2E] $endpoint count=$count")
 
-    private suspend fun <T> endpoint(name: String, action: suspend () -> T): T {
-        println("[E2E] $name")
-        return try {
-            action()
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            // Server/decoder/transport exceptions can contain response bodies or credential URLs.
-            // Do not attach their message or cause to JUnit/Gradle reports.
-            val status = when (e) {
-                is HappyClawApiError.ServerError -> " HTTP ${e.status}"
-                is HappyClawApiError.Unauthorized -> " HTTP 401"
-                else -> ""
-            }
-            throw AssertionError("$name$status")
-        }
-    }
 }
