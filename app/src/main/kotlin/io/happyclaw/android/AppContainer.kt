@@ -8,44 +8,37 @@ import androidx.datastore.preferences.preferencesDataStore
 import io.happyclaw.domain.AppearancePreferences
 import io.happyclaw.kit.*
 import java.io.File
+import java.io.IOException
+import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.map
 import kotlinx.serialization.encodeToString
-import okhttp3.Cache
 
 private val Context.appearanceDataStore by preferencesDataStore("appearance")
 
-class AppearanceStore(private val context: Context) {
+class AppearanceStore(private val context: Context) : AppearanceRepository {
     private val key = stringPreferencesKey("preferences")
-    val preferences =
-        context.appearanceDataStore.data.map { values ->
-            values[key]?.let { HappyClawJson.decodeFromString<AppearancePreferences>(it) }
-                ?: AppearancePreferences()
-        }
+    override val preferences = context.appearanceDataStore.data
+        .catch { if (it is IOException) emit(androidx.datastore.preferences.core.emptyPreferences()) else throw it }
+        .map { values -> decodeAppearance(values[key]) }
 
-    suspend fun save(value: AppearancePreferences) {
+    override suspend fun save(value: AppearancePreferences) {
         context.appearanceDataStore.edit { it[key] = HappyClawJson.encodeToString(value) }
     }
 }
 
+internal fun decodeAppearance(raw: String?): AppearancePreferences =
+    raw?.let { runCatching { HappyClawJson.decodeFromString<AppearancePreferences>(it) }.getOrNull() }
+        ?: AppearancePreferences()
+
 class AppContainer(context: Context) {
-    private val http =
-        HappyClawApiClient.defaultClient
-            .newBuilder()
-            .cache(Cache(File(context.cacheDir, "http"), 120L * 1024 * 1024))
-            .build()
+    // Authenticated snapshots are account-scoped above. Avoid a shared HTTP disk cache across logins.
+    private val http = HappyClawApiClient.defaultClient
     val credentials: CredentialStore = KeystoreCredentialStore(context.applicationContext)
     val appearance = AppearanceStore(context.applicationContext)
-
-    fun api(credentials: ServerCredentials) =
-        HappyClawApiClient(
-            credentials.serverURL,
-            credentials.sessionToken,
-            client = http,
-            enableResponseCache = true,
-        )
-
-    fun socket(credentials: ServerCredentials) =
-        HappyClawWebSocketClient(credentials.serverURL, credentials.sessionToken, client = http)
+    val appStore = AppStore(credentials, appearance,
+        serviceFactory = { server, token -> ApiAppService(HappyClawApiClient(server, token, client = http, enableResponseCache = true)) },
+        snapshots = DiskStateSnapshotStore(File(context.cacheDir, "state-v1")),
+        socketFactory = { ApiAppSocket(HappyClawWebSocketClient(it.serverURL, it.sessionToken, client = http)) })
 }
 
 class HappyClawApplication : Application() {

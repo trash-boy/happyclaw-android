@@ -37,7 +37,7 @@ class HappyClawWebSocketClient(
 
         data class Text(val text: String) : Frame
 
-        data class End(val reason: String?) : Frame
+        data class End(val reason: String?, val status: Int? = null) : Frame
     }
 
     fun events(): Flow<HappyClawSocketEvent> =
@@ -96,7 +96,7 @@ class HappyClawWebSocketClient(
                                         t: Throwable,
                                         response: Response?,
                                     ) {
-                                        frames.trySend(Frame.End(t.message))
+                                        frames.trySend(Frame.End(t.message, response?.code))
                                     }
 
                                     override fun onClosing(
@@ -140,6 +140,7 @@ class HappyClawWebSocketClient(
                                     parseFrame(frame.text)?.let { send(it) }
                                 }
                                 is Frame.End -> {
+                                    if (frame.status == 401) throw HappyClawApiError.Unauthorized()
                                     send(HappyClawSocketEvent.Disconnected(frame.reason))
                                     break@loop
                                 }

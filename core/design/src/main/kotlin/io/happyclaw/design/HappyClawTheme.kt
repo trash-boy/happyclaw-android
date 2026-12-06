@@ -1,5 +1,9 @@
 package io.happyclaw.design
 
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.unit.dp
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -347,7 +351,20 @@ fun HappyClawTheme(
         LocalHappyClawTokens provides tokens,
         LocalHappyClawBrandAccent provides accent,
     ) {
-        MaterialTheme(colorScheme = tokens.colorScheme(), content = content)
+        val font = when (preferences.fontFamily) {
+            HCFontFamily.system -> FontFamily.Default
+            HCFontFamily.rounded -> FontFamily(android.graphics.Typeface.create("sans-serif-rounded", android.graphics.Typeface.NORMAL))
+            HCFontFamily.serif -> FontFamily.Serif
+            HCFontFamily.mono -> FontFamily.Monospace
+        }
+        val typography = remember(font, preferences.textSize) {
+            happyClawTypography(font, preferences.textSize.multiplier.toFloat())
+        }
+        val scheme = preferences.resolvedScheme(dark)
+        MaterialTheme(colorScheme = tokens.colorScheme(), typography = typography,
+            shapes = Shapes(small = RoundedCornerShape(scheme.cardCornerRadius.dp),
+                medium = RoundedCornerShape(scheme.cardCornerRadius.dp),
+                large = RoundedCornerShape(scheme.bubbleCornerRadius.dp)), content = content)
     }
 }
 
@@ -359,4 +376,17 @@ object HappyClawMetrics {
     const val pagePadding = 16
     const val cardPadding = 14
     const val sectionSpacing = 18
+}
+
+/** Scale Compose typography while preserving the user's Android accessibility font scaling. */
+internal fun happyClawTypography(font: FontFamily, scale: Float): Typography {
+    fun TextStyle.scaled() = copy(fontFamily = font, fontSize = fontSize * scale, lineHeight = lineHeight * scale)
+    val base = Typography()
+    return Typography(
+        displayLarge = base.displayLarge.scaled(), displayMedium = base.displayMedium.scaled(), displaySmall = base.displaySmall.scaled(),
+        headlineLarge = base.headlineLarge.scaled(), headlineMedium = base.headlineMedium.scaled(), headlineSmall = base.headlineSmall.scaled(),
+        titleLarge = base.titleLarge.scaled(), titleMedium = base.titleMedium.scaled(), titleSmall = base.titleSmall.scaled(),
+        bodyLarge = base.bodyLarge.scaled(), bodyMedium = base.bodyMedium.scaled(), bodySmall = base.bodySmall.scaled(),
+        labelLarge = base.labelLarge.scaled(), labelMedium = base.labelMedium.scaled(), labelSmall = base.labelSmall.scaled(),
+    )
 }

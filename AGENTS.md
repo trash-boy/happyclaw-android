@@ -41,3 +41,4 @@ Dependency rule: `kit` ← `domain` ← `design`/`app`. `kit` and `domain` must 
 - Every non-trivial pure-logic port (`StreamTurnReducer`, `SessionOrdering`, URL normalization, model decoding) gets unit tests, porting the Swift test cases where they exist.
 - Before finishing any task run: `./gradlew assembleDebug testDebugUnitTest :core:kit:test :core:domain:test` and make it pass. Do not mark work done with failing builds/tests; report honestly what is unfinished.
 - Keep commits out of your work — the reviewer commits.
+- Never run adb or touch connected devices/emulators; local Gradle + JVM tests only.

@@ -22,11 +22,12 @@ class KeystoreCredentialStore(context: Context) : CredentialStore {
         context.getSharedPreferences("happyclaw_credentials", Context.MODE_PRIVATE)
     private val lock = Any()
 
-    private fun key(): SecretKey {
+    private fun key(create: Boolean = true): SecretKey {
         val store = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
         (store.getKey(ALIAS, null) as? SecretKey)?.let {
             return it
         }
+        check(create) { "Credential key missing" }
         return KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore")
             .apply {
                 init(
@@ -46,18 +47,23 @@ class KeystoreCredentialStore(context: Context) : CredentialStore {
     override suspend fun read(): ServerCredentials? =
         withContext(Dispatchers.IO) {
             synchronized(lock) {
-                val record = preferences.getString("record", null) ?: return@synchronized null
-                val bytes = Base64.decode(record, Base64.NO_WRAP)
-                require(bytes.size >= 28) { "Invalid credential record" }
-                val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-                cipher.init(
-                    Cipher.DECRYPT_MODE,
-                    key(),
-                    GCMParameterSpec(128, bytes.copyOfRange(0, 12)),
-                )
-                cipher.updateAAD(ALIAS.toByteArray())
-                HappyClawJson.decodeFromString<ServerCredentials>(
-                    cipher.doFinal(bytes.copyOfRange(12, bytes.size)).decodeToString()
+                readCredentialRecord(
+                    readRecord = { preferences.getString("record", null) },
+                    decrypt = { record ->
+                        val bytes = Base64.decode(record, Base64.NO_WRAP)
+                        require(bytes.size >= 28) { "Invalid credential record" }
+                        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+                        cipher.init(Cipher.DECRYPT_MODE, key(create = false),
+                            GCMParameterSpec(128, bytes.copyOfRange(0, 12)))
+                        cipher.updateAAD(ALIAS.toByteArray())
+                        cipher.doFinal(bytes.copyOfRange(12, bytes.size)).decodeToString()
+                    },
+                    clearRecord = {
+                        preferences.edit().remove("record").commit()
+                        // An invalidated key must not poison the next successful login write.
+                        runCatching { KeyStore.getInstance("AndroidKeyStore").apply { load(null) }.deleteEntry(ALIAS) }
+                        Unit
+                    },
                 )
             }
         }

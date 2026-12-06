@@ -1,0 +1,330 @@
+package io.happyclaw.android
+
+import io.happyclaw.domain.*
+import io.happyclaw.kit.*
+import java.io.Closeable
+import java.io.IOException
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
+import kotlinx.coroutines.*
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.flow.*
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+
+/** Resource-backed errors keep state tests independent of Context and all UI copy localizable. */
+data class AppMessage(val resource: Int, val detail: String? = null)
+enum class ConnectionState { signedOut, authenticating, connected }
+
+data class AppState(
+    val connection: ConnectionState = ConnectionState.signedOut,
+    val restoring: Boolean = false,
+    val isDemo: Boolean = false,
+    val serverURL: String = "",
+    val currentUser: UserPublic? = null,
+    val mfaChallenge: String? = null,
+    val pendingPairing: HCPairingLink? = null,
+    val authError: AppMessage? = null,
+    val banner: AppMessage? = null,
+    val wsConnected: Boolean = false,
+    val selectedTab: AppTab = AppTab.chat,
+    val data: StateSnapshot = StateSnapshot(),
+    val demoMessages: List<ChatMessage> = emptyList(),
+)
+
+/**
+ * Application-owned state. Each identity has a cancellable lifetime, so replies from a retired
+ * login/restore/refresh cannot write into the next account or resurrect a logged-out shell.
+ * Call commands on the main dispatcher; injected scope lets JVM tests drive the same lifecycle.
+ */
+class AppStore(
+    private val credentials: CredentialStore,
+    private val appearanceRepository: AppearanceRepository,
+    private val serviceFactory: (String, String?) -> AppService,
+    private val snapshots: StateSnapshotStore,
+    private val socketFactory: ((ServerCredentials) -> AppSocket)? = null,
+    private val scope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate),
+    autoRestore: Boolean = true,
+) : Closeable {
+    private val mutableState = MutableStateFlow(AppState(restoring = autoRestore))
+    val state = mutableState.asStateFlow()
+    private val mutableAppearance = MutableStateFlow(AppearancePreferences())
+    val appearance = mutableAppearance.asStateFlow()
+    private val appearanceWrites = Channel<AppearancePreferences>(Channel.CONFLATED)
+    private var appearanceEdited = false
+    // Disk mutation is serialized across identities, including cancelled IO finishing its write.
+    private val persistence = Mutex()
+    private var lifetime = SupervisorJob(scope.coroutineContext[Job])
+    private var sessionScope = CoroutineScope(scope.coroutineContext + lifetime)
+    private var service: AppService? = null
+    private var socket: AppSocket? = null
+    private var activeCredentials: ServerCredentials? = null
+    private val refreshJobs = mutableMapOf<AppTab, Job>()
+
+    init {
+        scope.launch {
+            try {
+                val saved = appearanceRepository.preferences.first()
+                if (!appearanceEdited) mutableAppearance.value = saved
+            } catch (e: CancellationException) { throw e }
+            catch (_: Exception) { /* Malformed/missing preferences use defaults. */ }
+            for (value in appearanceWrites) {
+                try { appearanceRepository.save(value) }
+                catch (e: CancellationException) { throw e }
+                catch (_: Exception) { mutableState.update { it.copy(banner = AppMessage(R.string.appearance_save_failed)) } }
+            }
+        }
+        if (autoRestore) restoreSavedSession()
+    }
+
+    fun updateAppearance(value: AppearancePreferences) {
+        appearanceEdited = true
+        mutableAppearance.value = value.copy(codeFontSize = value.codeFontSize.coerceIn(AppearancePreferences.codeFontSizeRange))
+        appearanceWrites.trySend(mutableAppearance.value)
+    }
+
+    private fun retire(): AppService? {
+        lifetime.cancel()
+        socket?.close()
+        socket = null
+        refreshJobs.clear()
+        val old = service
+        service = null
+        activeCredentials = null
+        lifetime = SupervisorJob(scope.coroutineContext[Job])
+        sessionScope = CoroutineScope(scope.coroutineContext + lifetime)
+        val server = state.value.serverURL
+        mutableState.value = AppState(serverURL = server)
+        return old
+    }
+
+    fun restoreSavedSession(): Job {
+        retire()?.close()
+        mutableState.update { it.copy(restoring = true) }
+        return sessionScope.launch {
+            try {
+                val saved = persistence.withLock { credentials.read() }
+                ensureActive()
+                if (saved == null) {
+                    mutableState.update { it.copy(restoring = false) }
+                    return@launch
+                }
+                activeCredentials = saved
+                val client = serviceFactory(saved.serverURL, saved.sessionToken)
+                service = client
+                val cached = optional { snapshots.read(saved) }
+                ensureActive()
+                mutableState.update { it.copy(serverURL = saved.serverURL, restoring = false,
+                    connection = if (cached?.workspaces.isNullOrEmpty()) ConnectionState.authenticating else ConnectionState.connected,
+                    data = cached ?: StateSnapshot()) }
+                val user = client.me()
+                ensureActive()
+                if (user.username != saved.username) {
+                    persistence.withLock { snapshots.clear(saved) }
+                    mutableState.update { it.copy(data = StateSnapshot()) }
+                }
+                val verified = saved.copy(username = user.username)
+                activeCredentials = verified
+                persistence.withLock { credentials.save(verified) }
+                ensureActive()
+                mutableState.update { it.copy(currentUser = user, connection = ConnectionState.connected) }
+                bootstrap(verified)
+            } catch (e: CancellationException) { throw e }
+            catch (e: Exception) {
+                ensureActive()
+                if (e is HappyClawApiError.Unauthorized) expire(R.string.session_expired)
+                else if (state.value.data.workspaces.isNotEmpty())
+                    mutableState.update { it.copy(restoring = false, banner = AppMessage(R.string.offline_cache)) }
+                else {
+                    service?.close(); service = null
+                    mutableState.update { it.copy(restoring = false, connection = ConnectionState.signedOut, authError = errorMessage(e)) }
+                }
+            }
+        }
+    }
+
+    fun signIn(serverURL: String, username: String, password: String): Job {
+        retire()?.close()
+        return sessionScope.launch {
+            try {
+                require(!serverURL.contains("://") || serverURL.trim().startsWith("http://") || serverURL.trim().startsWith("https://"))
+                if (serverURL.contains("://")) require(serverURL.trim().toHttpUrlOrNull() != null)
+                val normalized = ServerUrl.normalize(serverURL)
+                require(normalized.toHttpUrlOrNull() != null)
+                val client = serviceFactory(normalized, null)
+                service = client
+                mutableState.update { it.copy(serverURL = normalized, connection = ConnectionState.authenticating) }
+                when (val outcome = client.login(username.trim(), password)) {
+                    is LoginOutcome.MfaRequired -> {
+                        ensureActive()
+                        mutableState.update { it.copy(connection = ConnectionState.signedOut, mfaChallenge = outcome.challenge) }
+                    }
+                    is LoginOutcome.Authenticated -> authenticated(outcome)
+                }
+            } catch (e: CancellationException) { throw e }
+            catch (e: Exception) { ensureActive(); authFailed(e) }
+        }
+    }
+
+    fun submitTwoFactor(code: String): Job = sessionScope.launch {
+        val challenge = state.value.mfaChallenge ?: return@launch
+        val client = service ?: return@launch
+        if (state.value.connection == ConnectionState.authenticating) return@launch
+        mutableState.update { it.copy(connection = ConnectionState.authenticating, authError = null) }
+        try { authenticated(client.verifyTwoFactor(challenge, code.trim())) }
+        catch (e: CancellationException) { throw e }
+        catch (e: Exception) { ensureActive(); authFailed(e) }
+    }
+
+    fun cancelTwoFactor() { retire()?.close() }
+
+    fun handleIncomingURL(raw: String) {
+        val link = HCPairingLink.parse(raw)
+        if (link == null) mutableState.update { it.copy(banner = AppMessage(R.string.invalid_pairing)) }
+        else mutableState.update { it.copy(pendingPairing = link) }
+    }
+    fun dismissPairing() { mutableState.update { it.copy(pendingPairing = null) } }
+
+    fun confirmPairing(): Job? {
+        val link = state.value.pendingPairing ?: return null
+        retire()?.close()
+        return sessionScope.launch {
+            try {
+                val client = serviceFactory(link.serverURL, null)
+                service = client
+                mutableState.update { it.copy(serverURL = link.serverURL, connection = ConnectionState.authenticating) }
+                authenticated(client.pair(link.code))
+            } catch (e: CancellationException) { throw e }
+            catch (e: Exception) { ensureActive(); authFailed(e) }
+        }
+    }
+
+    private suspend fun authenticated(outcome: LoginOutcome.Authenticated) {
+        currentCoroutineContext().ensureActive()
+        val saved = ServerCredentials(state.value.serverURL, outcome.user.username, outcome.sessionToken)
+        persistence.withLock { credentials.save(saved) }
+        currentCoroutineContext().ensureActive()
+        activeCredentials = saved
+        mutableState.update { it.copy(connection = ConnectionState.connected, currentUser = outcome.user, mfaChallenge = null, authError = null) }
+        bootstrap(saved)
+    }
+
+    private fun bootstrap(saved: ServerCredentials) {
+        socketFactory?.let { factory ->
+            sessionScope.launch {
+                try {
+                    socket = factory(saved)
+                    socket!!.connected.collect { connected -> mutableState.update { it.copy(wsConnected = connected) } }
+                } catch (e: CancellationException) { throw e }
+                catch (e: Exception) {
+                    ensureActive()
+                    if (e is HappyClawApiError.Unauthorized) expire(R.string.login_expired)
+                    else mutableState.update { it.copy(wsConnected = false) }
+                }
+            }
+        }
+        refresh(AppTab.workspaces)
+    }
+
+    fun selectTab(tab: AppTab) {
+        mutableState.update { it.copy(selectedTab = tab) }
+        refresh(tab)
+    }
+
+    fun selectSession(workspace: String, session: String) {
+        if (state.value.data.sessionsByWorkspace[workspace]?.none { it.id == session } != false) return
+        mutableState.update { it.copy(selectedTab = AppTab.chat, data = it.data.copy(selectedWorkspaceJid = workspace, selectedSessionId = session)) }
+        persistSnapshot()
+    }
+
+    fun refresh(tab: AppTab = state.value.selectedTab): Job? {
+        if (state.value.isDemo || state.value.connection != ConnectionState.connected) return null
+        val client = service ?: return null
+        val key = if (tab == AppTab.chat) AppTab.workspaces else tab
+        if (key == AppTab.platform || refreshJobs[key]?.isActive == true) return null
+        return sessionScope.launch {
+            try {
+                when (key) {
+                    AppTab.workspaces -> {
+                        val result = client.workspaces()
+                        ensureActive()
+                        mutableState.update { old ->
+                            val sessions = result.sessionsByWorkspace ?: emptyMap()
+                            val ws = result.workspaces.firstOrNull { it.jid == old.data.selectedWorkspaceJid } ?: result.workspaces.firstOrNull()
+                            val sid = sessions[ws?.jid]?.firstOrNull { it.id == old.data.selectedSessionId } ?: sessions[ws?.jid]?.firstOrNull()
+                            old.copy(banner = null, data = old.data.copy(workspaces = result.workspaces, sessionsByWorkspace = sessions,
+                                selectedWorkspaceJid = ws?.jid, selectedSessionId = sid?.id))
+                        }
+                    }
+                    AppTab.agents -> { val items = client.agents(); ensureActive(); mutableState.update { it.copy(data = it.data.copy(agents = items)) } }
+                    AppTab.automations -> { val items = client.automations(); ensureActive(); mutableState.update { it.copy(data = it.data.copy(automations = items)) } }
+                    else -> Unit
+                }
+                persistSnapshot()
+            } catch (e: CancellationException) { throw e }
+            catch (e: Exception) {
+                ensureActive()
+                if (e is HappyClawApiError.Unauthorized) expire(R.string.login_expired)
+                else mutableState.update { it.copy(banner = errorMessage(e)) }
+            }
+        }.also { refreshJobs[key] = it }
+    }
+
+    private fun persistSnapshot() {
+        val saved = activeCredentials ?: return
+        val data = state.value.data
+        sessionScope.launch { optional { persistence.withLock { snapshots.save(saved, data) } } }
+    }
+
+    fun enterDemoMode() {
+        retire()?.close()
+        val fixtures = HappyClawFixtures
+        mutableState.value = AppState(connection = ConnectionState.connected, isDemo = true,
+            currentUser = fixtures.demoUser,
+            data = StateSnapshot(fixtures.workspaces, fixtures.workspaces.associate { it.jid to fixtures.sessions }, fixtures.agentProfiles,
+                fixtures.automations, fixtures.workspaces.firstOrNull()?.jid, fixtures.sessions.firstOrNull()?.id),
+            demoMessages = fixtures.initialMessages)
+    }
+
+    fun signOut(): Job {
+        val wasDemo = state.value.isDemo
+        val saved = activeCredentials
+        val old = retire()
+        // Cleanup has application lifetime and completes before any later credential save.
+        return scope.launch(start = CoroutineStart.UNDISPATCHED) {
+            if (!wasDemo) optional {
+                persistence.withLock { credentials.clear(); saved?.let { snapshots.clear(it) } }
+            }
+            try { if (!wasDemo) old?.logout() }
+            catch (e: CancellationException) { throw e }
+            catch (_: Exception) { /* Local logout still succeeds offline. */ }
+            finally { old?.close() }
+        }
+    }
+
+    private suspend fun expire(message: Int) {
+        val saved = activeCredentials
+        val old = retire()
+        old?.close()
+        mutableState.update { it.copy(authError = AppMessage(message)) }
+        // Retiring cancels this coroutine; durable cleanup must survive that cancellation.
+        withContext(NonCancellable) {
+            persistence.withLock { credentials.clear(); saved?.let { optional { snapshots.clear(it) } } }
+        }
+    }
+
+    fun showScannerError() { mutableState.update { it.copy(banner = AppMessage(R.string.scanner_failed)) } }
+    fun dismissBanner() { mutableState.update { it.copy(banner = null) } }
+    private fun authFailed(e: Exception) { mutableState.update { it.copy(connection = ConnectionState.signedOut, authError = errorMessage(e)) } }
+    private fun errorMessage(e: Exception) = when (e) {
+        is HappyClawApiError.InvalidBaseUrl, is IllegalArgumentException -> AppMessage(R.string.invalid_server)
+        is HappyClawApiError.Unauthorized -> AppMessage(R.string.auth_rejected)
+        is HappyClawApiError.ServerError -> AppMessage(R.string.server_error, e.message)
+        is IOException -> AppMessage(R.string.network_error)
+        else -> AppMessage(R.string.request_failed)
+    }
+    private suspend fun <T> optional(block: suspend () -> T): T? = try { block() }
+        catch (e: CancellationException) { throw e }
+        catch (_: Exception) { null }
+
+    override fun close() { lifetime.cancel(); socket?.close(); service?.close(); scope.cancel() }
+}

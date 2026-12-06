@@ -15,6 +15,22 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class HappyClawWebSocketTest {
+    @Test
+    fun unauthorizedHandshakeEndsFlowWithoutReconnecting() = runBlocking {
+        val server = MockWebServer()
+        server.start()
+        val socket = HappyClawWebSocketClient(server.url("/").toString(), "expired")
+        try {
+            server.enqueue(MockResponse().setResponseCode(401))
+            try {
+                withTimeout(5000) { socket.events().collect() }
+                fail("Expected an unauthorized handshake")
+            } catch (_: HappyClawApiError.Unauthorized) {
+                assertEquals(1, server.requestCount)
+            }
+        } finally { socket.close(); server.shutdown() }
+    }
+
     private fun parse(raw: String) = HappyClawWebSocketClient.parseFrame(raw)
 
     @Test

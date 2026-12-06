@@ -1,87 +1,111 @@
 package io.happyclaw.android
 
+import android.content.Intent
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.layout.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
-import androidx.compose.ui.Alignment
-import androidx.compose.ui.Modifier
-import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.Modifier
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.navigation.compose.*
+import com.google.mlkit.vision.barcode.common.Barcode
+import com.google.mlkit.vision.codescanner.GmsBarcodeScannerOptions
+import com.google.mlkit.vision.codescanner.GmsBarcodeScanning
 import io.happyclaw.design.HappyClawTheme
 import io.happyclaw.domain.*
-import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.asStateFlow
 
-class FoundationViewModel : ViewModel() {
-    private val demo = MutableStateFlow(false)
-    val isDemo = demo.asStateFlow()
-
-    fun enterDemo() {
-        demo.value = true
-    }
+class AppViewModel(private val store: AppStore) : ViewModel() {
+    val state = store.state
+    val appearance = store.appearance
+    fun signIn(server: String, username: String, password: String) { store.signIn(server, username, password) }
+    fun verify(code: String) { store.submitTwoFactor(code) }
+    fun cancelTwoFactor() = store.cancelTwoFactor()
+    fun enterDemo() = store.enterDemoMode()
+    fun signOut() { store.signOut() }
+    fun selectTab(tab: AppTab) = store.selectTab(tab)
+    fun selectSession(workspace: String, session: String) = store.selectSession(workspace, session)
+    fun refresh() { store.refresh() }
+    fun updateAppearance(value: AppearancePreferences) = store.updateAppearance(value)
+    fun incomingURL(raw: String) = store.handleIncomingURL(raw)
+    fun confirmPairing() { store.confirmPairing() }
+    fun dismissPairing() = store.dismissPairing()
+    fun scannerFailed() = store.showScannerError()
+    fun dismissBanner() = store.dismissBanner()
+    // TODO: Implement Android Credential Manager passkeys through kit.PasskeyProvider.
 }
 
 class MainActivity : ComponentActivity() {
+    private val store get() = (application as HappyClawApplication).container.appStore
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        val container = (application as HappyClawApplication).container
+        if (savedInstanceState == null) intent.dataString?.let(store::handleIncomingURL)
         setContent {
-            val preferences by
-                container.appearance.preferences.collectAsState(initial = AppearancePreferences())
-            val model: FoundationViewModel =
-                viewModel(
-                    factory =
-                        object : ViewModelProvider.Factory {
-                            override fun <T : ViewModel> create(modelClass: Class<T>): T {
-                                require(
-                                    modelClass.isAssignableFrom(FoundationViewModel::class.java)
-                                )
-                                @Suppress("UNCHECKED_CAST")
-                                return FoundationViewModel() as T
-                            }
-                        }
-                )
-            val demo by model.isDemo.collectAsState()
-            HappyClawTheme(preferences) {
-                val navigation = rememberNavController()
+            val model: AppViewModel = viewModel(factory = object : ViewModelProvider.Factory {
+                override fun <T : ViewModel> create(modelClass: Class<T>): T {
+                    require(modelClass.isAssignableFrom(AppViewModel::class.java))
+                    @Suppress("UNCHECKED_CAST")
+                    return AppViewModel(store) as T
+                }
+            })
+            val state by model.state.collectAsState()
+            val appearance by model.appearance.collectAsState()
+            HappyClawTheme(appearance) {
                 Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
-                    NavHost(navigation, startDestination = "foundation") {
-                        composable("foundation") {
-                            Column(
-                                Modifier.fillMaxSize().padding(24.dp),
-                                verticalArrangement =
-                                    Arrangement.spacedBy(16.dp, Alignment.CenterVertically),
-                                horizontalAlignment = Alignment.CenterHorizontally,
-                            ) {
-                                Text(
-                                    stringResource(R.string.app_name),
-                                    style = MaterialTheme.typography.headlineLarge,
-                                )
-                                Text(stringResource(R.string.placeholder))
-                                if (demo)
-                                    Text(
-                                        stringResource(
-                                            R.string.demo_summary,
-                                            HappyClawFixtures.workspaces.size,
-                                            HappyClawFixtures.agentProfiles.size,
-                                        )
-                                    )
-                                else
-                                    Button(onClick = model::enterDemo) {
-                                        Text(stringResource(R.string.demo))
-                                    }
+                    Column(Modifier.fillMaxSize().safeDrawingPadding()) {
+                        state.banner?.let { message ->
+                            Card(Modifier.fillMaxWidth()) {
+                                Text(message.text(), Modifier.padding(horizontal = 16.dp))
+                                TextButton(onClick = model::dismissBanner) { Text(androidx.compose.ui.res.stringResource(R.string.dismiss)) }
                             }
                         }
+                        Box(Modifier.weight(1f)) {
+                            val connected = state.connection == ConnectionState.connected
+                            key(connected) {
+                                if (connected) MainShell(model, state, appearance, ::scanPairing)
+                                else LoginNavigation(model, state, appearance, ::scanPairing)
+                            }
+                        }
+                    }
+                    state.pendingPairing?.let { link ->
+                        AlertDialog(onDismissRequest = model::dismissPairing,
+                            title = { Text(androidx.compose.ui.res.stringResource(R.string.pair_title)) },
+                            text = { Text(androidx.compose.ui.res.stringResource(R.string.pair_message, link.serverURL)) },
+                            confirmButton = { TextButton(onClick = model::confirmPairing) { Text(androidx.compose.ui.res.stringResource(R.string.pair_confirm)) } },
+                            dismissButton = { TextButton(onClick = model::dismissPairing) { Text(androidx.compose.ui.res.stringResource(R.string.cancel)) } })
                     }
                 }
             }
         }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        intent.dataString?.let(store::handleIncomingURL)
+    }
+
+    private fun scanPairing() {
+        val options = GmsBarcodeScannerOptions.Builder().setBarcodeFormats(Barcode.FORMAT_QR_CODE).enableAutoZoom().build()
+        try {
+            GmsBarcodeScanning.getClient(this, options).startScan()
+                .addOnSuccessListener { barcode -> barcode.rawValue?.let(store::handleIncomingURL) ?: store.showScannerError() }
+                .addOnFailureListener { store.showScannerError() }
+            // Cancellation deliberately leaves the current login/session untouched.
+        } catch (_: Exception) { store.showScannerError() }
+    }
+}
+
+@Composable
+private fun LoginNavigation(model: AppViewModel, state: AppState, appearance: AppearancePreferences, scan: () -> Unit) {
+    val nav = rememberNavController()
+    NavHost(nav, startDestination = "login") {
+        composable("login") { ServerLoginScreen(model, state, appearance, scan, { nav.navigate("appearance") }) }
+        composable("appearance") { AppearanceScreen(appearance, model::updateAppearance, { nav.popBackStack() }) }
     }
 }

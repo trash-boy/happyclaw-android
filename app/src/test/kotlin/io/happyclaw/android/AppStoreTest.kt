@@ -1,0 +1,398 @@
+package io.happyclaw.android
+
+import io.happyclaw.domain.*
+import io.happyclaw.kit.*
+import java.io.IOException
+import kotlinx.coroutines.*
+import kotlinx.coroutines.flow.*
+import kotlinx.coroutines.test.*
+import org.junit.After
+import org.junit.Assert.*
+import org.junit.Test
+
+@OptIn(ExperimentalCoroutinesApi::class)
+class AppStoreTest {
+    private val stores = mutableListOf<AppStore>()
+    private val user = UserPublic("alice-id", "alice")
+    private val saved = ServerCredentials("https://claw.example", "alice", "secret")
+    private val initial = StateSnapshot(HappyClawFixtures.workspaces, HappyClawFixtures.workspaces.associate { it.jid to HappyClawFixtures.sessions })
+    private val credentials = MemoryCredentials()
+    private val appearance = MemoryAppearance()
+    private val snapshots = MemorySnapshots()
+    private val service = FakeService()
+    private var creates = 0
+    private var sockets = 0
+    private var socketCloses = 0
+    private var socketError: Exception? = null
+    private val socketEvents = MutableSharedFlow<Boolean>()
+
+    private fun TestScope.store(autoRestore: Boolean = false, factory: ((String, String?) -> AppService)? = null) = AppStore(
+        credentials, appearance, factory ?: { _, _ -> creates++; service }, snapshots,
+        socketFactory = { sockets++; object : AppSocket {
+            override val connected = flow { socketError?.let { throw it }; emitAll(socketEvents) }
+            override fun close() { socketCloses++ }
+        } },
+        scope = CoroutineScope(SupervisorJob() + StandardTestDispatcher(testScheduler)), autoRestore = autoRestore,
+    ).also { stores += it }
+
+    @After fun cleanUp() { stores.forEach { it.close() } }
+
+    @Test fun loginSavesBearerAndBootstrapsOnlyWorkspaces() = runTest {
+        val store = store()
+        store.signIn("claw.example/", " alice ", " password ")
+        advanceUntilIdle()
+        assertEquals(ConnectionState.connected, store.state.value.connection)
+        assertEquals(saved, credentials.value)
+        assertEquals("alice" to " password ", service.loginArguments)
+        assertEquals(initial.workspaces, store.state.value.data.workspaces)
+        assertEquals(1, sockets)
+        assertEquals(0, service.agentCalls)
+        assertEquals(0, service.automationCalls)
+        assertEquals(initial.workspaces, snapshots.values[saved]?.workspaces)
+    }
+
+    @Test fun twoFactorDoesNotPersistUntilVerified() = runTest {
+        service.loginResult = LoginOutcome.MfaRequired("challenge")
+        val store = store()
+        store.signIn(saved.serverURL, "alice", "password")
+        advanceUntilIdle()
+        assertEquals(ConnectionState.signedOut, store.state.value.connection)
+        assertEquals("challenge", store.state.value.mfaChallenge)
+        assertNull(credentials.value)
+        assertEquals(0, sockets)
+        store.submitTwoFactor(" 123456 ")
+        advanceUntilIdle()
+        assertEquals("challenge" to "123456", service.mfaArguments)
+        assertEquals(ConnectionState.connected, store.state.value.connection)
+        assertNull(store.state.value.mfaChallenge)
+        assertEquals(saved, credentials.value)
+    }
+
+    @Test fun failedTwoFactorCanRetrySameChallenge() = runTest {
+        service.loginResult = LoginOutcome.MfaRequired("challenge")
+        val store = store()
+        store.signIn(saved.serverURL, "alice", "password"); advanceUntilIdle()
+        service.mfaError = HappyClawApiError.Unauthorized()
+        store.submitTwoFactor("bad"); advanceUntilIdle()
+        assertEquals("challenge", store.state.value.mfaChallenge)
+        assertNotNull(store.state.value.authError)
+        service.mfaError = null
+        store.submitTwoFactor("valid"); advanceUntilIdle()
+        assertEquals(ConnectionState.connected, store.state.value.connection)
+    }
+
+    @Test fun cancelMfaRetiresClientAndChallenge() = runTest {
+        service.loginResult = LoginOutcome.MfaRequired("challenge")
+        val store = store()
+        store.signIn(saved.serverURL, "alice", "password"); advanceUntilIdle()
+        store.cancelTwoFactor()
+        store.submitTwoFactor("unused"); advanceUntilIdle()
+        assertNull(store.state.value.mfaChallenge)
+        assertNull(service.mfaArguments)
+        assertTrue(service.closes > 0)
+    }
+
+    @Test fun invalidServerIsRejectedBeforeCreatingAClient() = runTest {
+        val store = store()
+        for (url in listOf("", "ftp://claw.example", "https://", "not a host")) {
+            store.signIn(url, "alice", "password"); advanceUntilIdle()
+            assertEquals(url, AppMessage(R.string.invalid_server), store.state.value.authError)
+        }
+        assertEquals(0, creates)
+    }
+
+    @Test fun failedPasswordIsChineseResourceAndDoesNotConnect() = runTest {
+        service.loginError = HappyClawApiError.Unauthorized()
+        val store = store()
+        store.signIn(saved.serverURL, "alice", "bad"); advanceUntilIdle()
+        assertEquals(AppMessage(R.string.auth_rejected), store.state.value.authError)
+        assertEquals(ConnectionState.signedOut, store.state.value.connection)
+        assertNull(credentials.value)
+    }
+
+    @Test fun restoreSuccessRevalidatesAndConnects() = runTest {
+        credentials.value = saved
+        val store = store(autoRestore = true)
+        advanceUntilIdle()
+        assertEquals(ConnectionState.connected, store.state.value.connection)
+        assertEquals(user, store.state.value.currentUser)
+        assertFalse(store.state.value.restoring)
+        assertEquals(1, sockets)
+    }
+
+    @Test fun noSavedSessionNeverCreatesTransport() = runTest {
+        val store = store(autoRestore = true); advanceUntilIdle()
+        assertEquals(0, creates)
+        assertEquals(ConnectionState.signedOut, store.state.value.connection)
+        assertFalse(store.state.value.restoring)
+    }
+
+    @Test fun restoreTransientAnd503PreserveCredentialsBut401ClearsThem() = runTest {
+        credentials.value = saved
+        val store = store()
+        for (failure in listOf(IOException("offline"), HappyClawApiError.ServerError(503, "unavailable"))) {
+            service.meError = failure
+            store.restoreSavedSession(); advanceUntilIdle()
+            assertEquals(saved, credentials.value)
+            assertEquals(0, credentials.clears)
+            assertEquals(ConnectionState.signedOut, store.state.value.connection)
+        }
+        service.meError = HappyClawApiError.Unauthorized()
+        store.restoreSavedSession(); advanceUntilIdle()
+        assertNull(credentials.value)
+        assertEquals(1, credentials.clears)
+        assertEquals(AppMessage(R.string.session_expired), store.state.value.authError)
+    }
+
+    @Test fun cachedWorkspacesPaintBeforeMeAndRemainBrowsableOffline() = runTest {
+        credentials.value = saved
+        snapshots.values[saved] = initial
+        val gate = CompletableDeferred<Unit>()
+        service.beforeMe = { gate.await() }
+        val store = store()
+        store.restoreSavedSession(); runCurrent()
+        assertEquals(ConnectionState.connected, store.state.value.connection)
+        assertEquals(initial, store.state.value.data)
+        assertNull(store.state.value.currentUser)
+        service.meError = IOException("offline")
+        gate.complete(Unit); advanceUntilIdle()
+        assertEquals(initial, store.state.value.data)
+        assertEquals(AppMessage(R.string.offline_cache), store.state.value.banner)
+        assertEquals(saved, credentials.value)
+    }
+
+    @Test fun restoreCompletingAfterDemoCannotReplaceFixtures() = runTest {
+        credentials.value = saved
+        val gate = CompletableDeferred<Unit>()
+        service.beforeMe = { withContext(NonCancellable) { gate.await() } }
+        val store = store()
+        store.restoreSavedSession(); runCurrent()
+        store.enterDemoMode()
+        gate.complete(Unit); advanceUntilIdle()
+        assertTrue(store.state.value.isDemo)
+        assertEquals(HappyClawFixtures.demoUser, store.state.value.currentUser)
+        assertEquals(HappyClawFixtures.initialMessages, store.state.value.demoMessages)
+        assertEquals(0, sockets)
+    }
+
+    @Test fun cachedRestore401ErasesVisibleDataAndSnapshot() = runTest {
+        credentials.value = saved
+        snapshots.values[saved] = initial
+        service.meError = HappyClawApiError.Unauthorized()
+        val store = store()
+        store.restoreSavedSession(); advanceUntilIdle()
+        assertTrue(store.state.value.data.workspaces.isEmpty())
+        assertNull(snapshots.values[saved])
+        assertEquals(ConnectionState.signedOut, store.state.value.connection)
+    }
+
+    @Test fun restoredUserMismatchDiscardsOtherUsersCachedData() = runTest {
+        credentials.value = saved
+        snapshots.values[saved] = initial
+        service.meUser = user.copy(username = "bob")
+        service.workspaceResult = HappyClawApiClient.WorkspacesWithSessions(emptyList(), emptyMap())
+        val store = store()
+        store.restoreSavedSession(); advanceUntilIdle()
+        assertNull(snapshots.values[saved])
+        assertTrue(store.state.value.data.workspaces.isEmpty())
+        assertEquals("bob", credentials.value?.username)
+    }
+
+    @Test fun authenticatedRefresh401ReturnsToLoginAndClosesSocket() = runTest {
+        val store = store()
+        store.signIn(saved.serverURL, "alice", "password"); advanceUntilIdle()
+        service.agentsError = HappyClawApiError.Unauthorized()
+        store.selectTab(AppTab.agents); advanceUntilIdle()
+        assertEquals(ConnectionState.signedOut, store.state.value.connection)
+        assertEquals(AppMessage(R.string.login_expired), store.state.value.authError)
+        assertNull(credentials.value)
+        assertEquals(1, socketCloses)
+        assertTrue(store.state.value.data.workspaces.isEmpty())
+    }
+
+    @Test fun socketUnauthorizedExpiresSessionWithoutWaitingForHttpRefresh() = runTest {
+        socketError = HappyClawApiError.Unauthorized()
+        val store = store()
+        store.signIn(saved.serverURL, "alice", "password"); advanceUntilIdle()
+        assertEquals(ConnectionState.signedOut, store.state.value.connection)
+        assertEquals(AppMessage(R.string.login_expired), store.state.value.authError)
+        assertNull(credentials.value)
+        assertEquals(1, socketCloses)
+    }
+
+    @Test fun bootstrap401AlsoExpiresNewlyCreatedSession() = runTest {
+        service.workspaceError = HappyClawApiError.Unauthorized()
+        val store = store()
+        store.signIn(saved.serverURL, "alice", "password"); advanceUntilIdle()
+        assertEquals(ConnectionState.signedOut, store.state.value.connection)
+        assertNull(credentials.value)
+    }
+
+    @Test fun demoHasFixturesAndNeverCreatesHttpOrWebSocket() = runTest {
+        credentials.value = saved
+        val store = store(autoRestore = true)
+        store.enterDemoMode(); advanceUntilIdle()
+        AppTab.entries.forEach { store.selectTab(it); store.refresh(it) }
+        advanceUntilIdle()
+        assertEquals(0, creates)
+        assertEquals(0, sockets)
+        assertEquals(HappyClawFixtures.demoUser, store.state.value.currentUser)
+        assertEquals(HappyClawFixtures.initialMessages, store.state.value.demoMessages)
+        assertEquals(HappyClawFixtures.agentProfiles, store.state.value.data.agents)
+        assertEquals(HappyClawFixtures.automations, store.state.value.data.automations)
+        store.signOut(); advanceUntilIdle()
+        assertEquals(saved, credentials.value)
+        assertEquals(0, credentials.clears)
+        assertEquals(0, service.logouts)
+    }
+
+    @Test fun logoutClearsAllSessionStateAndDiskEvenWhenServerIsOffline() = runTest {
+        val store = store()
+        store.signIn(saved.serverURL, "alice", "password"); advanceUntilIdle()
+        socketEvents.emit(true); runCurrent()
+        service.logoutError = IOException("offline")
+        store.signOut(); advanceUntilIdle()
+        assertEquals(ConnectionState.signedOut, store.state.value.connection)
+        assertNull(store.state.value.currentUser)
+        assertFalse(store.state.value.wsConnected)
+        assertTrue(store.state.value.data.workspaces.isEmpty())
+        assertNull(credentials.value)
+        assertNull(snapshots.values[saved])
+        assertEquals(1, service.logouts)
+        assertEquals(1, socketCloses)
+    }
+
+    @Test fun responseAfterLogoutCannotResurrectAccount() = runTest {
+        val gate = CompletableDeferred<Unit>()
+        service.beforeLogin = { withContext(NonCancellable) { gate.await() } }
+        val store = store()
+        store.signIn(saved.serverURL, "alice", "password"); runCurrent()
+        store.signOut(); runCurrent()
+        gate.complete(Unit); advanceUntilIdle()
+        assertEquals(ConnectionState.signedOut, store.state.value.connection)
+        assertNull(credentials.value)
+        assertEquals(0, sockets)
+    }
+
+    @Test fun lateRefreshCannotPopulateDemoOrLogItOut() = runTest {
+        val store = store()
+        store.signIn(saved.serverURL, "alice", "password"); advanceUntilIdle()
+        val gate = CompletableDeferred<Unit>()
+        service.beforeAgents = { withContext(NonCancellable) { gate.await() } }
+        service.agentsError = HappyClawApiError.Unauthorized()
+        store.selectTab(AppTab.agents); runCurrent()
+        store.enterDemoMode(); gate.complete(Unit); advanceUntilIdle()
+        assertTrue(store.state.value.isDemo)
+        assertEquals(HappyClawFixtures.agentProfiles, store.state.value.data.agents)
+        assertNull(store.state.value.authError)
+    }
+
+    @Test fun pairingWaitsForConfirmationThenSavesSession() = runTest {
+        val store = store()
+        store.handleIncomingURL("happyclaw://pair?server=https%3A%2F%2Fclaw.example&code=0123456789abcdef")
+        advanceUntilIdle()
+        assertEquals(0, creates)
+        assertNotNull(store.state.value.pendingPairing)
+        store.confirmPairing(); advanceUntilIdle()
+        assertEquals("0123456789abcdef", service.pairCode)
+        assertEquals(saved, credentials.value)
+        assertNull(store.state.value.pendingPairing)
+        assertEquals(ConnectionState.connected, store.state.value.connection)
+    }
+
+    @Test fun invalidPairingAndDismissNeverCreateTransport() = runTest {
+        val store = store()
+        store.handleIncomingURL("happyclaw://pair?server=evil&code=short")
+        assertEquals(AppMessage(R.string.invalid_pairing), store.state.value.banner)
+        store.handleIncomingURL("happyclaw://pair?server=https%3A%2F%2Fclaw.example&code=0123456789abcdef")
+        store.dismissPairing(); store.confirmPairing(); advanceUntilIdle()
+        assertEquals(0, creates)
+    }
+
+    @Test fun settingsApplyImmediatelyPersistAndSurviveLogout() = runTest {
+        val store = store(); runCurrent()
+        val next = AppearancePreferences(colorScheme = HappyClawColorScheme.iris, appearanceMode = HappyClawAppearanceMode.dark,
+            fontFamily = HCFontFamily.mono, textSize = HCTextSizeScale.large, brandAccentPreset = HCBrandAccentPreset.cobalt)
+        store.updateAppearance(next)
+        assertEquals(next, store.appearance.value)
+        advanceUntilIdle()
+        assertEquals(next, appearance.preferences.value)
+        store.enterDemoMode(); store.signOut(); advanceUntilIdle()
+        assertEquals(next, store.appearance.value)
+    }
+
+    @Test fun launchReadsPersistedAppearanceAndRapidEditsKeepLastValue() = runTest {
+        appearance.preferences.value = AppearancePreferences(colorScheme = HappyClawColorScheme.paper)
+        val store = store(); runCurrent()
+        assertEquals(HappyClawColorScheme.paper, store.appearance.value.colorScheme)
+        HappyClawColorScheme.entries.forEach { store.updateAppearance(AppearancePreferences(colorScheme = it)) }
+        advanceUntilIdle()
+        assertEquals(HappyClawColorScheme.iris, appearance.preferences.value.colorScheme)
+    }
+
+    @Test fun selectingSessionValidatesAndPersistsSelection() = runTest {
+        val store = store()
+        store.signIn(saved.serverURL, "alice", "password"); advanceUntilIdle()
+        store.selectSession(initial.workspaces.last().jid, HappyClawFixtures.sessions.last().id)
+        advanceUntilIdle()
+        assertEquals(initial.workspaces.last().jid, store.state.value.data.selectedWorkspaceJid)
+        assertEquals(AppTab.chat, store.state.value.selectedTab)
+        assertEquals(store.state.value.data, snapshots.values[saved])
+        store.selectSession("unknown", "invalid")
+        assertEquals(initial.workspaces.last().jid, store.state.value.data.selectedWorkspaceJid)
+    }
+
+    private inner class FakeService : AppService {
+        var loginResult: LoginOutcome = LoginOutcome.Authenticated(user, "secret")
+        var loginError: Exception? = null
+        var mfaError: Exception? = null
+        var meError: Exception? = null
+        var logoutError: Exception? = null
+        var workspaceError: Exception? = null
+        var agentsError: Exception? = null
+        var meUser = user
+        var beforeLogin: suspend () -> Unit = {}
+        var beforeMe: suspend () -> Unit = {}
+        var beforeAgents: suspend () -> Unit = {}
+        var loginArguments: Pair<String, String>? = null
+        var mfaArguments: Pair<String, String>? = null
+        var pairCode: String? = null
+        var logouts = 0
+        var closes = 0
+        var agentCalls = 0
+        var automationCalls = 0
+        var workspaceResult = HappyClawApiClient.WorkspacesWithSessions(initial.workspaces, initial.sessionsByWorkspace)
+        override suspend fun login(username: String, password: String): LoginOutcome {
+            loginArguments = username to password; beforeLogin(); loginError?.let { throw it }; return loginResult
+        }
+        override suspend fun verifyTwoFactor(challenge: String, code: String): LoginOutcome.Authenticated {
+            mfaArguments = challenge to code; mfaError?.let { throw it }; return LoginOutcome.Authenticated(user, "secret")
+        }
+        override suspend fun pair(code: String): LoginOutcome.Authenticated { pairCode = code; return LoginOutcome.Authenticated(user, "secret") }
+        override suspend fun me(): UserPublic { beforeMe(); meError?.let { throw it }; return meUser }
+        override suspend fun logout() { logouts++; logoutError?.let { throw it } }
+        override suspend fun workspaces(): HappyClawApiClient.WorkspacesWithSessions { workspaceError?.let { throw it }; return workspaceResult }
+        override suspend fun agents(): List<AgentProfile> { agentCalls++; beforeAgents(); agentsError?.let { throw it }; return emptyList() }
+        override suspend fun automations(): List<AutomationItem> { automationCalls++; return emptyList() }
+        override fun close() { closes++ }
+    }
+}
+
+internal class MemoryCredentials : CredentialStore {
+    var value: ServerCredentials? = null
+    var clears = 0
+    override suspend fun read() = value
+    override suspend fun save(credentials: ServerCredentials) { value = credentials }
+    override suspend fun clear() { clears++; value = null }
+}
+internal class MemoryAppearance : AppearanceRepository {
+    override val preferences = MutableStateFlow(AppearancePreferences())
+    override suspend fun save(value: AppearancePreferences) { preferences.value = value }
+}
+internal class MemorySnapshots : StateSnapshotStore {
+    // Production scopes by server/account, independent of the token.
+    val values = mutableMapOf<ServerCredentials, StateSnapshot>()
+    override suspend fun read(credentials: ServerCredentials) = values[credentials]
+    override suspend fun save(credentials: ServerCredentials, value: StateSnapshot) { values[credentials] = value }
+    override suspend fun clear(credentials: ServerCredentials) { values.remove(credentials) }
+}
