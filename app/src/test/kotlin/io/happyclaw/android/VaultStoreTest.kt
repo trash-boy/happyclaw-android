@@ -10,6 +10,39 @@ import org.junit.Test
 class VaultStoreTest {
     private val entry = CredentialEntry("e", "KEY")
     private val app = CredentialApp("a", "Tools", "tools", entries = listOf(entry))
+    @Test fun entryEditsPreserveAutomaticPairingUnlessReminderIsExplicitlyChanged() = runTest {
+        val paired = entry.copy(expiry_alert = "auto", expiry_alert_effective = "off")
+        val submitted = mutableListOf<String?>()
+        val api = object : VaultService {
+            override suspend fun credentialApp(id: String) = app.copy(entries = listOf(paired))
+            override suspend fun editCredential(app: String, id: String, value: String?, expose: Boolean, env: String?, expiryAlert: String?) { submitted += expiryAlert }
+        }
+        val store = VaultStore(api, backgroundScope)
+        store.select(app); runCurrent()
+        store.save(paired, paired.key, null, true, "TOOLS_KEY"); runCurrent()
+        store.save(paired, paired.key, null, true, "TOOLS_KEY", "off"); runCurrent()
+        store.save(paired, paired.key, null, true, "TOOLS_KEY", "auto"); runCurrent()
+        assertEquals(listOf(null, "off", "auto"), submitted)
+        assertTrue(store.state.value.selected!!.entries.single().automaticallyRenews)
+        // Old servers may still edit all existing fields, but cannot receive the new preference.
+        store.save(entry, entry.key, null, false, null); runCurrent()
+        assertNull(submitted.last())
+        store.save(entry, entry.key, null, false, null, "off"); runCurrent()
+        assertEquals(4, submitted.size); assertNotNull(store.state.value.error)
+        store.close()
+    }
+
+    @Test fun demoEditsPreserveExpiryAndReminderMetadata() = runTest {
+        val store = VaultStore(object : VaultService {}, backgroundScope, demo = true)
+        val paired = entry.copy(expires_at = "2031-01-01T00:00:00Z", expiry_alert = "auto", expiry_alert_effective = "off")
+        store.select(app.copy(entries = listOf(paired)))
+        store.save(paired, paired.key, null, true, "TOOLS_KEY"); runCurrent()
+        val saved = store.state.value.selected!!.entries.single()
+        assertTrue(saved.automaticallyRenews); assertEquals(paired.expires_at, saved.expires_at)
+        store.save(saved, saved.key, null, true, null, "off"); runCurrent()
+        assertEquals("off", store.state.value.selected!!.entries.single().expiry_alert_effective)
+        assertFalse(store.state.value.selected!!.needsRenewal); store.close()
+    }
     @Test fun revealExpiresAtThirtySecondsAndLeavingClearsIt() = runTest {
         val api = object : VaultService {
             override suspend fun credentialApp(id: String) = app

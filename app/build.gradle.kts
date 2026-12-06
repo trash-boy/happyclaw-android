@@ -36,6 +36,7 @@ dependencies {
     testImplementation(libs.junit)
     testImplementation(libs.coroutines.test)
     testImplementation(libs.mockwebserver)
+    implementation(libs.zxing.core)
     implementation(libs.code.scanner)
     implementation(libs.compose.icons)
     implementation(project(":core:design"))

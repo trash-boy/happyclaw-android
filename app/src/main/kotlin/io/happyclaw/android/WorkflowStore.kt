@@ -209,7 +209,7 @@ class WorkflowStore(
             }
             is HappyClawSocketEvent.RunnerState -> work { it.copy(runnerStates = it.runnerStates + (event.chatJid to event.state)) }
             is HappyClawSocketEvent.WorkItemUpdated -> work { it.copy(workItems = listOf(event.item) + it.workItems.filterNot { w -> w.id == event.item.id }) }
-            is HappyClawSocketEvent.AutomationChanged, is HappyClawSocketEvent.AutomationRunUpdated -> Unit
+            is HappyClawSocketEvent.CredentialLogin, is HappyClawSocketEvent.AutomationChanged, is HappyClawSocketEvent.AutomationRunUpdated -> Unit
             HappyClawSocketEvent.Connected -> { update { it.copy(wsConnected = true) }; loadSession() }
             is HappyClawSocketEvent.Disconnected -> update { it.copy(wsConnected = false) }
             is HappyClawSocketEvent.Resumed -> if (event.gap) loadSession()

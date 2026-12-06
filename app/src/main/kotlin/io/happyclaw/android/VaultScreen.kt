@@ -37,9 +37,9 @@ private tailrec fun Context.activity(): Activity? = when (this) { is Activity ->
 /** No plaintext goes through Compose saved state, AppState, or a persistence repository. */
 @Composable
 internal fun VaultScreen(model: AppViewModel, identity: Long, back: () -> Unit) {
-    val scope = rememberCoroutineScope()
-    val store = remember(identity) { model.vaultStore(scope) }
+    val store = remember(identity) { model.vaultStore() }
     val state by store.state.collectAsState()
+    val appState by model.state.collectAsState()
     val context = LocalContext.current
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     var audit by remember { mutableStateOf(false) }
@@ -52,23 +52,28 @@ internal fun VaultScreen(model: AppViewModel, identity: Long, back: () -> Unit) 
         val wasSecure = window?.attributes?.flags?.and(WindowManager.LayoutParams.FLAG_SECURE) == WindowManager.LayoutParams.FLAG_SECURE
         window?.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
         val observer = LifecycleEventObserver { _, event ->
-            if (event == Lifecycle.Event.ON_STOP) { store.hideAll(); editor = null; editing = null }
+            if (event == Lifecycle.Event.ON_STOP) { store.pauseLogin(); editor = null; editing = null }
+            if (event == Lifecycle.Event.ON_START) store.resumeLogin()
         }
         lifecycle.addObserver(observer)
-        onDispose { lifecycle.removeObserver(observer); store.close(); if (!wasSecure) window?.clearFlags(WindowManager.LayoutParams.FLAG_SECURE) }
+        onDispose { lifecycle.removeObserver(observer); store.pauseLogin(); if (!wasSecure) window?.clearFlags(WindowManager.LayoutParams.FLAG_SECURE) }
     }
-    LaunchedEffect(store) { store.load() }
-    val goBack = { store.hideAll(); editor = null; if (audit) audit = false else if (state.selected != null) store.select(null) else back() }
+    LaunchedEffect(store) { store.resumeLogin(); store.load() }
+    val goBack = { store.hideAll(); editor = null; if (state.login != null) { if (state.login?.done == true || state.login?.sessionId == null) store.dismissLogin() else store.cancelLogin(); Unit } else if (audit) audit = false else if (state.selected != null) store.select(null) else back() }
     BackHandler(onBack = goBack)
     VaultContent(state, audit, back = goBack, refresh = { if (audit) store.audit() else if (state.selected != null) store.select(state.selected) else store.load() },
         select = { store.select(it) }, add = { editing = null; editor = if (state.selected == null) "app" else "entry" },
         bulk = { store.hideAll(); editor = "bulk" }, auditOpen = { store.hideAll(); audit = true; store.audit() }, more = { store.audit(true) },
         deleteApp = { deleteApp = it }, deleteEntry = { deleteEntry = it }, edit = { editing = it; store.hideAll(); editor = "entry" },
         reveal = { if (it.id in state.revealed) store.hide(it.id) else store.reveal(it.id) },
-        copy = { state.revealed[it.id]?.let { value -> copyVaultValue(context, value) } })
+        copy = { state.revealed[it.id]?.let { value -> copyVaultValue(context, value) } },
+        login = { store.startLogin() }, sync = { store.sync(it) }, answer = { id, value -> store.answerLogin(id, value) },
+        cancelLogin = { if (state.login?.done == true || state.login?.sessionId == null) store.dismissLogin() else store.cancelLogin() }, retryLogin = { store.retryLogin() },
+        selectLoginMethod = store::selectLoginMethod, confirmLoginMethod = { store.confirmLoginMethod() },
+        demoSms = if (appState.isDemo) ({ store.demoSms() }) else null)
     when (editor) {
         "app" -> VaultAppEditor({ editor = null }) { name, slug, url, notes -> store.create(name, slug, url, notes); editor = null }
-        "entry" -> VaultEntryEditor(editing, { editor = null; editing = null }) { key, value, expose, env -> store.save(editing, key, value, expose, env); editor = null; editing = null }
+        "entry" -> VaultEntryEditor(editing, { editor = null; editing = null }) { key, value, expose, env, expiryAlert -> store.save(editing, key, value, expose, env, expiryAlert); editor = null; editing = null }
         "bulk" -> VaultBulkEditor({ editor = null }) { store.bulk(it); editor = null }
     }
     if (deleteApp != null || deleteEntry != null) AppAlertDialog(secure = true, onDismissRequest = { deleteApp = null; deleteEntry = null },
@@ -82,7 +87,14 @@ internal fun VaultContent(state: VaultState, audit: Boolean = false, back: () ->
     select: (CredentialApp) -> Unit = {}, add: () -> Unit = {}, bulk: () -> Unit = {}, auditOpen: () -> Unit = {}, more: () -> Unit = {},
     deleteApp: (CredentialApp) -> Unit = {}, deleteEntry: (CredentialEntry) -> Unit = {}, edit: (CredentialEntry) -> Unit = {},
     reveal: (CredentialEntry) -> Unit = {}, copy: (CredentialEntry) -> Unit = {},
+    login: () -> Unit = {}, sync: (CredentialSource) -> Unit = {}, answer: (String, String) -> Unit = { _, _ -> },
+    cancelLogin: () -> Unit = {}, retryLogin: () -> Unit = {}, demoSms: (() -> Unit)? = null,
+    selectLoginMethod: (String) -> Unit = {}, confirmLoginMethod: () -> Unit = {},
 ) {
+    if (state.login != null) {
+        VaultLoginContent(state, answer, cancelLogin, retryLogin, demoSms, selectLoginMethod, confirmLoginMethod)
+        return
+    }
     var query by remember { mutableStateOf("") }
     Column(Modifier.fillMaxSize().padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
@@ -91,6 +103,7 @@ internal fun VaultContent(state: VaultState, audit: Boolean = false, back: () ->
             ActionIcon(Icons.Rounded.Refresh, stringResource(R.string.platform_refresh), enabled = !state.busy, onClick = refresh)
         }
         if (state.unsupported) { Text(stringResource(R.string.server_unsupported)); return@Column }
+        state.notice?.let { Text(stringResource(it), color = MaterialTheme.colorScheme.primary) }
         state.error?.let { Text(stringResource(it), color = MaterialTheme.colorScheme.error) }
         if (state.busy) LinearProgressIndicator(Modifier.fillMaxWidth())
         if (!audit) Row {
@@ -102,11 +115,11 @@ internal fun VaultContent(state: VaultState, audit: Boolean = false, back: () ->
         LazyColumn(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(12.dp)) {
             if (audit) {
                 items(state.audit.items, key = { it.id }) { item ->
-                    OutlinedCard { Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) { Text(item.action, style = MaterialTheme.typography.titleMedium); Text(listOfNotNull(item.entry_key, item.actor, item.created_at).joinToString("\n")) } }
+                    OutlinedCard { Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) { Text(item.action, style = MaterialTheme.typography.titleMedium); Text(listOfNotNull(item.entry_key, item.actor, absoluteTime(item.created_at)).joinToString("\n")) } }
                 }
                 if (state.audit.nextCursor != null) item { TextButton(onClick = more, enabled = !state.busy) { Text(stringResource(R.string.vault_more)) } }
             } else if (state.selected == null) {
-                items(state.apps.filter { it.name.contains(query, true) || it.slug.contains(query, true) }, key = { it.id }) { app ->
+                items(state.apps.expiryFirst().filter { it.name.contains(query, true) || it.slug.contains(query, true) }, key = { it.id }) { app ->
                     OutlinedCard(onClick = { if (!state.busy) select(app) }) {
                         Row(Modifier.padding(16.dp), verticalAlignment = Alignment.CenterVertically) {
                             Surface(shape = androidx.compose.foundation.shape.CircleShape, color = MaterialTheme.colorScheme.primaryContainer) {
@@ -115,19 +128,31 @@ internal fun VaultContent(state: VaultState, audit: Boolean = false, back: () ->
                             Column(Modifier.weight(1f).padding(horizontal = 12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                                 Text(app.name, style = MaterialTheme.typography.titleMedium); Text(app.slug)
                                 Text(stringResource(R.string.vault_entry_count, app.entries.size), style = MaterialTheme.typography.bodySmall)
-                                Text(app.updated_at, style = MaterialTheme.typography.bodySmall)
+                                VaultExpiry(app.expired, app.expiring_soon, app.expires_at)
+                                Text(relativeTime(app.updated_at), style = MaterialTheme.typography.bodySmall)
                             }
                             ActionIcon(Icons.Rounded.DeleteOutline, stringResource(R.string.vault_delete), enabled = !state.busy) { deleteApp(app) }
                         }
                     }
                 }
             } else {
+                if (state.selected.login_helper != null && !state.loginUnsupported) item {
+                    Button(onClick = login, enabled = !state.busy && !state.loginWorking) { Text(stringResource(R.string.vault_login_again)) }
+                }
+                if (!state.sourcesUnsupported && state.selected.sources.isNotEmpty()) item {
+                    VaultSources(state.selected.sources, state.busy, sync)
+                }
                 state.selected.url?.let { url -> item { Text(url, style = MaterialTheme.typography.bodySmall) } }
                 if (state.selected.notes.isNotEmpty()) item { Text(state.selected.notes) }
                 items(state.selected.entries, key = { it.id }) { entry ->
                     OutlinedCard {
                         Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                             Text(entry.key, style = MaterialTheme.typography.titleMedium)
+                            VaultExpiry(entry.expired, entry.expiring_soon, entry.expires_at)
+                            if (entry.automaticallyRenews) Text(stringResource(R.string.vault_expiry_auto_renew), color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodySmall)
+                            if (entry.source_id != null) Text(stringResource(R.string.vault_from_file), style = MaterialTheme.typography.labelMedium)
+                            entry.source_key?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
+                            if (entry.source_missing) Text(stringResource(R.string.vault_source_missing), color = MaterialTheme.colorScheme.error)
                             Row(verticalAlignment = Alignment.CenterVertically) {
                                 Text(state.revealed[entry.id] ?: "••••", Modifier.weight(1f))
                                 ActionIcon(if (entry.id in state.revealed) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility, stringResource(R.string.vault_reveal), enabled = !state.busy) { reveal(entry) }
@@ -172,16 +197,25 @@ private fun VaultAppEditor(dismiss: () -> Unit, save: (String, String, String?, 
     }
 }
 @Composable
-private fun VaultEntryEditor(entry: CredentialEntry?, dismiss: () -> Unit, save: (String, String?, Boolean, String?) -> Unit) {
+internal fun VaultEntryEditor(entry: CredentialEntry?, dismiss: () -> Unit, save: (String, String?, Boolean, String?, String?) -> Unit) {
     var key by remember { mutableStateOf(entry?.key.orEmpty()) }; var value by remember { mutableStateOf("") }
     var changeValue by remember { mutableStateOf(entry == null) }
     var expose by remember { mutableStateOf(entry?.expose_to_agents ?: false) }; var env by remember { mutableStateOf(entry?.env_var_name.orEmpty()) }
+    // Null means untouched: sending "auto" would override the server's implicit pairing.
+    var expiryAlert by remember { mutableStateOf<String?>(null) }
     val valid = key.isNotBlank() && key.length <= 128 && key.none { it.code < 32 || it.code == 127 } && value.length <= 32768 && CredentialInput.validEnvName(env)
-    VaultDialog(if (entry == null) R.string.vault_add_entry else R.string.vault_edit, dismiss, valid, { save(key.trim(), if (changeValue) value else null, expose, env.takeIf { it.isNotEmpty() }) }) {
+    VaultDialog(if (entry == null) R.string.vault_add_entry else R.string.vault_edit, dismiss, valid, { save(key.trim(), if (changeValue) value else null, expose, env.takeIf { it.isNotEmpty() }, expiryAlert) }) {
         OutlinedTextField(key, { key = it }, label = { Text(stringResource(R.string.vault_key)) }, enabled = entry == null, singleLine = true, modifier = Modifier.fillMaxWidth())
         if (entry != null) Row(verticalAlignment = Alignment.CenterVertically) { Checkbox(changeValue, { changeValue = it }); Text(stringResource(R.string.vault_change_value)) }
         if (changeValue) OutlinedTextField(value, { value = it }, label = { Text(stringResource(R.string.vault_value)) }, visualTransformation = PasswordVisualTransformation(), keyboardOptions = androidx.compose.foundation.text.KeyboardOptions(keyboardType = androidx.compose.ui.text.input.KeyboardType.Password, autoCorrectEnabled = false), modifier = Modifier.fillMaxWidth())
         Row(verticalAlignment = Alignment.CenterVertically) { Text(stringResource(R.string.vault_exposed), Modifier.weight(1f)); Switch(expose, { expose = it }) }
+        if (entry?.supportsExpiryAlert == true) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(stringResource(R.string.vault_expiry_alert), Modifier.weight(1f))
+                Switch((expiryAlert ?: entry.expiry_alert_effective) != "off", { expiryAlert = if (it) "auto" else "off" })
+            }
+            if (expiryAlert == null && entry.automaticallyRenews) Text(stringResource(R.string.vault_expiry_auto_renew), color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodySmall)
+        }
         VaultField(env, { env = it }, R.string.vault_env)
         if (!CredentialInput.validEnvName(env)) Text(stringResource(R.string.vault_env_invalid), color = MaterialTheme.colorScheme.error)
     }

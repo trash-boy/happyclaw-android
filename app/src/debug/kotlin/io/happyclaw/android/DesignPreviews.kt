@@ -19,7 +19,7 @@ import io.happyclaw.kit.*
 @Retention(AnnotationRetention.BINARY)
 internal annotation class DesignPreviews
 
-enum class PreviewScreen { VaultList, VaultDetail, Login, Chat, Sessions, Workspaces, Automations, Platform, Agents, Appearance, Account, ChatEmpty, ChatDraft, ShellChat, ShellWorkspaces, ShellAgents, ShellAutomations, ShellPlatform, Memory, WorkItems, Skills, McpServers, Plugins, Channels, Usage, Monitor, Registry, Inbox, OrganizedSessions, AutomationChat, MessageSources, LongUserMessage }
+enum class PreviewScreen { VaultLoginMethods, VaultLoginPhone, VaultLoginSubmitted, VaultLoginCookie, VaultEntryEdit, VaultEntryEditLegacy, VaultLoginError, VaultAudit, VaultAutoRenew, VaultLoginQr, VaultLoginSms, VaultExpiry, VaultSources, VaultList, VaultDetail, Login, Chat, Sessions, Workspaces, Automations, Platform, Agents, Appearance, Account, ChatEmpty, ChatDraft, ShellChat, ShellWorkspaces, ShellAgents, ShellAutomations, ShellPlatform, Memory, WorkItems, Skills, McpServers, Plugins, Channels, Usage, Monitor, Registry, Inbox, OrganizedSessions, AutomationChat, MessageSources, LongUserMessage }
 
 /** Uses the production screen composables with offline ported fixtures, never a network service. */
 @Composable
@@ -50,6 +50,31 @@ internal fun DesignPreview(screen: PreviewScreen, dark: Boolean? = null, preview
                     PreviewScreen.ShellAgents, PreviewScreen.ShellAutomations, PreviewScreen.ShellPlatform)
                 Box(Modifier.fillMaxSize().then(if (shell) Modifier else Modifier.windowInsetsPadding(appSystemInsets).imePadding())) {
                 when (screen) {
+                    PreviewScreen.VaultEntryEdit, PreviewScreen.VaultEntryEditLegacy -> {
+                        val entry = CredentialEntry("demo-access", "ACCESS_TOKEN", expiry_alert = "auto", expiry_alert_effective = "off")
+                        VaultEntryEditor(if (screen == PreviewScreen.VaultEntryEdit) entry else entry.copy(expiry_alert = null, expiry_alert_effective = null), {}, { _, _, _, _, _ -> })
+                    }
+                    PreviewScreen.VaultLoginMethods -> VaultLoginContent(VaultState(selected = HappyClawFixtures.credentialApps.first(),
+                        login = VaultLoginState("demo-vault", methods = listOf(CredentialLoginMethod("sms", "短信验证码"), CredentialLoginMethod("qrcode", "扫码"), CredentialLoginMethod("cookie", "粘贴 Cookie")), selectedMethod = "sms", choosingMethod = true)))
+                    PreviewScreen.VaultLoginPhone, PreviewScreen.VaultLoginCookie -> {
+                        val cookie = screen == PreviewScreen.VaultLoginCookie
+                        VaultLoginContent(VaultState(selected = HappyClawFixtures.credentialApps.first(), login = VaultLoginState("demo-vault", "demo-login")
+                            .reduce(CredentialLoginEvent("prompt", 1, id = if (cookie) "cookie" else "phone", kind = if (cookie) "password" else "text", label = if (cookie) "粘贴浏览器里的 Cookie" else "手机号"))))
+                    }
+                    PreviewScreen.VaultLoginSubmitted -> VaultLoginContent(VaultState(selected = HappyClawFixtures.credentialApps.first(), login = VaultLoginState("demo-vault", "demo-login", submitted = true)))
+                    PreviewScreen.VaultLoginError -> VaultLoginContent(VaultState(selected = HappyClawFixtures.credentialApps.first(),
+                        login = VaultLoginState("demo-vault", "demo-login").reduce(CredentialLoginEvent("error", 1, message = "扫码已超时", code = "LOGIN_TIMEOUT", hint = "请点击重试，重新扫码登录"))))
+                    PreviewScreen.VaultAudit -> VaultContent(VaultState(audit = CredentialAuditPage(listOf(
+                        CredentialAuditItem(1, "login_refresh", "ACCESS_TOKEN", "demo", "2026-12-06T11:41:02.097Z")))), audit = true)
+                    PreviewScreen.VaultAutoRenew -> VaultContent(VaultState(selected = CredentialApp("demo", "自动续期", "auto-renew", entries = listOf(
+                        CredentialEntry("demo-access", "ACCESS_TOKEN", expires_at = "2026-12-01T00:00:00Z", expiry_alert = "auto", expiry_alert_effective = "off"),
+                        CredentialEntry("demo-refresh", "REFRESH_TOKEN", expires_at = "2027-12-01T00:00:00Z", expiry_alert = "off", expiry_alert_effective = "off")))))
+                    PreviewScreen.VaultLoginQr, PreviewScreen.VaultLoginSms -> {
+                        val events = if (screen == PreviewScreen.VaultLoginQr) HappyClawFixtures.loginQrEvents else HappyClawFixtures.loginSmsEvents
+                        VaultLoginContent(VaultState(selected = HappyClawFixtures.credentialApps.first(), login = events.fold(VaultLoginState("demo-vault", "demo-login")) { login, event -> login.reduce(event) }))
+                    }
+                    PreviewScreen.VaultExpiry -> VaultContent(VaultState(apps = HappyClawFixtures.credentialApps, selected = HappyClawFixtures.credentialApps.first().copy(sources = emptyList(), login_helper = null)))
+                    PreviewScreen.VaultSources -> Column(Modifier.fillMaxSize().padding(16.dp)) { VaultSources(HappyClawFixtures.credentialApps.first().sources, false, {}) }
                     PreviewScreen.VaultList -> VaultContent(VaultState(apps = HappyClawFixtures.credentialApps))
                     PreviewScreen.VaultDetail -> VaultContent(VaultState(apps = HappyClawFixtures.credentialApps, selected = HappyClawFixtures.credentialApps.first()))
                     PreviewScreen.Memory, PreviewScreen.WorkItems, PreviewScreen.Skills, PreviewScreen.McpServers, PreviewScreen.Plugins, PreviewScreen.Channels, PreviewScreen.Usage, PreviewScreen.Monitor, PreviewScreen.Registry, PreviewScreen.Inbox -> {
@@ -151,7 +176,7 @@ internal fun designPreviewState(): AppState {
             fixture.automations, ws, sid),
         workflow = WorkflowState(chats = mapOf(SessionAddress.runtimeJid(ws, sid) to chat), skills = fixture.skills, workItems = fixture.workItems),
         platform = PlatformState(memories = fixture.memories, memoryWorkspace = ws, mcp = fixture.mcpServers, plugins = fixture.plugins,
-            channels = fixture.channels, loaded = ServerCapability.entries.toSet()))
+            channels = fixture.channels, credentialCount = HappyClawFixtures.credentialApps.size, credentialWarningCount = 2, loaded = ServerCapability.entries.toSet()))
 }
 
 @DesignPreviews @Composable internal fun LoginPreview() = DesignPreview(PreviewScreen.Login)

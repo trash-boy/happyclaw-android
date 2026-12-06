@@ -38,3 +38,5 @@ markdown-m3 = { module = "com.mikepenz:multiplatform-markdown-renderer-m3", vers
 markdown-parser = { module = "org.jetbrains:markdown", version = "0.7.3" }
 
 lifecycle-runtime-compose = { module = "androidx.lifecycle:lifecycle-runtime-compose", version = "2.8.7" }
+
+zxing-core = { module = "com.google.zxing:core", version = "3.5.3" }

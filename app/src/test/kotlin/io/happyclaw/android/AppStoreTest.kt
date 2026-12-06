@@ -46,9 +46,25 @@ class AppStoreTest {
         val recreated = AppViewModel(store)
         assertSame(first.state, recreated.state)
         assertSame(first.workflows, recreated.workflows)
+        assertSame(first.vaultStore(), recreated.vaultStore())
         assertEquals(ConnectionState.connected, recreated.state.value.connection)
         assertEquals(1, sockets)
         assertEquals(0, socketCloses)
+    }
+
+    @Test fun vaultLoginSurvivesViewModelRecreationAndRetiresWithAccount() = runTest {
+        val store = store()
+        store.enterDemoMode(); runCurrent()
+        val vault = AppViewModel(store).vaultStore()
+        vault.load(); runCurrent(); vault.select(vault.state.value.apps.first())
+        vault.startLogin(); runCurrent()
+        val recreated = AppViewModel(store).vaultStore()
+        assertSame(vault, recreated)
+        assertEquals("demo-login", recreated.state.value.login!!.sessionId)
+        assertNotNull(recreated.state.value.login!!.qr)
+        store.signOut(); runCurrent()
+        assertNull(vault.state.value.login)
+        assertTrue(vault.state.value.apps.isEmpty())
     }
 
     @Test fun cancelledRequestsNeverPublishBannersOrRecoveryErrors() = runTest {

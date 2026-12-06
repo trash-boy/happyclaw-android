@@ -239,6 +239,7 @@ class HappyClawWebSocketClient(
                 return if (msgJid.contains("#agent:")) msgJid else jid.ifEmpty { msgJid }
             }
             return when (type) {
+                "credential_login" -> HappyClawSocketEvent.CredentialLogin(json.required("appId"), json.required("sessionId"), decode(json.getValue("event")))
                 "context_usage" -> if (jid.isNotEmpty()) HappyClawSocketEvent.ContextUpdated(jid, decode(json)) else null
                 "agent_status" -> if (rawJid.isNotEmpty() && agentId != null)
                     HappyClawSocketEvent.SessionUpdated(SessionAddress.split(rawJid).first, agentId,

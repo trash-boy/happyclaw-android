@@ -1,6 +1,7 @@
 package io.happyclaw.kit
 
 sealed interface HappyClawSocketEvent {
+    data class CredentialLogin(val appId: String, val sessionId: String, val event: CredentialLoginEvent) : HappyClawSocketEvent
     data class ContextUpdated(val chatJid: String, val usage: ContextUsage) : HappyClawSocketEvent
     data class SessionUpdated(val workspaceJid: String, val sessionId: String, val name: String,
         val status: String, val kind: String?, val removed: Boolean) : HappyClawSocketEvent

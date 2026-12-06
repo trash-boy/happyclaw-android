@@ -176,8 +176,10 @@ class HappyClawApiClient(
                 )
         if (method != "GET") invalidate(path)
         val duration = if (method == "GET" && enableResponseCache) ttl(path) else 0
+        // Long polls belong to their caller: pausing the flow must cancel the wire request.
+        val loginPoll = path.contains("/login/") && query["after"] != null
         val result =
-            if (method == "GET") {
+            if (method == "GET" && !loginPoll) {
                 val deferred =
                     synchronized(lock) {
                         val generation = cacheGeneration
@@ -259,8 +261,14 @@ class HappyClawApiClient(
 
     private suspend fun execute(request: Request, method: String): Wire {
         suspend fun once(): Wire = suspendCancellableCoroutine { continuation ->
-            val call = client.newCall(request)
-            call.timeout().timeout(if (method == "GET") 20 else 30, TimeUnit.SECONDS)
+            // Login event reads long-poll for 20 seconds on the server.
+            val loginPoll = method == "GET" && request.url.encodedPath.contains("/login/") && request.url.queryParameter("after") != null
+            // A cancelled socket can postpone its address in OkHttp's route database.
+            // Idempotent polls may try alternate addresses when reconnecting.
+            val pollClient = if (loginPoll) client.newBuilder().readTimeout(35, TimeUnit.SECONDS)
+                .retryOnConnectionFailure(true).build() else client
+            val call = pollClient.newCall(request)
+            call.timeout().timeout(if (loginPoll) 35 else if (method == "GET") 20 else 30, TimeUnit.SECONDS)
             continuation.invokeOnCancellation { call.cancel() }
             call.enqueue(
                 object : Callback {

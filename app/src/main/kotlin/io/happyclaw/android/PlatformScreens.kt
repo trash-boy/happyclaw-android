@@ -109,7 +109,7 @@ private fun PlatformDestination.icon(): ImageVector = when (this) {
 private fun platformBadge(destination: PlatformDestination, state: AppState): String {
     if (state.badgeAvailability(destination) != BadgeAvailability.ready) return ""
     return when (destination) {
-        PlatformDestination.credentials -> state.platform.credentialCount.toString()
+        PlatformDestination.credentials -> if (state.platform.credentialWarningCount > 0) stringResource(R.string.vault_warning_count, state.platform.credentialWarningCount) else state.platform.credentialCount.toString()
         PlatformDestination.memory -> if (state.platform.memoryWorkspace == state.data.selectedWorkspaceJid) state.platform.memories.size.toString() else ""
         PlatformDestination.workItems -> state.workflow.workItems.size.toString()
         PlatformDestination.skills -> stringResource(R.string.platform_ratio, state.workflow.skills.count { it.enabled }, state.workflow.skills.size)

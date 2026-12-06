@@ -57,6 +57,7 @@ class AppStore(
     networkMonitor: NetworkMonitor? = null,
     streamClock: () -> Long = System::currentTimeMillis,
     text: (Int) -> String = { "" },
+    private val loginMethods: LoginMethodRepository = MemoryLoginMethodRepository(),
 ) : Closeable {
     private val mutableState = MutableStateFlow(AppState(restoring = autoRestore))
     val state = mutableState.asStateFlow()
@@ -75,8 +76,13 @@ class AppStore(
     private var retryJob: Job? = null
     private val refreshJobs = mutableMapOf<AppTab, Job>()
 
-    fun vaultStore(parent: CoroutineScope) = VaultStore(checkNotNull(if (state.value.isDemo) object : VaultService {} else service), parent, state.value.isDemo, unauthorized = { expire(R.string.login_expired) },
-        onUnsupported = { cap -> mutableState.update { it.copy(workflow = it.workflow.copy(unsupported = it.workflow.unsupported + cap)) } })
+    private var vault: VaultStore? = null
+    fun vaultStore(): VaultStore = vault ?: VaultStore(checkNotNull(if (state.value.isDemo) object : VaultService {} else service), sessionScope, state.value.isDemo,
+        loginMethods = loginMethods, loginMethodOwner = "${state.value.serverURL}\u0000${state.value.currentUser?.id.orEmpty()}",
+        unauthorized = { expire(R.string.login_expired) },
+        onUnsupported = { cap -> mutableState.update { it.copy(workflow = it.workflow.copy(unsupported = it.workflow.unsupported + cap)) } },
+        onAppsChanged = { apps -> mutableState.update { it.copy(platform = it.platform.copy(credentialCount = apps.size,
+            credentialWarningCount = apps.sumOf { a -> a.entries.count { e -> e.expired || e.expiring_soon } })) } }).also { vault = it; if (state.value.wsConnected) it.handle(HappyClawSocketEvent.Connected) }
 
     val workflows = WorkflowStore({ service }, { sessionScope }, { state.value }, { block -> mutableState.update(block) },
         unauthorized = { expire(R.string.login_expired) }, onMutation = { persistSnapshot() }, clockMs = streamClock, text = text)
@@ -117,6 +123,7 @@ class AppStore(
     }
 
     private fun retire(): AppService? {
+        vault?.close(); vault = null
         lifetime.cancel()
         socket?.close()
         socket = null
@@ -278,7 +285,7 @@ class AppStore(
             sessionScope.launch {
                 try {
                     socket = factory(saved)
-                    socket!!.events.collect { event -> workflows.handle(event); platforms.handle(event) }
+                    socket!!.events.collect { event -> workflows.handle(event); platforms.handle(event); vault?.handle(event) }
                 } catch (e: CancellationException) { throw e }
                 catch (e: Exception) { e.rethrowIfCancellation();
                     ensureActive()
@@ -455,5 +462,5 @@ class AppStore(
         catch (e: CancellationException) { throw e }
         catch (_: Exception) { null }
 
-    override fun close() { lifetime.cancel(); socket?.close(); service?.close(); scope.cancel() }
+    override fun close() { vault?.close(); lifetime.cancel(); socket?.close(); service?.close(); scope.cancel() }
 }

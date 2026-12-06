@@ -183,14 +183,13 @@ internal fun ContextRing(context: ContextUsage, open: () -> Unit) {
 
 @Composable
 internal fun relativeTime(value: String?): String {
-    val now = LocalVisualTime.current
-    val minutes = runCatching { java.time.Duration.between(java.time.Instant.parse(value), java.time.Instant.ofEpochMilli(now)).toMinutes().coerceAtLeast(0) }.getOrNull() ?: return ""
-    return when {
-        minutes < 1 -> stringResource(R.string.time_now)
-        minutes < 60 -> stringResource(R.string.time_minutes, minutes)
-        minutes < 1440 -> stringResource(R.string.time_hours, minutes / 60)
-        else -> stringResource(R.string.time_days, minutes / 1440)
-    }
+    val (resource, count) = relativeTimeLabel(value, LocalVisualTime.current) ?: return ""
+    return stringResource(resource, count)
 }
+
+@Composable
+internal fun absoluteTime(value: String): String =
+    formatAbsoluteTime(value, androidx.compose.ui.platform.LocalConfiguration.current.locales[0])
+        ?: stringResource(R.string.automation_time_unknown)
 // A fixed clock is supplied by previews/snapshots; live UI refreshes relative labels once a minute.
 internal val LocalVisualTime = staticCompositionLocalOf { System.currentTimeMillis() }
