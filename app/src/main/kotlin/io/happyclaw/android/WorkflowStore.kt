@@ -96,6 +96,18 @@ class WorkflowStore(
     private val clockMs: () -> Long = System::currentTimeMillis,
     private val text: (Int) -> String = { "" },
 ) {
+    private var imageLoader: Pair<String, CachedMarkdownImageLoader>? = null
+    internal fun markdownImageLoader(context: android.content.Context): MarkdownImageLoader {
+        val namespace = markdownCacheNamespace()
+        return imageLoader?.takeIf { it.first == namespace }?.second ?: CachedMarkdownImageLoader(
+            context.applicationContext, namespace, ::markdownAsset).also { imageLoader = namespace to it }
+    }
+    fun markdownCacheNamespace() = service()?.markdownCacheNamespace() ?: "offline"
+    suspend fun markdownAsset(asset: MarkdownAsset): ByteArray {
+        if (asset is MarkdownAsset.Inline) return decodeMarkdownInlineImage(asset.uri)
+        check(!state().isDemo) { "Offline" }
+        return service()?.markdownAsset(asset) ?: error("Offline")
+    }
     private val pendingDeltas = mutableMapOf<String, MutableList<StreamEventPayload>>()
     private var flushJob: Job? = null
     private var lastFlushAt = Long.MIN_VALUE / 2
@@ -106,7 +118,7 @@ class WorkflowStore(
     private val demoJobs = mutableMapOf<String, Job>()
     var generation: Long = 0
         private set
-    fun reset() { flushJob?.cancel(); flushJob = null; pendingDeltas.clear(); lastFlushAt = Long.MIN_VALUE / 2; generation++; reducers.clear(); started.clear(); synthetic.clear(); unmatched.clear(); demoJobs.clear() }
+    fun reset() { imageLoader = null; flushJob?.cancel(); flushJob = null; pendingDeltas.clear(); lastFlushAt = Long.MIN_VALUE / 2; generation++; reducers.clear(); started.clear(); synthetic.clear(); unmatched.clear(); demoJobs.clear() }
     private fun chat(key: String) = state().workflow.chats[key] ?: ChatSessionState()
     private fun edit(key: String, block: (ChatSessionState) -> ChatSessionState) = update { it.copy(workflow = it.workflow.copy(chats = it.workflow.chats + (key to block(it.workflow.chats[key] ?: ChatSessionState())))) }
     private fun work(block: (WorkflowState) -> WorkflowState) = update { it.copy(workflow = block(it.workflow)) }

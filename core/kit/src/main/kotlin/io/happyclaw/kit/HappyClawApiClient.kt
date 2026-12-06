@@ -663,6 +663,53 @@ class HappyClawApiClient(
             "entries",
         )
 
+    /** Bounded binary transport. Credentials belong only to a resolved workspace endpoint. */
+    suspend fun fetchMarkdownAsset(asset: MarkdownAsset): ByteArray = withContext(Dispatchers.IO) {
+        if (asset is MarkdownAsset.Inline) return@withContext decodeMarkdownInlineImage(asset.uri)
+        val url = when (asset) {
+            is MarkdownAsset.Workspace -> asset.fileUrl(baseUrl.newBuilder().addPathSegment("").build())
+            is MarkdownAsset.Remote -> asset.url.toHttpUrl()
+            else -> error("Unsupported image")
+        }
+        val request = Request.Builder().url(url).apply {
+            if (asset is MarkdownAsset.Workspace) token?.let { applyAuthHeader(it, this) }
+        }.build()
+        // Never forward cookie credentials via redirects (including cross-origin redirects).
+        val call = client.newBuilder().followRedirects(asset is MarkdownAsset.Remote)
+            .followSslRedirects(asset is MarkdownAsset.Remote).build().newCall(request)
+        suspendCancellableCoroutine { continuation ->
+            continuation.invokeOnCancellation { call.cancel() }
+            call.enqueue(object : Callback {
+                override fun onFailure(call: Call, e: IOException) { if (continuation.isActive) continuation.resumeWithException(e) }
+                override fun onResponse(call: Call, response: Response) {
+                    try {
+                        val bytes = response.use {
+                            if (!it.isSuccessful) throw IOException("Image HTTP ${it.code}")
+                            val body = it.body ?: throw IOException("Empty image")
+                            require(body.contentLength() <= MarkdownAsset.MAX_BYTES) { "Image too large" }
+                            val output = java.io.ByteArrayOutputStream()
+                            body.byteStream().use { input ->
+                                val buffer = ByteArray(8192)
+                                while (true) {
+                                    val count = input.read(buffer)
+                                    if (count < 0) break
+                                    require(output.size() + count <= MarkdownAsset.MAX_BYTES) { "Image too large" }
+                                    output.write(buffer, 0, count)
+                                }
+                            }
+                            output.toByteArray()
+                        }
+                        if (continuation.isActive) continuation.resume(bytes)
+                    } catch (e: Exception) { if (continuation.isActive) continuation.resumeWithException(e) }
+                }
+            })
+        }
+    }
+
+    /** Account/session partition for private image caches; never exposes the credential. */
+    fun markdownCacheNamespace(): String = java.security.MessageDigest.getInstance("SHA-256")
+        .digest((baseUrl.toString() + "\n" + token.orEmpty()).toByteArray()).joinToString("") { "%02x".format(it) }
+
     private fun parseObject(bytes: ByteArray): JsonObject =
         try {
             HappyClawJson.parseToJsonElement(bytes.decodeToString()).jsonObject

@@ -4,6 +4,8 @@ import io.happyclaw.kit.*
 
 /** Protocol boundary shared by the four workflow tabs and JVM fakes. */
 interface WorkflowService {
+    fun markdownCacheNamespace(): String = "offline"
+    suspend fun markdownAsset(asset: MarkdownAsset): ByteArray = error("Unsupported")
     suspend fun hydrate(ws: String, sid: String): SessionHydrationPayload? = null
     suspend fun sessions(ws: String): List<SessionInfo> = emptyList()
     suspend fun messages(ws: String, sid: String, before: String?, beforeSequence: Long? = null): HappyClawApiClient.MessagesPage = HappyClawApiClient.MessagesPage(emptyList(), false)
@@ -31,6 +33,8 @@ interface WorkflowService {
 }
 
 class ApiWorkflowService(private val api: HappyClawApiClient) : WorkflowService {
+    override fun markdownCacheNamespace() = api.markdownCacheNamespace()
+    override suspend fun markdownAsset(asset: MarkdownAsset) = api.fetchMarkdownAsset(asset)
     override suspend fun hydrate(ws: String, sid: String) = api.fetchSessionHydration(ws, sid)
     override suspend fun sessions(ws: String) = api.fetchSessions(ws)
     override suspend fun messages(ws: String, sid: String, before: String?, beforeSequence: Long?) = api.fetchMessagesPage(ws, sid, before = before, beforeSequence = beforeSequence)

@@ -85,10 +85,10 @@ internal fun AutomationTurnCard(row: ConversationRow, state: AppState, store: Wo
         if (row.replies.isNotEmpty()) {
             HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
             row.replies.forEach { reply ->
-                if (reply.id == streamingId) AutomationStreamingReply(reply, store) else MessageCard(reply, state, store)
+                if (reply.id == streamingId) AutomationStreamingReply(reply, state, store) else MessageCard(reply, state, store)
             }
         } else if (message.isFromMe || message.messageKind() == MessageKind.Assistant || message.sourceKind == "scheduled_task_result") {
-            if (message.id == streamingId) AutomationStreamingReply(message, store) else MessageCard(message, state, store)
+            if (message.id == streamingId) AutomationStreamingReply(message, state, store) else MessageCard(message, state, store)
         }
     }
 }
@@ -103,9 +103,9 @@ internal fun recencyLabel(bucket: RecencyBucket): String = stringResource(when (
 })
 
 @Composable
-private fun AutomationStreamingReply(message: ChatMessage, store: WorkflowStore) {
+private fun AutomationStreamingReply(message: ChatMessage, state: AppState, store: WorkflowStore) {
     AssistantSurface(message.senderName, stringResource(R.string.time_now)) {
         StepsDisclosure(message.steps.orEmpty(), initiallyExpanded = true) { store.send(it) }
-        SelectionContainer { ChatMarkdown(message.content) }
+        MarkdownMediaContext(message.chatJid, state, store) { SelectionContainer { ChatMarkdown(message.content) } }
     }
 }

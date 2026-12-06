@@ -22,6 +22,12 @@ import com.mikepenz.markdown.compose.elements.MarkdownCodeBlock
 import com.mikepenz.markdown.compose.elements.MarkdownCodeFence
 import io.happyclaw.design.LocalHappyClawTokens
 import io.happyclaw.domain.AppearancePreferences
+import org.intellij.markdown.ast.ASTNode
+import org.intellij.markdown.ast.CompositeASTNode
+import org.intellij.markdown.IElementType
+import org.intellij.markdown.MarkdownElementTypes
+import com.mikepenz.markdown.compose.elements.MarkdownParagraph
+import com.mikepenz.markdown.utils.getUnescapedTextInNode
 
 internal val LocalChatAppearance = staticCompositionLocalOf { AppearancePreferences() }
 
@@ -49,11 +55,48 @@ internal fun ChatMarkdown(content: String) {
     val bodyStyle = MaterialTheme.typography.bodyLarge.copy(
         fontFamily = if (LocalAssistantReading.current && preferences.useAnthropicSerif) FontFamily.Serif else MaterialTheme.typography.bodyLarge.fontFamily,
         lineHeight = MaterialTheme.typography.bodyLarge.fontSize * 1.65f)
-    Markdown(remember(content) { io.happyclaw.kit.cjkFriendlyMarkdown(content) }, modifier = Modifier.fillMaxWidth(),
-        colors = markdownColor(text = tokens.textPrimary, codeBackground = tokens.codeBackground, linkText = tokens.accent),
-        typography = markdownTypography(text = bodyStyle, code = codeStyle),
-        components = markdownComponents(
-            codeBlock = { MarkdownCodeBlock(it.content, it.node, renderCode) },
-            codeFence = { MarkdownCodeFence(it.content, it.node, renderCode) },
-        ))
+    MarkdownMediaHost {
+        Markdown(remember(content) { io.happyclaw.kit.cjkFriendlyMarkdown(content) }, modifier = Modifier.fillMaxWidth(),
+            colors = markdownColor(text = tokens.textPrimary, codeBackground = tokens.codeBackground, linkText = tokens.accent),
+            typography = markdownTypography(text = bodyStyle, code = codeStyle),
+            components = markdownComponents(
+                paragraph = { model -> MarkdownParagraphImages(model.content, model.node) },
+                image = { model -> MarkdownImageNode(model.content, model.node) },
+                codeBlock = { MarkdownCodeBlock(it.content, it.node, renderCode) },
+                codeFence = { MarkdownCodeFence(it.content, it.node, renderCode) },
+            ))
+    }
+}
+
+private fun ASTNode.markdownChild(type: IElementType): ASTNode? =
+    children.firstOrNull { it.type == type } ?: children.firstNotNullOfOrNull { it.markdownChild(type) }
+
+@Composable
+private fun MarkdownImageNode(content: String, node: ASTNode) {
+    val destination = node.markdownChild(MarkdownElementTypes.LINK_DESTINATION)
+    val label = node.markdownChild(MarkdownElementTypes.LINK_TEXT)
+    MarkdownImage(destination?.getUnescapedTextInNode(content).orEmpty().removeSurrounding("<", ">"),
+        label?.getUnescapedTextInNode(content).orEmpty().removeSurrounding("[", "]"))
+}
+
+/** Render paragraph images as blocks so errors and retry controls have real layout space. */
+@Composable
+private fun MarkdownParagraphImages(content: String, node: ASTNode) {
+    fun images(parent: ASTNode): List<ASTNode> = if (parent.type == MarkdownElementTypes.IMAGE) listOf(parent)
+        else parent.children.flatMap(::images)
+    val imageNodes = remember(content, node) { images(node) }
+    if (imageNodes.isEmpty()) { MarkdownParagraph(content, node); return }
+    fun clip(parent: ASTNode, start: Int, end: Int): ASTNode? {
+        if (parent.endOffset <= start || parent.startOffset >= end) return null
+        if (parent.children.isEmpty()) return parent
+        val children = parent.children.mapNotNull { clip(it, start, end) }
+        return if (children.isEmpty()) null else CompositeASTNode(parent.type, children)
+    }
+    var cursor = node.startOffset
+    for (image in imageNodes) {
+        clip(node, cursor, image.startOffset)?.let { MarkdownParagraph(content, it) }
+        MarkdownImageNode(content, image)
+        cursor = image.endOffset
+    }
+    clip(node, cursor, node.endOffset)?.let { MarkdownParagraph(content, it) }
 }

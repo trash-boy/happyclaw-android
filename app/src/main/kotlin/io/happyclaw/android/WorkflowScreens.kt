@@ -239,7 +239,7 @@ internal fun ColumnScope.ChatConversation(state: AppState, store: WorkflowStore,
             if (showStandaloneStream) item(key = "streaming") {
                 AssistantSurface(stringResource(R.string.app_name), stringResource(R.string.time_now)) {
                     StepsDisclosure(chat.steps, initiallyExpanded = true) { store.send(it) }
-                    SelectionContainer { ChatMarkdown(chat.partial) }
+                    MarkdownMediaContext(state.activeKey(), state, store) { SelectionContainer { ChatMarkdown(chat.partial) } }
                 }
             }
 
@@ -295,7 +295,8 @@ internal fun ColumnScope.ChatConversation(state: AppState, store: WorkflowStore,
 internal fun MessageCard(message: ChatMessage, state: AppState, store: WorkflowStore, onExpand: () -> Unit = {}) {
     var details by remember(message.id) { mutableStateOf(false) }
     val traceKey = "${message.chatJid}:${message.turnId}"
-    MessageSurface(message) {
+    MarkdownMediaContext(message.chatJid, state, store) {
+        MessageSurface(message) {
             if (message.messageKind() == MessageKind.Human) CollapsibleUserText(message, onExpand)
             else SelectionContainer { ChatMarkdown(message.content) }
             message.attachments.orEmpty().forEachIndexed { index, attachment ->
@@ -315,6 +316,7 @@ internal fun MessageCard(message: ChatMessage, state: AppState, store: WorkflowS
                 }
             }
             message.workflowRuns.orEmpty().forEach { run -> Text("${run.workflowName.orEmpty()} · ${run.summary} · ${run.status}") }
+        }
     }
 }
 
@@ -548,6 +550,12 @@ private fun FilesBrowser(ws: String, sid: String, state: AppState, store: Workfl
             if (generation == store.generation) store.upload(ws, sid, result.first, result.second, result.third)
         } catch (e: CancellationException) { throw e } catch (_: Exception) { failed = true }
     } }
+    var preview by remember(ws, sid) { mutableStateOf<MarkdownAsset.Workspace?>(null) }
+    val mediaLoader = store.markdownImageLoader(context)
+    preview?.let { asset ->
+        if (MarkdownAsset.isImage(asset.path)) MarkdownImageViewer(asset, mediaLoader) { preview = null }
+        else WorkspaceFilePreview(asset, mediaLoader) { preview = null }
+    }
     Column(Modifier.padding(16.dp)) {
         Text(stringResource(R.string.files), style = MaterialTheme.typography.titleLarge)
         val path = state.workflow.filePaths[ws].orEmpty()
@@ -559,7 +567,7 @@ private fun FilesBrowser(ws: String, sid: String, state: AppState, store: Workfl
         if (failed) Text(stringResource(R.string.file_failed), color = MaterialTheme.colorScheme.error)
         LazyColumn(Modifier.heightIn(max = 450.dp)) {
             items(state.workflow.files[ws].orEmpty(), key = { it.path }) { file ->
-                TextButton(onClick = { if (file.isDirectory) store.files(ws, sid, file.path) }) {
+                TextButton(onClick = { if (file.isDirectory) store.files(ws, sid, file.path) else preview = MarkdownAsset.Workspace(ws, sid, file.path) }) {
                     Text("${if (file.isDirectory) "▸ " else ""}${file.name} ${file.size?.toString().orEmpty()}")
                 }
             }
