@@ -1,0 +1,44 @@
+package io.happyclaw.domain
+
+import kotlinx.serialization.Serializable
+
+@Serializable
+data class AppearancePreferences(
+    var colorScheme: HappyClawColorScheme = HappyClawColorScheme.orange,
+    var separateLightDarkThemes: Boolean = false,
+    var lightColorScheme: HappyClawColorScheme = colorScheme,
+    var darkColorScheme: HappyClawColorScheme = colorScheme,
+    var appearanceMode: HappyClawAppearanceMode = HappyClawAppearanceMode.system,
+    var useAnthropicSerif: Boolean = false,
+    var fontFamily: HCFontFamily =
+        if (useAnthropicSerif) HCFontFamily.serif else HCFontFamily.system,
+    var textSize: HCTextSizeScale = HCTextSizeScale.standard,
+    var wrapsCodeLines: Boolean = false,
+    var codeFontSize: Double = 13.0,
+    var brandAccentPreset: HCBrandAccentPreset = HCBrandAccentPreset.themeDefault,
+) {
+    init {
+        codeFontSize = codeFontSize.coerceIn(codeFontSizeRange)
+    }
+
+    fun resolvedScheme(isDark: Boolean) =
+        if (!separateLightDarkThemes) colorScheme
+        else if (isDark) darkColorScheme else lightColorScheme
+
+    companion object {
+        val codeFontSizeRange = 10.0..24.0
+    }
+}
+
+object HCUserBubbleFoldPolicy {
+    const val maxUnfoldedCharacters = 320
+    const val maxUnfoldedLines = 8
+    const val foldedLineLimit = 6
+
+    fun shouldFold(content: String): Boolean {
+        val trimmed = content.trim()
+        return trimmed.isNotEmpty() &&
+            (trimmed.length > maxUnfoldedCharacters ||
+                trimmed.count { it == '\n' } + 1 > maxUnfoldedLines)
+    }
+}

@@ -1,0 +1,97 @@
+package io.happyclaw.android
+
+import android.content.Context
+import android.security.keystore.KeyGenParameterSpec
+import android.security.keystore.KeyProperties
+import android.util.Base64
+import io.happyclaw.kit.*
+import java.security.KeyStore
+import javax.crypto.Cipher
+import javax.crypto.KeyGenerator
+import javax.crypto.SecretKey
+import javax.crypto.spec.GCMParameterSpec
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import kotlinx.serialization.encodeToString
+
+/**
+ * Credentials are one authenticated AES-GCM record; only ciphertext and the IV leave the Keystore.
+ */
+class KeystoreCredentialStore(context: Context) : CredentialStore {
+    private val preferences =
+        context.getSharedPreferences("happyclaw_credentials", Context.MODE_PRIVATE)
+    private val lock = Any()
+
+    private fun key(): SecretKey {
+        val store = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
+        (store.getKey(ALIAS, null) as? SecretKey)?.let {
+            return it
+        }
+        return KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore")
+            .apply {
+                init(
+                    KeyGenParameterSpec.Builder(
+                            ALIAS,
+                            KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT,
+                        )
+                        .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+                        .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+                        .setKeySize(256)
+                        .build()
+                )
+            }
+            .generateKey()
+    }
+
+    override suspend fun read(): ServerCredentials? =
+        withContext(Dispatchers.IO) {
+            synchronized(lock) {
+                val record = preferences.getString("record", null) ?: return@synchronized null
+                val bytes = Base64.decode(record, Base64.NO_WRAP)
+                require(bytes.size >= 28) { "Invalid credential record" }
+                val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+                cipher.init(
+                    Cipher.DECRYPT_MODE,
+                    key(),
+                    GCMParameterSpec(128, bytes.copyOfRange(0, 12)),
+                )
+                cipher.updateAAD(ALIAS.toByteArray())
+                HappyClawJson.decodeFromString<ServerCredentials>(
+                    cipher.doFinal(bytes.copyOfRange(12, bytes.size)).decodeToString()
+                )
+            }
+        }
+
+    override suspend fun save(credentials: ServerCredentials) {
+        withContext(Dispatchers.IO) {
+            synchronized(lock) {
+                val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+                cipher.init(Cipher.ENCRYPT_MODE, key())
+                cipher.updateAAD(ALIAS.toByteArray())
+                val bytes =
+                    cipher.iv +
+                        cipher.doFinal(HappyClawJson.encodeToString(credentials).toByteArray())
+                check(
+                    preferences
+                        .edit()
+                        .putString("record", Base64.encodeToString(bytes, Base64.NO_WRAP))
+                        .commit()
+                ) {
+                    "Credential write failed"
+                }
+            }
+        }
+    }
+
+    override suspend fun clear() {
+        withContext(Dispatchers.IO) {
+            synchronized(lock) {
+                check(preferences.edit().clear().commit()) { "Credential removal failed" }
+            }
+        }
+    }
+
+    private companion object {
+        const val ALIAS = "io.happyclaw.android.credentials.v1"
+    }
+}

@@ -1,0 +1,385 @@
+package io.happyclaw.kit
+
+import java.io.Closeable
+import java.util.concurrent.TimeUnit
+import kotlinx.coroutines.*
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.buffer
+import kotlinx.coroutines.flow.channelFlow
+import kotlinx.serialization.json.*
+import okhttp3.*
+import okio.ByteString
+
+/** OkHttp's pingInterval sends RFC 6455 pings and fails a socket when its pong is overdue. */
+class HappyClawWebSocketClient(
+    baseURL: String,
+    private val sessionToken: String,
+    client: OkHttpClient = HappyClawApiClient.defaultClient,
+    pingIntervalMillis: Long = 20000,
+    private val sleep: suspend (Long) -> Unit = { delay(it) },
+    private val clock: () -> Long = System::currentTimeMillis,
+) : Closeable {
+    private val baseUrl = HappyClawApiClient(baseURL).use { it.baseUrl }
+    private val client =
+        client.newBuilder().pingInterval(pingIntervalMillis, TimeUnit.MILLISECONDS).build()
+    private val lock = Any()
+    private var activeSocket: WebSocket? = null
+    private var runner: Job? = null
+    private var connected = false
+    private var immediate = false
+    private var lastForceReconnectAt: Long? = null
+    private var generation = 0L
+    @Volatile private var lastReceivedSeq = 0
+
+    private sealed interface Frame {
+        data object Open : Frame
+
+        data class Text(val text: String) : Frame
+
+        data class End(val reason: String?) : Frame
+    }
+
+    fun events(): Flow<HappyClawSocketEvent> =
+        channelFlow {
+                val ownJob = currentCoroutineContext()[Job]
+                val ownGeneration =
+                    synchronized(lock) {
+                        runner?.cancel()
+                        activeSocket?.cancel()
+                        generation++
+                        runner = ownJob
+                        connected = false
+                        immediate = false
+                        generation
+                    }
+                var backoff = 1L
+                try {
+                    while (isActive && synchronized(lock) { generation == ownGeneration }) {
+                        val frames = Channel<Frame>(Channel.UNLIMITED)
+                        val url =
+                            baseUrl
+                                .newBuilder()
+                                .encodedPath(baseUrl.encodedPath.trimEnd('/') + "/ws")
+                                .apply {
+                                    if (lastReceivedSeq > 0)
+                                        addQueryParameter("afterSeq", "$lastReceivedSeq")
+                                }
+                                .build()
+                        val request =
+                            Request.Builder()
+                                .url(url)
+                                .header("User-Agent", "HappyClaw-Android/0.1")
+                                .apply { HappyClawApiClient.applyAuthHeader(sessionToken, this) }
+                                .build()
+                        val socket =
+                            client.newWebSocket(
+                                request,
+                                object : WebSocketListener() {
+                                    override fun onOpen(webSocket: WebSocket, response: Response) {
+                                        frames.trySend(Frame.Open)
+                                    }
+
+                                    override fun onMessage(webSocket: WebSocket, text: String) {
+                                        frames.trySend(Frame.Text(text))
+                                    }
+
+                                    override fun onMessage(
+                                        webSocket: WebSocket,
+                                        bytes: ByteString,
+                                    ) {
+                                        frames.trySend(Frame.Text(bytes.utf8()))
+                                    }
+
+                                    override fun onFailure(
+                                        webSocket: WebSocket,
+                                        t: Throwable,
+                                        response: Response?,
+                                    ) {
+                                        frames.trySend(Frame.End(t.message))
+                                    }
+
+                                    override fun onClosing(
+                                        webSocket: WebSocket,
+                                        code: Int,
+                                        reason: String,
+                                    ) {
+                                        webSocket.close(code, reason)
+                                        frames.trySend(Frame.End(reason.ifEmpty { null }))
+                                    }
+
+                                    override fun onClosed(
+                                        webSocket: WebSocket,
+                                        code: Int,
+                                        reason: String,
+                                    ) {
+                                        frames.trySend(Frame.End(reason.ifEmpty { null }))
+                                    }
+                                },
+                            )
+                        synchronized(lock) {
+                            if (generation == ownGeneration) activeSocket = socket
+                            else socket.cancel()
+                        }
+                        try {
+                            loop@ while (isActive) when (val frame = frames.receive()) {
+                                Frame.Open -> {
+                                    synchronized(lock) {
+                                        if (generation == ownGeneration) {
+                                            connected = true
+                                            immediate = false
+                                        }
+                                    }
+                                    send(HappyClawSocketEvent.Connected)
+                                }
+                                is Frame.Text -> {
+                                    backoff = 1
+                                    extractSequence(frame.text)?.let {
+                                        lastReceivedSeq = maxOf(lastReceivedSeq, it)
+                                    }
+                                    parseFrame(frame.text)?.let { send(it) }
+                                }
+                                is Frame.End -> {
+                                    send(HappyClawSocketEvent.Disconnected(frame.reason))
+                                    break@loop
+                                }
+                            }
+                        } finally {
+                            socket.cancel()
+                            frames.close()
+                            synchronized(lock) {
+                                if (generation == ownGeneration) {
+                                    connected = false
+                                    activeSocket = null
+                                }
+                            }
+                        }
+                        val reconnectNow =
+                            synchronized(lock) {
+                                if (generation == ownGeneration && immediate) {
+                                    immediate = false
+                                    true
+                                } else false
+                            }
+                        if (!reconnectNow) {
+                            sleep(backoff * 1000)
+                            backoff = nextBackoffSeconds(backoff)
+                        }
+                    }
+                } finally {
+                    synchronized(lock) {
+                        if (generation == ownGeneration) {
+                            activeSocket?.cancel()
+                            activeSocket = null
+                            connected = false
+                            runner = null
+                        }
+                    }
+                }
+            }
+            .buffer(Channel.UNLIMITED)
+
+    fun disconnect() {
+        synchronized(lock) {
+            generation++
+            runner?.cancel()
+            runner = null
+            connected = false
+            immediate = false
+            activeSocket?.cancel()
+            activeSocket = null
+        }
+    }
+
+    fun forceReconnect() {
+        synchronized(lock) {
+            if (!connected || activeSocket == null) return
+            val now = clock()
+            if (lastForceReconnectAt?.let { now - it < 2000 } == true) return
+            lastForceReconnectAt = now
+            immediate = true
+            connected = false
+            activeSocket?.cancel()
+        }
+    }
+
+    override fun close() = disconnect()
+
+    companion object {
+        fun nextBackoffSeconds(current: Long, max: Long = 16) = minOf(current * 2, max)
+
+        fun extractSequence(raw: String): Int? =
+            runCatching {
+                    val json = HappyClawJson.parseToJsonElement(raw).jsonObject
+                    json.int("seq")?.takeIf { it > 0 }
+                        ?: if (json.str("type") == "ws_resume_ack")
+                            json.int("latestSeq")?.takeIf { it > 0 }
+                        else null
+                }
+                .getOrNull()
+
+        fun parseFrame(raw: String): HappyClawSocketEvent? =
+            runCatching { parseObject(HappyClawJson.parseToJsonElement(raw).jsonObject) }
+                .getOrNull()
+
+        private inline fun <reified T> decode(raw: JsonElement): T =
+            HappyClawJson.decodeFromJsonElement(raw)
+
+        private fun parseObject(json: JsonObject): HappyClawSocketEvent? {
+            val type = json.str("type") ?: return null
+            val rawJid = json.str("chatJid") ?: json.str("chat_jid") ?: ""
+            val agentId = json.str("agentId")?.takeIf(String::isNotEmpty)
+            val jid =
+                if (agentId != null && rawJid.isNotEmpty() && !rawJid.contains("#agent:"))
+                    SessionAddress.runtimeJid(rawJid, agentId)
+                else rawJid
+            fun effectiveMessageJid(): String {
+                val msgJid = json.str("messageChatJid").orEmpty()
+                return if (msgJid.contains("#agent:")) msgJid else jid.ifEmpty { msgJid }
+            }
+            return when (type) {
+                "ws_resume_ack" ->
+                    HappyClawSocketEvent.Resumed(
+                        json.int("replayed") ?: 0,
+                        json.bool("gap") ?: false,
+                    )
+                "new_message" -> {
+                    val message: ChatMessage = decode(json["message"] ?: return null)
+                    val effective =
+                        when {
+                            jid.contains("#agent:") -> jid
+                            message.chatJid.contains("#agent:") -> message.chatJid
+                            jid.isNotEmpty() -> jid
+                            agentId != null -> SessionAddress.runtimeJid(message.chatJid, agentId)
+                            else -> message.chatJid
+                        }
+                    HappyClawSocketEvent.NewMessage(effective, message)
+                }
+                "message_deleted" -> {
+                    val id = json.str("messageId")?.takeIf(String::isNotEmpty) ?: return null
+                    val effective = effectiveMessageJid().takeIf(String::isNotEmpty) ?: return null
+                    HappyClawSocketEvent.MessageDeleted(effective, id)
+                }
+                "message_trace" -> {
+                    val id = json.str("messageId")?.takeIf(String::isNotEmpty) ?: return null
+                    val turnId = json.str("turnId")?.takeIf(String::isNotEmpty) ?: return null
+                    val effective = effectiveMessageJid().takeIf(String::isNotEmpty) ?: return null
+                    HappyClawSocketEvent.MessageTrace(effective, id, turnId)
+                }
+                "agent_reply" ->
+                    HappyClawSocketEvent.AgentReply(
+                        jid,
+                        json.str("text").orEmpty(),
+                        json.str("runId"),
+                    )
+                "stream_event" -> {
+                    val event = json["event"] as? JsonObject ?: return null
+                    if (event.str("eventType") == null) return null
+                    val m = event.toMutableMap()
+                    parseQuestions(event["toolInput"])?.let {
+                        m["questions"] = HappyClawJson.encodeToJsonElement(it)
+                    }
+                    HappyClawSocketEvent.StreamEvent(jid, decode(JsonObject(m)))
+                }
+                "active_run_snapshot" ->
+                    HappyClawSocketEvent.ActiveRunSnapshot(
+                        rawList(json, "runs").mapNotNull { entry ->
+                            val chat = entry.str("chatJid") ?: return@mapNotNull null
+                            val id = entry.str("runId") ?: return@mapNotNull null
+                            ActiveRunEntry(chat, id, entry.str("startedAt"), entry.str("phase"))
+                        },
+                        (json["queuedChatJids"] as? JsonArray)?.map { it.jsonPrimitive.content }
+                            ?: emptyList(),
+                    )
+                "stream_snapshot" -> {
+                    if (jid.isEmpty()) return null
+                    val snap = json["snapshot"] as? JsonObject ?: return null
+                    val tools =
+                        rawList(snap, "activeTools").mapNotNull { item ->
+                            val name = item.str("toolName") ?: return@mapNotNull null
+                            StreamSnapshotActiveTool(
+                                item.str("toolUseId") ?: name,
+                                name,
+                                item.str("skillName"),
+                                item.str("toolInputSummary"),
+                                item.bool("isNested") ?: false,
+                            )
+                        }
+                    val progress =
+                        rawList(snap, "progress").mapNotNull {
+                            it.str("text")?.takeIf(String::isNotEmpty)
+                        }
+                    val snapshot =
+                        StreamSnapshotPayload(
+                            partialText = snap.str("partialText").orEmpty(),
+                            thinkingText = snap.str("thinkingText").orEmpty(),
+                            thinkingDurationMs = snap.int("thinkingDurationMs"),
+                            thinkingStartedAt = snap.double("thinkingStartedAt"),
+                            isThinking = snap.bool("isThinking") ?: false,
+                            awaitingModel = snap.bool("awaitingModel") ?: false,
+                            activeTools = tools,
+                            systemStatus = snap.str("systemStatus"),
+                            turnId = snap.str("turnId"),
+                            progress = progress,
+                        )
+                    HappyClawSocketEvent.StreamSnapshot(jid, json.str("runId"), snapshot)
+                }
+                "follow_up_update" -> {
+                    if (jid.isEmpty()) return null
+                    val items =
+                        runCatching { decode<List<QueuedFollowUp>>(json.getValue("items")) }
+                            .getOrDefault(emptyList())
+                    val transition =
+                        json["transition"]
+                            ?.takeUnless { it == JsonNull }
+                            ?.let { runCatching { decode<FollowUpTransition>(it) }.getOrNull() }
+                    HappyClawSocketEvent.FollowUpUpdate(jid, items, transition)
+                }
+                "run_started" -> HappyClawSocketEvent.RunStarted(jid, json.str("runId"))
+                "run_finished" -> HappyClawSocketEvent.RunFinished(jid, json.str("runId"))
+                "agent_error" ->
+                    HappyClawSocketEvent.AgentError(
+                        jid,
+                        json.str("error") ?: json.str("message") ?: "运行失败",
+                    )
+                else -> null
+            }
+        }
+
+        internal fun parseQuestions(raw: JsonElement?): List<StepQuestion>? {
+            val dict = raw as? JsonObject ?: return null
+            val items =
+                dict["questions"] as? JsonArray
+                    ?: if (dict.str("question") != null) JsonArray(listOf(dict)) else return null
+            return items
+                .take(4)
+                .mapNotNull { item ->
+                    val entry = item as? JsonObject ?: return@mapNotNull null
+                    val question =
+                        entry.str("question")?.trim()?.takeIf(String::isNotEmpty)
+                            ?: return@mapNotNull null
+                    val options =
+                        (entry["options"] as? JsonArray).orEmpty().take(10).mapNotNull { option ->
+                            if (option is JsonObject)
+                                (option.str("label") ?: option.str("value"))?.let {
+                                    it to option.str("description").orEmpty()
+                                }
+                            else
+                                (option as? JsonPrimitive)
+                                    ?.takeIf { it.isString }
+                                    ?.content
+                                    ?.let { it to "" }
+                        }
+                    if (options.isEmpty()) null
+                    else
+                        StepQuestion(
+                            question,
+                            entry.bool("multiSelect") ?: false,
+                            options.map { it.first },
+                            options.map { it.second },
+                        )
+                }
+                .takeIf { it.isNotEmpty() }
+        }
+    }
+}
