@@ -66,7 +66,7 @@ class OrderingAndUrlTest {
                 "https://claw.example.com/root/// " to "https://claw.example.com/root",
                 "claw.example.com" to "https://claw.example.com",
                 "localhost:3000/" to "http://localhost:3000",
-                "192.168.1.5" to "http://192.168.1.5",
+                "203.0.113.10" to "http://203.0.113.10",
                 "nas.local" to "http://nas.local",
                 "nas.lan" to "http://nas.lan",
                 "claw.example.com:8443/path" to "http://claw.example.com:8443/path",

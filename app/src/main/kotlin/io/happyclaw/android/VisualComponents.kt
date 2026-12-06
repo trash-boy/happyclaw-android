@@ -159,7 +159,7 @@ internal fun SessionRow(ws: WorkspaceGroup, session: SessionInfo, selected: Bool
         }
         DropdownMenu(menu, { menu = false }) {
             DropdownMenuItem(text = { Text(stringResource(if (session.isPinned) R.string.unpin else R.string.pin)) }, onClick = { menu = false; pin() })
-            DropdownMenuItem(text = { Text(stringResource(R.string.rename)) }, onClick = { menu = false; name = session.name; renaming = true })
+            if (session.canRename && ws.readOnly != true) DropdownMenuItem(text = { Text(stringResource(R.string.rename)) }, onClick = { menu = false; name = session.name; renaming = true })
         }
     }
     if (renaming) AppAlertDialog(onDismissRequest = { renaming = false }, title = { Text(stringResource(R.string.rename_session)) },

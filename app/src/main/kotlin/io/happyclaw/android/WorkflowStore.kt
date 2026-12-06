@@ -65,6 +65,7 @@ internal fun mergeMessage(incoming: ChatMessage, existing: ChatMessage) = incomi
     automation = incoming.automation ?: existing.automation,
     sourceJid = incoming.sourceJid ?: existing.sourceJid,
     channelContext = incoming.channelContext ?: existing.channelContext,
+    ingestSequence = incoming.ingestSequence ?: existing.ingestSequence,
 )
 internal fun favoriteModelKey(option: ModelOptionItem) = "${option.modelConfigId ?: "default"}::${option.model}"
 
@@ -185,6 +186,9 @@ class WorkflowStore(
     }
 
     fun handle(event: HappyClawSocketEvent) {
+        // The deployed server fences each stream frame with its exact runner attempt.
+        if (event is HappyClawSocketEvent.StreamEvent && event.runId != null &&
+            chat(event.chatJid).runId?.let { it != event.runId } == true) return
         if (event is HappyClawSocketEvent.StreamEvent && event.payload.eventType in listOf("text_delta", "thinking_delta") && clockMs() - lastFlushAt < 50) {
             pendingDeltas.getOrPut(event.chatJid) { mutableListOf() }.add(event.payload)
             if (flushJob?.isActive != true) flushJob = scope().launch { delay(50); flushJob = null; flushDeltas() }
@@ -193,6 +197,20 @@ class WorkflowStore(
         // Terminal events and snapshots must see every buffered delta before reconciliation.
         flushDeltas()
         when (event) {
+            is HappyClawSocketEvent.ContextUpdated -> edit(event.chatJid) { it.copy(context = event.usage) }
+            is HappyClawSocketEvent.SessionUpdated -> update { current ->
+                val sessions = current.data.sessionsByWorkspace[event.workspaceJid].orEmpty()
+                val updated = if (event.removed) sessions.filterNot { it.id == event.sessionId }
+                    else if (sessions.any { it.id == event.sessionId }) sessions.map {
+                        if (it.id == event.sessionId) it.copy(name = event.name, status = event.status) else it
+                    } else if (event.kind == "conversation") sessions + SessionInfo(event.sessionId, event.name, status = event.status)
+                    else sessions
+                current.copy(data = current.data.copy(sessionsByWorkspace = current.data.sessionsByWorkspace +
+                    (event.workspaceJid to SessionOrdering.sort(updated)),
+                    selectedSessionId = if (event.removed && current.data.selectedWorkspaceJid == event.workspaceJid &&
+                        current.data.selectedSessionId == event.sessionId) SessionOrdering.sort(updated).firstOrNull()?.id
+                        else current.data.selectedSessionId))
+            }
             is HappyClawSocketEvent.RunnerState -> work { it.copy(runnerStates = it.runnerStates + (event.chatJid to event.state)) }
             is HappyClawSocketEvent.WorkItemUpdated -> work { it.copy(workItems = listOf(event.item) + it.workItems.filterNot { w -> w.id == event.item.id }) }
             is HappyClawSocketEvent.AutomationChanged, is HappyClawSocketEvent.AutomationRunUpdated -> Unit
@@ -256,7 +274,8 @@ class WorkflowStore(
             edit(key) { it.copy(loading = true, error = null) }
             try {
                 val before = if (older) chat(key).messages.firstOrNull()?.timestamp else null
-                val page = guarded { api.messages(ws, sid, before) }
+                val beforeSequence = if (older) chat(key).messages.mapNotNull { it.ingestSequence }.minOrNull() else null
+                val page = guarded { api.messages(ws, sid, before, beforeSequence) }
                 edit(key) { c ->
                     val new = page.messages.map { it.copy(chatJid = key) }.filter { m -> c.messages.none { it.id == m.id } }
                     c.copy(messages = if (older) (new + c.messages).sortedBy { it.displayTimestamp } else mergeMessageLists(page.messages.map { it.copy(chatJid = key) }, c.messages),
@@ -416,7 +435,7 @@ class WorkflowStore(
     }
     fun upload(ws: String, sid: String, name: String, bytes: ByteArray, mime: String) = command("upload:$ws") {
         val path = state().workflow.filePaths[ws].orEmpty()
-        val results = if (state().isDemo) listOf(UploadedFileResult(name, listOf(path, name).filter { it.isNotEmpty() }.joinToString("/"), bytes.size)) else guarded { service()!!.upload(ws, name, bytes, mime, path) }
+        val results = if (state().isDemo) listOf(UploadedFileResult(name, listOf(path, name).filter { it.isNotEmpty() }.joinToString("/"), bytes.size)) else guarded { service()!!.upload(ws, name, bytes, mime, path, sid) }
         if (state().isDemo) work { it.copy(files = it.files + (ws to (it.files[ws].orEmpty() + results.map { f -> WorkspaceFileEntry(f.name, f.path, "file", f.size) }))) }
         else { val entries = guarded { service()!!.files(ws, sid, path) }; work { it.copy(files = it.files + (ws to entries)) } }
     }
@@ -436,7 +455,7 @@ class WorkflowStore(
     }
     fun renameSession(ws: String, session: SessionInfo, name: String): Job? {
         val trimmed = name.trim().take(40)
-        if (trimmed.isEmpty()) return null
+        if (trimmed.isEmpty() || !session.canRename) return null
         return command("rename:$ws:${session.id}") {
             if (!state().isDemo) guarded { service()!!.renameSession(ws, session.id, trimmed) }
             update { current -> current.copy(data = current.data.copy(sessionsByWorkspace = current.data.sessionsByWorkspace +

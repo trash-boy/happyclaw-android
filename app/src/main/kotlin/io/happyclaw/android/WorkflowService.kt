@@ -5,7 +5,7 @@ import io.happyclaw.kit.*
 /** Protocol boundary shared by the four workflow tabs and JVM fakes. */
 interface WorkflowService {
     suspend fun sessions(ws: String): List<SessionInfo> = emptyList()
-    suspend fun messages(ws: String, sid: String, before: String?): HappyClawApiClient.MessagesPage = HappyClawApiClient.MessagesPage(emptyList(), false)
+    suspend fun messages(ws: String, sid: String, before: String?, beforeSequence: Long? = null): HappyClawApiClient.MessagesPage = HappyClawApiClient.MessagesPage(emptyList(), false)
     suspend fun send(ws: String, sid: String, text: String, images: List<OutgoingImageAttachment>, mode: FollowUpMode, clientId: String): MessageCreateResponse = error("Unsupported")
     suspend fun stop(ws: String, sid: String) { error("Unsupported") }
     suspend fun followUps(key: String): List<QueuedFollowUp> = emptyList()
@@ -15,7 +15,7 @@ interface WorkflowService {
     suspend fun model(ws: String, sid: String): SessionModelSelectionState? = null
     suspend fun setModel(ws: String, sid: String, config: String?, model: String?, effort: String?): SessionModelSelectionState = error("Unsupported")
     suspend fun files(ws: String, sid: String, path: String): List<WorkspaceFileEntry> = emptyList()
-    suspend fun upload(ws: String, name: String, data: ByteArray, mime: String, path: String): List<UploadedFileResult> = error("Unsupported")
+    suspend fun upload(ws: String, name: String, data: ByteArray, mime: String, path: String, sid: String): List<UploadedFileResult> = error("Unsupported")
     suspend fun original(key: String, id: String, index: Int): ByteArray = error("Unsupported")
     suspend fun pinWorkspace(ws: String, pinned: Boolean): String? = error("Unsupported")
     suspend fun pinSession(ws: String, sid: String, pinned: Boolean): String? = error("Unsupported")
@@ -31,7 +31,7 @@ interface WorkflowService {
 
 class ApiWorkflowService(private val api: HappyClawApiClient) : WorkflowService {
     override suspend fun sessions(ws: String) = api.fetchSessions(ws)
-    override suspend fun messages(ws: String, sid: String, before: String?) = api.fetchMessagesPage(ws, sid, before = before)
+    override suspend fun messages(ws: String, sid: String, before: String?, beforeSequence: Long?) = api.fetchMessagesPage(ws, sid, before = before, beforeSequence = beforeSequence)
     override suspend fun send(ws: String, sid: String, text: String, images: List<OutgoingImageAttachment>, mode: FollowUpMode, clientId: String) = api.sendMessage(ws, sid, text, images, mode, clientId)
     override suspend fun stop(ws: String, sid: String) = api.stopSession(ws, sid)
     override suspend fun followUps(key: String) = api.fetchFollowUps(key)
@@ -41,7 +41,7 @@ class ApiWorkflowService(private val api: HappyClawApiClient) : WorkflowService 
     override suspend fun model(ws: String, sid: String) = api.fetchModelSelection(ws, sid)
     override suspend fun setModel(ws: String, sid: String, config: String?, model: String?, effort: String?) = api.updateModelSelection(ws, sid, config, model, effort)
     override suspend fun files(ws: String, sid: String, path: String) = api.fetchFiles(ws, sid, path)
-    override suspend fun upload(ws: String, name: String, data: ByteArray, mime: String, path: String) = api.uploadWorkspaceFile(ws, name, data, mime, path)
+    override suspend fun upload(ws: String, name: String, data: ByteArray, mime: String, path: String, sid: String) = api.uploadWorkspaceFile(ws, name, data, mime, path, sid)
     override suspend fun original(key: String, id: String, index: Int) = api.fetchOriginalAttachment(key, id, index)
     override suspend fun pinWorkspace(ws: String, pinned: Boolean) = api.setWorkspacePinned(ws, pinned)
     override suspend fun pinSession(ws: String, sid: String, pinned: Boolean) = api.setSessionPinned(ws, sid, pinned)

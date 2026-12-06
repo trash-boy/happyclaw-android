@@ -14,7 +14,7 @@ internal class LiveEndpointChecks(private val log: (String) -> Unit = ::println)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            if (optional && (e is HappyClawApiError.UnsupportedEndpoint || e is HappyClawApiError.ServerError && e.status == 404)) {
+            if (optional && e is HappyClawApiError.UnsupportedEndpoint) {
                 log("[E2E] $name unsupported (404)")
             } else {
                 val status = when (e) {

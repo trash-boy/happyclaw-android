@@ -239,6 +239,11 @@ class HappyClawWebSocketClient(
                 return if (msgJid.contains("#agent:")) msgJid else jid.ifEmpty { msgJid }
             }
             return when (type) {
+                "context_usage" -> if (jid.isNotEmpty()) HappyClawSocketEvent.ContextUpdated(jid, decode(json)) else null
+                "agent_status" -> if (rawJid.isNotEmpty() && agentId != null)
+                    HappyClawSocketEvent.SessionUpdated(SessionAddress.split(rawJid).first, agentId,
+                        json.required("name"), json.required("status"), json.str("kind"), json.str("resultSummary") == "__removed__")
+                    else null
                 "runner_state" -> if (jid.isNotEmpty() && json.str("state") in listOf("idle", "running")) HappyClawSocketEvent.RunnerState(jid, json.required("state")) else null
                 "work_item_updated" -> HappyClawSocketEvent.WorkItemUpdated(decodeWorkItem(json.getValue("item").jsonObject))
                 "automation_changed" -> HappyClawSocketEvent.AutomationChanged(json.required("automationId"), json.bool("deleted") ?: false)
@@ -284,7 +289,7 @@ class HappyClawWebSocketClient(
                     parseQuestions(event["toolInput"])?.let {
                         m["questions"] = HappyClawJson.encodeToJsonElement(it)
                     }
-                    HappyClawSocketEvent.StreamEvent(jid, decode(JsonObject(m)))
+                    HappyClawSocketEvent.StreamEvent(jid, decode(JsonObject(m)), json.str("runId"))
                 }
                 "active_run_snapshot" ->
                     HappyClawSocketEvent.ActiveRunSnapshot(

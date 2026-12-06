@@ -202,7 +202,7 @@ internal fun PlatformPage(destination: PlatformDestination?, inbox: Boolean, sta
                             val values = state.platform.mcp.filter { it.name.contains(query, true) }
                             if (values.isEmpty()) item { EmptyState(destination?.icon() ?: Icons.Rounded.Inbox, stringResource(R.string.platform_empty), stringResource(R.string.platform_refresh), { destination?.let { store.load(it, true) } }) }
                             if (ServerCapability.mcpToggle in state.workflow.unsupported) item { Text(stringResource(R.string.server_unsupported)) }
-                            items(values, key = { it.id }) { item -> ToggleCard(item.name, listOfNotNull(item.transport, item.status, item.toolCount?.let { stringResource(R.string.platform_tools, it) }).joinToString(" · "), item.enabled, "mcp:${item.id}" !in state.platform.busy && ServerCapability.mcpToggle !in state.workflow.unsupported, { store.toggle(item) }); DomainMessages(state, "mcp:${item.id}") }
+                            items(values, key = { it.id }) { item -> ToggleCard(item.name, listOfNotNull(item.transport, item.status, item.toolCount?.let { stringResource(R.string.platform_tools, it) }).joinToString(" · "), item.enabled, !item.readOnly && "mcp:${item.id}" !in state.platform.busy && ServerCapability.mcpToggle !in state.workflow.unsupported, { store.toggle(item) }); DomainMessages(state, "mcp:${item.id}") }
                         }
                         PlatformDestination.plugins -> {
                             val values = state.platform.plugins.filter { it.name.contains(query, true) || it.description.orEmpty().contains(query, true) }
@@ -213,7 +213,7 @@ internal fun PlatformPage(destination: PlatformDestination?, inbox: Boolean, sta
                         PlatformDestination.channels -> {
                             val values = state.platform.channels.filter { it.name.contains(query, true) || it.provider.contains(query, true) }
                             if (values.isEmpty()) item { EmptyState(destination?.icon() ?: Icons.Rounded.Inbox, stringResource(R.string.platform_empty), stringResource(R.string.platform_refresh), { destination?.let { store.load(it, true) } }) }
-                            items(values, key = { it.id }) { item -> InfoCard(item.name, stringResource(R.string.platform_channel, item.provider, item.status, item.pairedCount) + "\n" + stringResource(if (item.enabled) R.string.platform_enabled else R.string.platform_disabled)) }
+                            items(values, key = { it.id }) { item -> InfoCard(item.name, (item.pairedCount?.let { stringResource(R.string.platform_channel, item.provider, item.status, it) } ?: stringResource(R.string.platform_channel_without_count, item.provider, item.status)) + "\n" + stringResource(if (item.enabled) R.string.platform_enabled else R.string.platform_disabled)) }
                         }
                         else -> {
                             if (inbox) {

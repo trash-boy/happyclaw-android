@@ -435,6 +435,7 @@ data class McpServerItem(
     val status: String? = "connected",
     val enabled: Boolean = true,
     val toolCount: Int? = null,
+    val readOnly: Boolean = false,
 ) {}
 
 @Serializable
@@ -453,7 +454,7 @@ data class ChannelAccountItem(
     val name: String,
     val status: String = "connected",
     val enabled: Boolean = true,
-    val pairedCount: Int = 0,
+    val pairedCount: Int? = null,
 ) {}
 
 @Serializable

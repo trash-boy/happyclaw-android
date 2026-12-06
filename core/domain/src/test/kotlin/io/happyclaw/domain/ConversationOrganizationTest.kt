@@ -28,6 +28,8 @@ class ConversationOrganizationTest {
         assertEquals(MessageKind.FollowUp, message().copy(deliveryMode = "steer", deliveryStatus = "released").messageKind())
         assertEquals(MessageKind.FollowUp, message().copy(deliveryStatus = "awaiting_companion").messageKind())
         assertEquals(MessageKind.Channel, message().copy(sourceJid = "feishu:group").messageKind())
+        for (provider in listOf("telegram", "qq", "wecom", "wechat", "dingtalk", "discord", "whatsapp"))
+            assertEquals(provider, MessageKind.Channel, message().copy(sourceJid = "$provider:group").messageKind())
         assertEquals(MessageKind.Channel, message().copy(channelContext = buildJsonObject { put("provider", "telegram") }).messageKind())
         assertEquals(MessageKind.Assistant, message().copy(sourceJid = "feishu:group", isFromMe = true).messageKind())
     }

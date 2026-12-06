@@ -199,6 +199,7 @@
     <string name="platform_enabled">已启用</string>
     <string name="platform_disabled">已停用</string>
     <string name="platform_tools">%1$d 工具</string>
+    <string name="platform_channel_without_count">%1$s · %2$s</string>
     <string name="platform_channel">%1$s · %2$s · 已挂载 %3$d 个群/会话</string>
     <string name="platform_count">%1$d 项</string>
     <string name="platform_ratio">%1$d/%2$d</string>

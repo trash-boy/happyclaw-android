@@ -35,7 +35,7 @@ class PlatformStoreTest {
         override suspend fun agents() = emptyList<AgentProfile>()
         override suspend fun automations() = emptyList<AutomationItem>()
         override fun close() {}
-        override suspend fun messages(ws: String, sid: String, before: String?): HappyClawApiClient.MessagesPage { hit("messages:$ws"); return HappyClawApiClient.MessagesPage(messageLists[ws].orEmpty(), false) }
+        override suspend fun messages(ws: String, sid: String, before: String?, beforeSequence: Long?): HappyClawApiClient.MessagesPage { hit("messages:$ws"); return HappyClawApiClient.MessagesPage(messageLists[ws].orEmpty(), false) }
         override suspend fun trace(key: String, turn: String): TurnTraceData { hit("trace"); return TurnTraceData(turn, steps = listOf(StreamingStep("question", StepKind.tool, toolName = "AskUserQuestion", questions = listOf(StepQuestion("Choose?", options = listOf("A", "B")))))) }
         override suspend fun memories(ws: String, query: String?): List<WorkspaceMemoryItem> { hit("memory:$ws:${query.orEmpty()}"); return listOf(memoryItem.copy(title = query ?: ws)) }
         override suspend fun memory(ws: String, id: String): WorkspaceMemoryItem { hit("detail"); return memoryItem }

@@ -23,7 +23,7 @@ class PlainTextPreviewTest {
     }
 
     @Test fun stripsEmphasisAroundBareUrlsWithoutChangingUrlPunctuation() {
-        val url = "https://amazingly.example/mpf/"
+        val url = "https://chat.example.com/docs/"
         assertEquals(url, plainTextPreview("**$url**"))
         assertEquals("访问 $url。", plainTextPreview("访问 **$url**。"))
         assertEquals(url, plainTextPreview("__${url}__"))

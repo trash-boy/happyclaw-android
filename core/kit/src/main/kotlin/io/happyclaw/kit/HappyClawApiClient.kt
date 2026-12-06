@@ -236,16 +236,18 @@ class HappyClawApiClient(
             clearResponseCache()
             throw HappyClawApiError.Unauthorized()
         }
-        if (result.code == 404 && capability != null) {
-            synchronized(lock) { unsupportedCapabilities += capability }
-            throw HappyClawApiError.UnsupportedEndpoint(capability)
-        }
         if (result.code !in 200..299) {
             val error =
                 runCatching {
                         HappyClawJson.parseToJsonElement(result.bytes.decodeToString()).jsonObject
                     }
                     .getOrNull()
+            // Hono's absent routes return a plain 404. A JSON resource/ACL 404
+            // (e.g. "Agent not found") says nothing about route availability.
+            if (result.code == 404 && capability != null && error == null) {
+                synchronized(lock) { unsupportedCapabilities += capability }
+                throw HappyClawApiError.UnsupportedEndpoint(capability)
+            }
             throw HappyClawApiError.ServerError(
                 result.code,
                 error?.str("error") ?: error?.str("message") ?: "服务器返回错误 (${result.code})",
@@ -457,10 +459,16 @@ class HappyClawApiClient(
             )
             .str("pinned_at")
 
-    suspend fun fetchSessions(workspaceJid: String) =
-        SessionOrdering.sort(
+    suspend fun fetchSessions(workspaceJid: String): List<SessionInfo> {
+        val sessions = try {
+            list<SessionInfo>(request("GET", "/api/groups/${enc(workspaceJid)}/sessions"), "sessions")
+        } catch (e: HappyClawApiError.UnsupportedEndpoint) {
+            if (e.capability != ServerCapability.sessions) throw e
             list<SessionInfo>(request("GET", "/api/groups/${enc(workspaceJid)}/agents"), "agents")
-        )
+        }
+        // The legacy agents list also includes /spawn tasks, which cannot receive chat input.
+        return SessionOrdering.sort(sessions.filter { it.kind == null || it.kind == "conversation" })
+    }
 
     suspend fun createSession(workspaceJid: String, name: String? = null): SessionInfo {
         val env =
@@ -479,7 +487,9 @@ class HappyClawApiClient(
     data class MessagesPage(val messages: List<ChatMessage>, val hasMore: Boolean)
 
     internal fun ordered(messages: List<ChatMessage>) =
-        if (messages.size >= 2 && messages.first().timestamp > messages.last().timestamp)
+        if (messages.size >= 2 &&
+            (if (messages.all { it.ingestSequence != null }) messages.first().ingestSequence!! > messages.last().ingestSequence!!
+             else messages.first().timestamp > messages.last().timestamp))
             messages.reversed()
         else messages
 
@@ -488,13 +498,15 @@ class HappyClawApiClient(
         sessionId: String,
         limit: Int = 50,
         before: String? = null,
-    ) = fetchMessagesPage(workspaceJid, sessionId, limit, before).messages
+        beforeSequence: Long? = null,
+    ) = fetchMessagesPage(workspaceJid, sessionId, limit, before, beforeSequence).messages
 
     suspend fun fetchMessagesPage(
         workspaceJid: String,
         sessionId: String,
         limit: Int = 50,
         before: String? = null,
+        beforeSequence: Long? = null,
     ): MessagesPage {
         val env =
             request(
@@ -504,6 +516,7 @@ class HappyClawApiClient(
                     "agentId" to sessionId,
                     "limit" to "$limit",
                     "before" to before?.takeIf(String::isNotEmpty),
+                    "beforeSequence" to beforeSequence?.toString(),
                 ),
             )
         return MessagesPage(ordered(decode(env.getValue("messages"))), env.bool("hasMore") ?: false)
@@ -556,6 +569,7 @@ class HappyClawApiClient(
         data: ByteArray,
         mimeType: String = "application/octet-stream",
         subpath: String = "",
+        sessionId: String? = null,
     ): List<UploadedFileResult> {
         val safeName = fileName.replace('"', '_').replace("\r", "").replace("\n", "")
         val body =
@@ -566,9 +580,16 @@ class HappyClawApiClient(
                     addFormDataPart("files", safeName, data.toRequestBody(mimeType.toMediaType()))
                 }
                 .build()
-        val result = wire("POST", "/api/groups/${enc(workspaceJid)}/files", body = body)
+        val result = wire("POST", "/api/groups/${enc(workspaceJid)}/files", query = mapOf("agentId" to sessionId), body = body)
         val env = parseObject(result.bytes)
-        return if (env["files"] != null && env["files"] != JsonNull) list(env, "files")
+        return if (env["files"] is JsonArray) (env.getValue("files") as JsonArray).map { file ->
+            // Deployed/upstream servers return string names; some native bridges
+            // return richer objects. Preserve both response contracts.
+            if (file is JsonPrimitive && file.isString) {
+                val name = file.content
+                UploadedFileResult(name, if (subpath.isEmpty()) name else "$subpath/$name", data.size)
+            } else decode<UploadedFileResult>(file)
+        }
         else
             listOf(
                 UploadedFileResult(

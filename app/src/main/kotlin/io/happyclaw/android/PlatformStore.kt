@@ -251,6 +251,7 @@ class PlatformStore(
         update { it.copy(workflow = it.workflow.copy(skills = it.workflow.skills.map { s -> if (s.id == item.id) s.copy(enabled = !item.enabled) else s })) }
     }
     fun toggle(item: McpServerItem) = command("mcp:${item.id}") {
+        if (item.readOnly) return@command
         if (!state().isDemo) fetch { it.toggleMcp(item.id, !item.enabled) }
         edit { it.copy(mcp = it.mcp.map { s -> if (s.id == item.id) s.copy(enabled = !item.enabled, status = if (item.enabled) "disabled" else "connected") else s }) }
     }

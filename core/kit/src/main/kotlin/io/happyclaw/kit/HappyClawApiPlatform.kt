@@ -72,12 +72,16 @@ suspend fun HappyClawApiClient.clearHistory(workspaceJid: String, sessionId: Str
     )
 }
 
-suspend fun HappyClawApiClient.fetchModelOptions(workspaceJid: String): List<ModelOptionItem> =
-    buildModelConnections(
+suspend fun HappyClawApiClient.fetchModelOptions(workspaceJid: String, sessionId: String? = null): List<ModelOptionItem> =
+    try { buildModelConnections(
             request("GET", "/api/groups/${enc(workspaceJid)}/model-options")["options"]
                 as? JsonArray ?: JsonArray(emptyList())
         )
         .flatMap { it.models }
+    } catch (e: HappyClawApiError.UnsupportedEndpoint) {
+        if (e.capability != ServerCapability.modelOptions || sessionId == null) throw e
+        fetchModelSelection(workspaceJid, sessionId).options
+    }
 
 suspend fun HappyClawApiClient.fetchModelSelection(
     workspaceJid: String,
@@ -127,12 +131,22 @@ suspend fun HappyClawApiClient.fetchSessionHydration(
     sessionId: String,
     limit: Int = 50,
 ): SessionHydrationPayload {
-    val env =
+    val env = try {
         request(
             "GET",
             "/api/groups/${enc(workspaceJid)}/sessions/${enc(sessionId)}/hydrate",
             mapOf("limit" to "$limit"),
         )
+    } catch (e: HappyClawApiError.UnsupportedEndpoint) {
+        if (e.capability != ServerCapability.sessionHydration) throw e
+        val page = fetchMessagesPage(workspaceJid, sessionId, limit)
+        suspend fun <T> optional(read: suspend () -> T): T? = try { read() }
+            catch (_: HappyClawApiError.UnsupportedEndpoint) { null }
+        return SessionHydrationPayload(page.messages, page.hasMore,
+            optional { fetchModelSelection(workspaceJid, sessionId) },
+            optional { fetchFollowUps(SessionAddress.runtimeJid(workspaceJid, sessionId)) }.orEmpty(),
+            optional { fetchContextUsage(workspaceJid, sessionId) })
+    }
     val messages = env["messages"] ?: throw HappyClawApiError.DecodingError("缺少 messages 字段")
     return SessionHydrationPayload(
         ordered(decode(messages)),
@@ -174,15 +188,27 @@ suspend fun HappyClawApiClient.fetchMemoryItems(
     query: String? = null,
 ): List<WorkspaceMemoryItem> {
     val search = !query.isNullOrBlank()
-    val env =
-        request(
+    suspend fun page(cursor: String? = null) = request(
             "GET",
             "/api/memory/workspaces/${enc(workspaceJid)}/items" + if (search) "/search" else "",
-            if (search) mapOf("q" to query) else emptyMap(),
+            if (search) mapOf("q" to query) else mapOf("cursor" to cursor),
         )
+    val env = page()
     return if (search && env["hits"] is JsonArray)
         (env.getValue("hits") as JsonArray).map { decode(it.jsonObject.getValue("item")) }
-    else list(env, "items")
+    else if (search) list(env, "items")
+    else {
+        val items = list<WorkspaceMemoryItem>(env, "items").toMutableList()
+        val seen = mutableSetOf<String>()
+        var cursor = env.str("nextCursor")
+        while (!cursor.isNullOrEmpty()) {
+            if (!seen.add(cursor)) throw HappyClawApiError.DecodingError("记忆分页游标重复")
+            val next = page(cursor)
+            items += list<WorkspaceMemoryItem>(next, "items")
+            cursor = next.str("nextCursor")
+        }
+        items.distinctBy { it.id }
+    }
 }
 
 suspend fun HappyClawApiClient.createMemoryItem(
@@ -263,7 +289,7 @@ suspend fun HappyClawApiClient.fetchMcpServers(): List<McpServerItem> =
                 ?: if (!enabled) "disabled"
                 else if (it.bool("runtimeAvailable") == false) "unavailable" else "connected"
         McpServerItem(
-            id = it.required("id"),
+            id = it.str("sourceKey") ?: it.str("source")?.let { source -> "$source:${it.required("id")}" } ?: it.required("id"),
             name = it.str("name") ?: it.required("id"),
             // Older servers omit transport/type for stdio entries; infer from command/url.
             transport =
@@ -274,15 +300,22 @@ suspend fun HappyClawApiClient.fetchMcpServers(): List<McpServerItem> =
             status = status,
             enabled = enabled,
             toolCount = it.int("toolCount"),
+            readOnly = it.bool("readonly") ?: false,
         )
     }
 
 suspend fun HappyClawApiClient.toggleMcpServer(id: String, enabled: Boolean) {
-    request("PATCH", "/api/mcp-servers/${enc(id)}", body = obj("enabled" to enabled))
+    val source = id.substringBefore(':').takeIf { it in setOf("system", "user") }
+    val serverId = if (source == null) id else id.substringAfter(':')
+    request("PATCH", "/api/mcp-servers/${enc(serverId)}", query = mapOf("source" to source), body = obj("enabled" to enabled))
 }
 
-suspend fun HappyClawApiClient.fetchPlugins(): List<PluginItem> =
-    rawList(request("GET", "/api/plugins"), "plugins").mapNotNull { raw ->
+suspend fun HappyClawApiClient.fetchPlugins(): List<PluginItem> {
+    val env = request("GET", "/api/plugins")
+    val rows = rawList(env, "plugins") + rawList(env, "marketplaces").flatMap { marketplace ->
+        rawList(marketplace, "plugins").map { JsonObject(it + ("marketplace" to JsonPrimitive(marketplace.required("name")))) }
+    }
+    return rows.mapNotNull { raw ->
         val id = raw.str("fullId") ?: raw.str("id") ?: return@mapNotNull null
         PluginItem(
             id = id,
@@ -291,7 +324,8 @@ suspend fun HappyClawApiClient.fetchPlugins(): List<PluginItem> =
             description = raw.str("description"),
             enabled = raw.bool("enabled") ?: true,
         )
-    }
+    }.distinctBy { it.id }
+}
 
 suspend fun HappyClawApiClient.fetchChannelAccounts(): List<ChannelAccountItem> =
     rawList(request("GET", "/api/channel-accounts"), "accounts", "items").map {
@@ -301,7 +335,7 @@ suspend fun HappyClawApiClient.fetchChannelAccounts(): List<ChannelAccountItem> 
             name = it.str("name") ?: it.required("id"),
             status = it.str("status") ?: "connected",
             enabled = it.bool("enabled") ?: true,
-            pairedCount = it.int("pairedCount") ?: 0,
+            pairedCount = it.int("pairedCount"),
         )
     }
 

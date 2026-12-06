@@ -104,8 +104,10 @@ class ServerCapabilityTest {
                 val bundle = api.fetchWorkspacesWithSessions()
                 assertNull(bundle.sessionsByWorkspace)
                 assertEquals("/api/groups?include_sessions=1", server.takeRequest().path)
+                server.missing()
                 server.enqueue(MockResponse().setBody("""{"agents":[{"id":"s","name":"Session"}]}"""))
                 assertEquals("s", api.fetchSessions(bundle.workspaces.single().jid).single().id)
+                assertEquals("/api/groups/web%3Aw/sessions", server.takeRequest().path)
                 assertEquals("/api/groups/web%3Aw/agents", server.takeRequest().path)
                 server.missing()
                 try { api.fetchSessions("missing"); fail() }

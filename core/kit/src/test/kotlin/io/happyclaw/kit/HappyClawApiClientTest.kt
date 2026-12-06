@@ -196,7 +196,7 @@ class HappyClawApiClientTest {
         client(base = server.url("/proxy%20root/").toString()).fetchSessions("web:a/b#agent:s?x%@中")
         val path = received().path!!
         assertEquals(
-            "/proxy%20root/api/groups/web%3Aa%2Fb%23agent%3As%3Fx%25%40%E4%B8%AD/agents",
+            "/proxy%20root/api/groups/web%3Aa%2Fb%23agent%3As%3Fx%25%40%E4%B8%AD/sessions",
             path,
         )
     }

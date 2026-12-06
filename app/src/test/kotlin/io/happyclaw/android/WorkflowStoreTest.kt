@@ -185,6 +185,40 @@ class WorkflowStoreTest {
         s.workflows.loadSession(older = true); advanceUntilIdle(); assertFalse(s.chat().hasMore)
         assertNull(s.chat().model)
     }
+    @Test fun lateStreamFrameFromPreviousRunCannotChangeActiveTurn() = runTest {
+        val s = live()
+        s.event(HappyClawSocketEvent.RunStarted(key, "current"))
+        s.event(HappyClawSocketEvent.StreamEvent(key, StreamEventPayload("text_delta", text = "wrong"), "previous"))
+        s.event(HappyClawSocketEvent.StreamEvent(key, StreamEventPayload("text_delta", text = "right"), "current"))
+        advanceUntilIdle()
+        assertEquals("right", s.chat().partial)
+    }
+
+    @Test fun paginationUsesPersistedSequenceEvenWithEqualTimestamps() = runTest {
+        api.page = HappyClawApiClient.MessagesPage(listOf(msg("a", 3).copy(ingestSequence = 100), msg("z", 3).copy(ingestSequence = 101)), true)
+        api.older = HappyClawApiClient.MessagesPage(listOf(msg("older", 3).copy(ingestSequence = 99)), false)
+        val s = live()
+        s.workflows.loadSession(older = true); advanceUntilIdle()
+        assertEquals(100L, api.beforeSequence)
+        assertEquals(setOf("a", "z", "older"), s.chat().messages.map { it.id }.toSet())
+    }
+
+    @Test fun nativeTitlesCannotBeRenamedAndSocketMetadataStaysSessionScoped() = runTest {
+        val s = live()
+        val session = s.state.value.data.sessionsByWorkspace.getValue(ws).first()
+        assertNull(s.workflows.renameSession(ws, session.copy(titleSource = "native_root"), "New"))
+        assertNull(api.renamed)
+        s.event(HappyClawSocketEvent.ContextUpdated(key, ContextUsage(60, 100, 60.0)))
+        assertEquals(60, s.chat().context!!.usedTokens)
+        s.event(HappyClawSocketEvent.SessionUpdated(ws, session.id, "Automatic title", "running", "conversation", false))
+        assertEquals("Automatic title", s.state.value.data.sessionsByWorkspace.getValue(ws).first { it.id == session.id }.name)
+        s.event(HappyClawSocketEvent.SessionUpdated(ws, "spawn-task", "Task", "running", "spawn", false))
+        assertFalse(s.state.value.data.sessionsByWorkspace.getValue(ws).any { it.id == "spawn-task" })
+        s.event(HappyClawSocketEvent.SessionUpdated(ws, session.id, "Automatic title", "error", "conversation", true))
+        assertFalse(s.state.value.data.sessionsByWorkspace.getValue(ws).any { it.id == session.id })
+        assertNotEquals(session.id, s.state.value.data.selectedSessionId)
+    }
+
     @Test fun reconnectTailPreservesPaginatedHistoryAndRacingWebsocketMessages() = runTest {
         api.page = HappyClawApiClient.MessagesPage(listOf(msg("m2", 2), msg("m3", 3)), true)
         api.older = HappyClawApiClient.MessagesPage(listOf(msg("m1", 1)), false)
@@ -419,7 +453,7 @@ class WorkflowStoreTest {
         var workspaceList = listOf(WorkspaceGroup(ws, "Main", "main"))
         val fetchedWorkspaces = mutableListOf<String>()
         var page = HappyClawApiClient.MessagesPage(emptyList(), false); var older = page
-        var beforeMessages: suspend () -> Unit = {}; var before: String? = null; var messageCalls = 0
+        var beforeMessages: suspend () -> Unit = {}; var before: String? = null; var beforeSequence: Long? = null; var messageCalls = 0
         var beforeSend: suspend () -> Unit = {}; var sendError: Exception? = null; var sentMode: FollowUpMode? = null; var sentText: String? = null; var sentSid: String? = null; var sentImages = emptyList<OutgoingImageAttachment>()
         var beforeMe: suspend () -> Unit = {}; var contextError: Exception? = null; var sessionError: String? = null
         var workItemsError: Exception? = null
@@ -438,7 +472,7 @@ class WorkflowStoreTest {
         override fun close() {}
         override suspend fun workspaces() = HappyClawApiClient.WorkspacesWithSessions(workspaceList, if (bundled) workspaceList.associate { it.jid to sessionList } else null)
         override suspend fun sessions(ws: String): List<SessionInfo> { sessionFetches++; fetchedWorkspaces += ws; if (ws == sessionError) throw IOException("session failed"); return sessionList }
-        override suspend fun messages(ws: String, sid: String, before: String?): HappyClawApiClient.MessagesPage { messageCalls++; this.before = before; beforeMessages(); return if (before == null) page else older }
+        override suspend fun messages(ws: String, sid: String, before: String?, beforeSequence: Long?): HappyClawApiClient.MessagesPage { messageCalls++; this.before = before; this.beforeSequence = beforeSequence; beforeMessages(); return if (before == null) page else older }
         override suspend fun send(ws: String, sid: String, text: String, images: List<OutgoingImageAttachment>, mode: FollowUpMode, clientId: String): MessageCreateResponse { beforeSend(); sendError?.let { throw it }; sentMode = mode; sentText = text; sentImages = images; sentSid = sid; return MessageCreateResponse(messageId = "sent", disposition = "started", runId = "r1") }
         override suspend fun followUps(key: String): List<QueuedFollowUp> { queueError?.let { throw it }; return queue }
         override suspend fun followUp(key: String, id: String, action: FollowUpQueueAction, run: String?, content: String?): FollowUpActionResponse { expectedRun = run; followError?.let { throw it }; return followResponse }
@@ -451,7 +485,7 @@ class WorkflowStoreTest {
         override suspend fun renameSession(ws: String, sid: String, name: String) { mutationError?.let { throw it }; renamed = name }
         override suspend fun createSession(ws: String, name: String) = SessionInfo("created", name, createdAt = "2026-12-06T00:00:00Z")
         override suspend fun files(ws: String, sid: String, path: String) = fileList
-        override suspend fun upload(ws: String, name: String, data: ByteArray, mime: String, path: String): List<UploadedFileResult> { uploadPath = path; fileList = fileList + WorkspaceFileEntry(name, "$path/$name", "file", data.size); return listOf(UploadedFileResult(name, "$path/$name", data.size)) }
+        override suspend fun upload(ws: String, name: String, data: ByteArray, mime: String, path: String, sid: String): List<UploadedFileResult> { uploadPath = path; fileList = fileList + WorkspaceFileEntry(name, "$path/$name", "file", data.size); return listOf(UploadedFileResult(name, "$path/$name", data.size)) }
         override suspend fun original(key: String, id: String, index: Int) = byteArrayOf(9)
         override suspend fun agents(): List<AgentProfile> { agentError?.let { throw it }; return listOf(AgentProfile("agent", "Agent", identityPrompt = "identity", soulPrompt = "soul", agentsPrompt = "agents", toolsPrompt = "tools")) }
         override suspend fun automations() = listOf(AutomationItem("auto", "Auto", schedule = AutomationSchedule("cron", cronExpr = "0 9 * * *"), workspaceJid = ws))

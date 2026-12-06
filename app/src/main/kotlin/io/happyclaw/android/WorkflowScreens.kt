@@ -171,15 +171,15 @@ internal fun ColumnScope.ChatConversation(state: AppState, store: WorkflowStore,
                     ws?.agentProfileName?.let { MetaChip(it, Icons.Rounded.SmartToy) }
                 }
                 Text(ws?.folder.orEmpty(), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                if (chat.model != null && ServerCapability.modelSelection !in state.workflow.unsupported && ServerCapability.modelOptions !in state.workflow.unsupported) {
+                if (chat.model != null && ServerCapability.modelSelection !in state.workflow.unsupported) {
                     FilledTonalButton(onClick = { inspector = false; models = true }) {
                         Icon(Icons.Rounded.Tune, null, Modifier.size(18.dp)); Spacer(Modifier.width(8.dp)); Text(localizedModelLabel(chat.model.triggerLabel))
                     }
-                } else if (ServerCapability.modelSelection in state.workflow.unsupported || ServerCapability.modelOptions in state.workflow.unsupported) Text(stringResource(R.string.server_unsupported))
+                } else if (ServerCapability.modelSelection in state.workflow.unsupported) Text(stringResource(R.string.server_unsupported))
             }
         }
     }
-    if (models && ServerCapability.modelSelection !in state.workflow.unsupported && ServerCapability.modelOptions !in state.workflow.unsupported) ModelPicker(chat, state.data.favoriteModelKeys, state.workflow.busy.any { it.startsWith("model:") }, store, { models = false })
+    if (models && ServerCapability.modelSelection !in state.workflow.unsupported) ModelPicker(chat, state.data.favoriteModelKeys, state.workflow.busy.any { it.startsWith("model:") }, store, { models = false })
     val listState = key(key) { rememberLazyListState() }
     var follow by remember(key) { mutableStateOf(ChatScrollPolicy.resolveFollow(ChatScrollPolicy.FollowLatch(), ChatScrollPolicy.Event.Reset)) }
     var olderAnchor by remember(key) { mutableStateOf<Pair<String, Int>?>(null) }

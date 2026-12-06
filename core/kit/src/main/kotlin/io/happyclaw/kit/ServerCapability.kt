@@ -2,12 +2,16 @@ package io.happyclaw.kit
 
 /** Optional routes vary with the self-hosted server version. Core auth/chat reads stay required. */
 enum class ServerCapability {
-    modelOptions, modelSelection, contextUsage, turnTraces, followUps,
+    sessions, sessionHydration, twoFactor, pairing, modelOptions, modelSelection, contextUsage, turnTraces, followUps,
     agentProfiles, automations, automationRuns, workItems, memory, skills,
     mcpServers, plugins, channelAccounts, usage, monitor, billing, workItemDetails, workItemActions, memoryDetails, memoryVersions, pluginToggle, skillToggle, mcpToggle, memoryActions, automationRunActions;
 
     companion object {
         internal fun forRequest(method: String, path: String): ServerCapability? {
+            if (path == "/api/auth/login/2fa") return twoFactor
+            if (path == "/api/auth/pair-codes/redeem") return pairing
+            if (method == "GET" && path.matches(Regex("/api/groups/[^/]+/sessions"))) return sessions
+            if (method == "GET" && path.matches(Regex("/api/groups/[^/]+/sessions/[^/]+/hydrate"))) return sessionHydration
             if (path.matches(Regex("/api/groups/[^/]+/model-selection"))) return modelSelection
             if (path == "/api/follow-ups" || path.matches(Regex("/api/follow-ups/[^/]+/action"))) return followUps
             if (path.matches(Regex("/api/plugins/enabled/[^/]+"))) return pluginToggle

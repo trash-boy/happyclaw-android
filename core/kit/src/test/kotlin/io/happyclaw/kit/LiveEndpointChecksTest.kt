@@ -30,6 +30,7 @@ class LiveEndpointChecksTest {
         val checks = LiveEndpointChecks(logs::add)
         checks.endpoint("model", optional = true) { throw HappyClawApiError.ServerError(500, "secret") }
         checks.endpoint("files") { throw HappyClawApiError.ServerError(404, "secret") }
+        checks.endpoint("resource", optional = true) { throw HappyClawApiError.ServerError(404, "secret") }
         checks.endpoint("decode", optional = true) { throw HappyClawApiError.DecodingError("secret") }
         checks.endpoint("me") { throw HappyClawApiError.Unauthorized() }
         checks.endpoint("assertion") { assertTrue("secret", false) }
@@ -38,7 +39,7 @@ class LiveEndpointChecksTest {
             checks.assertNoFailures()
             fail("Should report every failure")
         } catch (e: AssertionError) {
-            assertEquals("E2E failures: model HTTP 500, files HTTP 404, decode, me HTTP 401, assertion", e.message)
+            assertEquals("E2E failures: model HTTP 500, files HTTP 404, resource HTTP 404, decode, me HTTP 401, assertion", e.message)
         }
         assertFalse(logs.joinToString().contains("secret"))
     }

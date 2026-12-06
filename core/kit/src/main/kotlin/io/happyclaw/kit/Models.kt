@@ -111,9 +111,18 @@ data class SessionInfo(
     @SerialName("last_message_preview") val lastMessagePreview: String? = null,
     @SerialName("source_kind") val sourceKind: String? = null,
     @SerialName("latest_message") val latestMessage: SessionLatestMessage? = null,
+    @SerialName("title_source") val titleSource: String? = null,
+    @SerialName("thread_id") val threadId: String? = null,
+    @SerialName("root_message_id") val rootMessageId: String? = null,
+    @SerialName("automation_id") val automationId: String? = null,
+    @SerialName("automation_name") val automationName: String? = null,
 ) {
     val isPinned
         get() = !pinnedAt.isNullOrEmpty()
+
+    val canRename: Boolean
+        get() = sourceKind !in setOf("native_thread", "feishu_thread") &&
+            titleSource !in setOf("native_root", "feishu_root")
 
     val isRunning
         get() = status == "running"
@@ -133,6 +142,11 @@ internal data class SessionInfoWire(
     @SerialName("last_message_preview") val lastMessagePreview: String? = null,
     @SerialName("source_kind") val sourceKind: String? = null,
     @SerialName("latest_message") val latestMessage: SessionLatestMessage? = null,
+    @SerialName("title_source") val titleSource: String? = null,
+    @SerialName("thread_id") val threadId: String? = null,
+    @SerialName("root_message_id") val rootMessageId: String? = null,
+    @SerialName("automation_id") val automationId: String? = null,
+    @SerialName("automation_name") val automationName: String? = null,
 )
 
 object SessionInfoSerializer : KSerializer<SessionInfo> {
@@ -156,6 +170,8 @@ object SessionInfoSerializer : KSerializer<SessionInfo> {
             lastMessagePreview = v.lastMessagePreview,
             sourceKind = v.sourceKind,
             latestMessage = v.latestMessage,
+            titleSource = v.titleSource, threadId = v.threadId, rootMessageId = v.rootMessageId,
+            automationId = v.automationId, automationName = v.automationName,
         )
     }
 
@@ -173,6 +189,8 @@ object SessionInfoSerializer : KSerializer<SessionInfo> {
                 lastMessagePreview = v.lastMessagePreview,
                 sourceKind = v.sourceKind,
                 latestMessage = v.latestMessage,
+                titleSource = v.titleSource, threadId = v.threadId, rootMessageId = v.rootMessageId,
+                automationId = v.automationId, automationName = v.automationName,
             ),
         )
     }
@@ -235,6 +253,7 @@ data class ChatMessage(
     val steps: List<StreamingStep>? = null,
     val attachments: List<MessageAttachment>? = null,
     @SerialName("workflow_runs") val workflowRuns: List<WorkflowRunSnapshot>? = null,
+    @SerialName("ingest_sequence") val ingestSequence: Long? = null,
 ) {
     val isHiddenFollowUpInTimeline
         get() = !isFromMe && deliveryStatus in setOf("queued", "promoting", "cancelled", "subsumed")
@@ -269,6 +288,7 @@ internal data class ChatMessageWire(
     val steps: List<StreamingStep>? = null,
     val attachments: List<MessageAttachment>? = null,
     @SerialName("workflow_runs") val workflowRuns: List<WorkflowRunSnapshot>? = null,
+    @SerialName("ingest_sequence") val ingestSequence: Long? = null,
 )
 
 object ChatMessageSerializer : KSerializer<ChatMessage> {
@@ -303,6 +323,7 @@ object ChatMessageSerializer : KSerializer<ChatMessage> {
             steps = v.steps,
             attachments = v.attachments,
             workflowRuns = v.workflowRuns,
+            ingestSequence = v.ingestSequence,
         )
     }
 
@@ -331,6 +352,7 @@ object ChatMessageSerializer : KSerializer<ChatMessage> {
                 steps = v.steps,
                 attachments = v.attachments,
                 workflowRuns = v.workflowRuns,
+                ingestSequence = v.ingestSequence,
             ),
         )
     }

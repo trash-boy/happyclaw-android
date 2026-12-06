@@ -22,7 +22,7 @@ fun ChatMessage.messageKind(): MessageKind = when {
 
 fun ChatMessage.channelProvider(): String? = (channelContext?.get("provider") as? JsonPrimitive)?.contentOrNull
     ?: listOfNotNull(sourceJid, chatJid, sender).firstNotNullOfOrNull { value ->
-        value.substringBefore(':').takeIf { it in setOf("feishu", "telegram", "discord", "wecom", "qq", "slack", "whatsapp") }
+        value.substringBefore(':').takeIf { it in setOf("feishu", "telegram", "discord", "wecom", "qq", "slack", "whatsapp", "dingtalk", "wechat") }
     }
 
 fun ChatMessage.automationTurnKeys(): Set<String> = buildSet {

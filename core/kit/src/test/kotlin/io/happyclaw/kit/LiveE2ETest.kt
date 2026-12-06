@@ -76,6 +76,11 @@ class LiveE2ETest {
                     val sessions = checks.endpoint("fetchSessions") {
                         client.fetchSessions(workspace.jid).also { count("fetchSessions", it.size) }
                     }
+                    checks.endpoint("fetchSessions/metadata") {
+                        assertTrue(sessions.orEmpty().all { it.kind == null || it.kind == "conversation" })
+                        count("fetchSessions/nativeTitles", sessions.orEmpty().count { !it.canRename })
+                        count("fetchSessions/automationOrigins", sessions.orEmpty().count { it.automationId != null })
+                    }
                     (sessions ?: bundle?.sessionsByWorkspace?.get(workspace.jid).orEmpty())
                         .forEach { candidates += workspace to it }
                 }
@@ -101,6 +106,14 @@ class LiveE2ETest {
                             assertChronological(older.messages)
                             assertTrue(older.messages.all { it.timestamp <= cursor })
                         }
+                        page.messages.mapNotNull { it.ingestSequence }.minOrNull()?.let { sequence ->
+                            checks.endpoint("fetchMessagesPage/beforeSequence") {
+                                val older = client.fetchMessagesPage(workspace.jid, session.id, limit = 3, beforeSequence = sequence)
+                                assertTrue(older.messages.all { it.ingestSequence != null && it.ingestSequence < sequence })
+                                assertTrue(older.messages.none { m -> page.messages.any { it.id == m.id } })
+                                count("fetchMessagesPage/beforeSequence", older.messages.size)
+                            }
+                        }
                     }
                     val messages = checks.endpoint("fetchMessages") {
                         client.fetchMessages(workspace.jid, session.id, limit = 20).also {
@@ -111,6 +124,12 @@ class LiveE2ETest {
                     (messages ?: page?.messages.orEmpty()).lastOrNull { it.isFromMe && it.turnId != null }?.turnId?.let { turnId ->
                         checks.endpoint("fetchTurnTrace", optional = true) { assertEquals(turnId, client.fetchTurnTrace(runtimeJid, turnId).turnId) }
                     }
+                    (messages ?: page?.messages.orEmpty()).firstOrNull { m -> m.attachments.orEmpty().any { it.hasOriginal == true } }?.let { message ->
+                        checks.endpoint("fetchOriginalAttachment") {
+                            val index = message.attachments!!.indexOfFirst { it.hasOriginal == true }
+                            assertTrue(client.fetchOriginalAttachment(runtimeJid, message.id, index).isNotEmpty())
+                        }
+                    }
                     checks.endpoint("fetchFollowUps", optional = true) { count("fetchFollowUps", client.fetchFollowUps(runtimeJid).size) }
                     checks.endpoint("fetchContextUsage", optional = true) { client.fetchContextUsage(workspace.jid, session.id) }
                     checks.endpoint("fetchFiles") { count("fetchFiles", client.fetchFiles(workspace.jid, session.id).size) }
@@ -119,8 +138,32 @@ class LiveE2ETest {
                         count("fetchModelOptions", options.size)
                         assertTrue(options.isNotEmpty())
                     }
-                    checks.endpoint("fetchModelSelection", optional = true) { client.fetchModelSelection(workspace.jid, session.id) }
-                    checks.endpoint("fetchMemoryItems", optional = true) { count("fetchMemoryItems", client.fetchMemoryItems(workspace.jid).size) }
+                    checks.endpoint("fetchModelSelection", optional = true) {
+                        assertTrue(client.fetchModelSelection(workspace.jid, session.id).options.isNotEmpty())
+                    }
+                    // A missing workspace-only catalog must still offer the session's choices.
+                    checks.endpoint("fetchModelOptions/sessionFallback", optional = true) {
+                        assertTrue(client.fetchModelOptions(workspace.jid, session.id).isNotEmpty())
+                    }
+                    checks.endpoint("fetchSessionHydration") {
+                        val hydrated = client.fetchSessionHydration(workspace.jid, session.id, limit = 10)
+                        assertChronological(hydrated.messages)
+                        assertNotNull(hydrated.modelSelection)
+                        count("fetchSessionHydration", hydrated.messages.size)
+                    }
+                    val memories = checks.endpoint("fetchMemoryItems", optional = true) {
+                        client.fetchMemoryItems(workspace.jid).also { count("fetchMemoryItems", it.size) }
+                    }
+                    memories?.firstOrNull()?.let { item ->
+                        checks.endpoint("fetchMemoryItem", optional = true) {
+                            assertEquals(item.id, client.fetchMemoryItem(workspace.jid, item.id).id)
+                        }
+                        checks.endpoint("fetchMemoryVersions", optional = true) {
+                            val versions = client.fetchMemoryVersions(workspace.jid, item.id)
+                            count("fetchMemoryVersions", versions.versions.size)
+                            versions.nextCursor?.let { cursor -> client.fetchMemoryVersions(workspace.jid, item.id, cursor) }
+                        }
+                    }
                     checks.endpoint("fetchMemoryItems/search", optional = true) { count("fetchMemoryItems/search", client.fetchMemoryItems(workspace.jid, query = "e2e_mem").size) }
                 }
                 checks.endpoint("fetchAgentProfiles", optional = true) {
@@ -139,15 +182,20 @@ class LiveE2ETest {
                         assertTrue(runs.firstOrNull()?.let { it.startedAt != null } ?: true)
                     }
                 }
-                checks.endpoint("fetchWorkItems", optional = true) { count("fetchWorkItems", client.fetchWorkItems().size) }
+                val items = checks.endpoint("fetchWorkItems", optional = true) { client.fetchWorkItems().also { count("fetchWorkItems", it.size) } }
+                items?.firstOrNull()?.let { item ->
+                    checks.endpoint("fetchWorkItem", optional = true) { assertEquals(item.id, client.fetchWorkItem(item.id).id) }
+                }
                 checks.endpoint("fetchSkills", optional = true) { count("fetchSkills", client.fetchSkills().size) }
                 checks.endpoint("fetchMcpServers", optional = true) {
                     val mcps = client.fetchMcpServers()
                     count("fetchMcpServers", mcps.size)
+                    assertEquals(mcps.size, mcps.map { it.id }.distinct().size)
                     assertTrue(mcps.firstOrNull()?.let { it.transport != null } ?: true)
                 }
                 checks.endpoint("fetchPlugins", optional = true) { count("fetchPlugins", client.fetchPlugins().size) }
                 checks.endpoint("fetchChannelAccounts", optional = true) { count("fetchChannelAccounts", client.fetchChannelAccounts().size) }
+                checks.endpoint("fetchBillingBalance", optional = true) { assertTrue(client.fetchBillingBalance().balanceDisplay.isNotEmpty()) }
                 checks.endpoint("fetchUsageSummary", optional = true) {
                     val usage = client.fetchUsageSummary()
                     count("fetchUsageSummary", usage.totalTokens)
@@ -192,7 +240,10 @@ class LiveE2ETest {
     }
 
     private fun assertChronological(messages: List<ChatMessage>) {
-        assertTrue("fetchMessagesPage", messages.zipWithNext().all { (a, b) -> a.timestamp <= b.timestamp })
+        assertTrue("fetchMessagesPage", messages.zipWithNext().all { (a, b) ->
+            if (a.ingestSequence != null && b.ingestSequence != null) a.ingestSequence <= b.ingestSequence
+            else a.timestamp <= b.timestamp
+        })
     }
 
     private fun count(endpoint: String, count: Int) = println("[E2E] $endpoint count=$count")
