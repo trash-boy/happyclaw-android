@@ -14,6 +14,20 @@ The wrapper pins Gradle **8.11.1**, generated using the system `gradle wrapper` 
 
 Debug APK: `app/build/outputs/apk/debug/app-debug.apk`.
 
+### Optional live E2E regression
+
+`LiveE2ETest` ports the read coverage of Apple's `LiveE2ETests.swift`. JUnit skips the whole class when any of `HAPPYCLAW_E2E_URL`, `HAPPYCLAW_E2E_USERNAME`, or `HAPPYCLAW_E2E_PASSWORD` is missing/blank, keeping ordinary builds offline. Export the username/password securely in your shell, then run:
+
+```sh
+HAPPYCLAW_E2E_URL=https://your-host/happyclaw ./gradlew :core:kit:test --tests '*LiveE2ETest*' -i
+```
+
+The URL may include a reverse-proxy path prefix. Login supports bearer responses and cookie-only `__Host-happyclaw_session` responses for both HTTP and WebSocket authentication. For an account with 2FA, also export `HAPPYCLAW_E2E_2FA` with a current TOTP/recovery code. Gradle explicitly forwards these variables (plus `HAPPYCLAW_E2E_ALLOW_WRITES`) to the test JVM and disables up-to-date/build-cache reuse whenever the URL variable is present.
+
+The suite requires an existing workspace/session and model option. It reads auth status/me, workspaces/sessions, messages/cursor pagination, available historical turn traces, follow-ups, context/files, model options/selection, memory listing/search, profiles, automations/available runs, work items, skills, MCP, plugins, channels, usage and monitor. WebSocket must receive `Connected` within 15 seconds; an initial `active_run_snapshot` is observed when available, then the connection is closed. Context usage may be unavailable on idle sessions, as in Swift. Output contains only endpoint names, counts and HTTP status codes; failure reports omit server bodies and transport error details.
+
+This port performs no server mutations beyond authentication, including when `HAPPYCLAW_E2E_ALLOW_WRITES=1`: it never sends chat, creates resources, changes model selection or logs out/revokes the session. Swift's resource CRUD, negative-password probe and chat/follow-up write scenarios are excluded from this read-only regression.
+
 ## Modules
 
 | Module | Main files and responsibilities |
@@ -72,7 +86,7 @@ Appearance applies live and persists through DataStore: all seven palettes, syst
 
 ## Tests and deliberate exclusions
 
-The required command passes **173 tests**: **70 app**, **93 kit**, **8 domain**, and **2 design**, with zero failures/skips. Workflow tests port Apple reply reconciliation, run-finish/progress races, reconnect union merges, pagination, stream coalescing, follow-ups, historical trace retry/cache, draft/image retention, demo streaming/cancellation, and identity isolation. Fake-service tests cover each tab's loads and supported mutations, metadata endpoint failures, network-driven offline restore retry, and Unauthorized expiration. MockWebServer additionally verifies automation creation schedules, expected revision/escaping, authenticated deletion, and conflict propagation.
+The required command runs **173 offline tests**: **70 app**, **93 kit**, **8 domain**, and **2 design**, plus the optional live E2E test (skipped without credentials). Workflow tests port Apple reply reconciliation, run-finish/progress races, reconnect union merges, pagination, stream coalescing, follow-ups, historical trace retry/cache, draft/image retention, demo streaming/cancellation, and identity isolation. Fake-service tests cover each tab's loads and supported mutations, metadata endpoint failures, network-driven offline restore retry, and Unauthorized expiration. MockWebServer additionally verifies automation creation schedules, expected revision/escaping, authenticated deletion, and conflict propagation.
 
 Voice dictation is intentionally omitted: `VoiceDictation` is a TODO provider boundary and the composer exposes no mic button. Agent profile editing remains in Agent Builder as in Apple. The round does not add workspace CRUD beyond the requested session creation/pinning, cloud draft sync, passkeys, push notifications, biometrics, server bookmarks, or platform feature screens. Chat drafts/images are in-memory and do not survive process death. Automation forms cover agent execution with fresh sessions; advanced server-only script/precheck/session-binding policies are not exposed.
 

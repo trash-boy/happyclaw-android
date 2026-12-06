@@ -4,6 +4,8 @@ import java.net.SocketTimeoutException
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.*
+import kotlinx.coroutines.flow.take
+import kotlinx.coroutines.flow.toList
 import kotlinx.serialization.json.*
 import okhttp3.*
 import okhttp3.mockwebserver.*
@@ -113,7 +115,7 @@ class HappyClawApiClientTest {
     }
 
     @Test
-    fun cookieFallbackSupportsDualHeadersAndNoOrigin() = runBlocking {
+    fun cookieOnlyLoginUnderPathPrefixAuthenticatesHttpAndWebSocket() = runBlocking {
         server.enqueue(
             json("""{"user":$user}""")
                 .addHeader("Set-Cookie", "happyclaw_session=; Max-Age=0; Path=/")
@@ -123,16 +125,40 @@ class HappyClawApiClientTest {
                 )
         )
         enqueue("""{"user":$user}""")
-        val c = client()
+        server.enqueue(
+            MockResponse().withWebSocketUpgrade(object : WebSocketListener() {
+                override fun onOpen(webSocket: WebSocket, response: Response) {
+                    webSocket.send("""{"type":"active_run_snapshot","runs":[],"queuedChatJids":[]}""")
+                }
+            })
+        )
+        val base = server.url("/happyclaw").toString()
+        val c = client(token = null, base = base)
+        val authenticated = c.login("a", "b") as LoginOutcome.Authenticated
         assertEquals(
             "cookie:__Host-happyclaw_session=signed.cookie",
-            (c.login("a", "b") as LoginOutcome.Authenticated).sessionToken,
+            authenticated.sessionToken,
         )
         c.me()
-        assertNull(received().getHeader("Origin"))
+        val login = received()
+        assertEquals("/happyclaw/api/auth/login", login.path)
+        assertEquals(NATIVE_CLIENT_HEADER_VALUE, login.getHeader("X-HappyClaw-Client"))
+        assertNull(login.getHeader("Origin"))
+        assertNull(login.getHeader("Cookie"))
+        assertNull(login.getHeader("Authorization"))
         val req = received()
+        assertEquals("/happyclaw/api/auth/me", req.path)
         assertEquals("__Host-happyclaw_session=signed.cookie", req.getHeader("Cookie"))
         assertNull(req.getHeader("Authorization"))
+        HappyClawWebSocketClient(base, authenticated.sessionToken).use { socket ->
+            val events = withTimeout(5000) { socket.events().take(2).toList() }
+            assertEquals(HappyClawSocketEvent.Connected, events.first())
+            assertTrue(events.last() is HappyClawSocketEvent.ActiveRunSnapshot)
+            val upgrade = received()
+            assertEquals("/happyclaw/ws", upgrade.path)
+            assertEquals("__Host-happyclaw_session=signed.cookie", upgrade.getHeader("Cookie"))
+            assertNull(upgrade.getHeader("Authorization"))
+        }
     }
 
     @Test
