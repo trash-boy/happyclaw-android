@@ -1,0 +1,68 @@
+package io.happyclaw.android
+
+import androidx.compose.foundation.layout.*
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.SideEffect
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
+import androidx.compose.ui.window.DialogWindowProvider
+import androidx.core.view.WindowCompat
+import io.happyclaw.design.LocalHappyClawTokens
+
+/** Keep IME separate: it changes the viewport, but must not reserve space in the rail/bottom bar. */
+internal val appSystemInsets: WindowInsets
+    @Composable get() = WindowInsets.systemBars.union(WindowInsets.displayCutout)
+
+/** Custom dialogs have their own window and do not inherit the shell's inset protection. */
+@Composable
+internal fun InsetDialog(onDismissRequest: () -> Unit, content: @Composable () -> Unit) {
+    Dialog(onDismissRequest = onDismissRequest, properties = DialogProperties(decorFitsSystemWindows = false)) {
+        DialogSystemBars()
+        Box(Modifier.windowInsetsPadding(appSystemInsets).imePadding()) { content() }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+internal fun InsetBottomSheet(onDismissRequest: () -> Unit, content: @Composable ColumnScope.() -> Unit) {
+    // Material 3 handles IME on the whole sheet window. Include top and horizontal cutouts as
+    // well as the bottom system bar in its content padding, including for scrollable forms.
+    ModalBottomSheet(onDismissRequest = onDismissRequest, contentWindowInsets = { appSystemInsets }) {
+        DialogSystemBars()
+        content()
+    }
+}
+
+@Composable
+internal fun AppAlertDialog(
+    onDismissRequest: () -> Unit,
+    confirmButton: @Composable () -> Unit,
+    title: @Composable () -> Unit,
+    text: @Composable () -> Unit,
+    dismissButton: (@Composable () -> Unit)? = null,
+) {
+    // Small alerts retain the platform-fitted floating window: Android resizes it for the IME
+    // and protects system bars/cutouts. Custom, scrollable editors use InsetDialog instead.
+    AlertDialog(onDismissRequest = onDismissRequest, confirmButton = confirmButton,
+        title = { DialogSystemBars(); title() }, text = text, dismissButton = dismissButton)
+}
+
+@Composable
+private fun DialogSystemBars() {
+    val view = LocalView.current
+    val window = (view.parent as? DialogWindowProvider)?.window
+    val dark = LocalHappyClawTokens.current.isDark
+    SideEffect {
+        window?.let {
+            WindowCompat.getInsetsController(it, view).apply {
+                isAppearanceLightStatusBars = !dark
+                isAppearanceLightNavigationBars = !dark
+            }
+        }
+    }
+}

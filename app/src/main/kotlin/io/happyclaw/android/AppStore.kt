@@ -163,7 +163,7 @@ class AppStore(
                 mutableState.update { it.copy(currentUser = user, connection = ConnectionState.connected) }
                 bootstrap(verified)
             } catch (e: CancellationException) { throw e }
-            catch (e: Exception) {
+            catch (e: Exception) { e.rethrowIfCancellation();
                 ensureActive()
                 if (e is HappyClawApiError.Unauthorized) expire(R.string.session_expired)
                 else if (activeCredentials != null) {
@@ -196,7 +196,7 @@ class AppStore(
                 mutableState.update { it.copy(currentUser = user, connection = ConnectionState.connected, offline = false, banner = null) }
                 bootstrap(verified)
             } catch (e: CancellationException) { throw e }
-            catch (e: Exception) {
+            catch (e: Exception) { e.rethrowIfCancellation();
                 ensureActive()
                 if (e is HappyClawApiError.Unauthorized) expire(R.string.session_expired)
                 else mutableState.update { it.copy(offline = true, banner = AppMessage(if (it.data.workspaces.isEmpty()) R.string.offline_retry else R.string.offline_cache)) }
@@ -223,7 +223,7 @@ class AppStore(
                     is LoginOutcome.Authenticated -> authenticated(outcome)
                 }
             } catch (e: CancellationException) { throw e }
-            catch (e: Exception) { ensureActive(); authFailed(e) }
+            catch (e: Exception) { e.rethrowIfCancellation(); ensureActive(); authFailed(e) }
         }
     }
 
@@ -234,7 +234,7 @@ class AppStore(
         mutableState.update { it.copy(connection = ConnectionState.authenticating, authError = null) }
         try { authenticated(client.verifyTwoFactor(challenge, code.trim())) }
         catch (e: CancellationException) { throw e }
-        catch (e: Exception) { ensureActive(); authFailed(e) }
+        catch (e: Exception) { e.rethrowIfCancellation(); ensureActive(); authFailed(e) }
     }
 
     fun cancelTwoFactor() { retire()?.close() }
@@ -256,7 +256,7 @@ class AppStore(
                 mutableState.update { it.copy(serverURL = link.serverURL, connection = ConnectionState.authenticating) }
                 authenticated(client.pair(link.code))
             } catch (e: CancellationException) { throw e }
-            catch (e: Exception) { ensureActive(); authFailed(e) }
+            catch (e: Exception) { e.rethrowIfCancellation(); ensureActive(); authFailed(e) }
         }
     }
 
@@ -277,7 +277,7 @@ class AppStore(
                     socket = factory(saved)
                     socket!!.events.collect { event -> workflows.handle(event); platforms.handle(event) }
                 } catch (e: CancellationException) { throw e }
-                catch (e: Exception) {
+                catch (e: Exception) { e.rethrowIfCancellation();
                     ensureActive()
                     if (e is HappyClawApiError.Unauthorized) expire(R.string.login_expired)
                     else mutableState.update { it.copy(wsConnected = false) }
@@ -337,7 +337,7 @@ class AppStore(
                             val list = try { client.sessions(ws.jid) }
                             catch (e: CancellationException) { throw e }
                             catch (e: HappyClawApiError.Unauthorized) { throw e }
-                            catch (e: Exception) { sessionError = e; state.value.data.sessionsByWorkspace[ws.jid].orEmpty() }
+                            catch (e: Exception) { e.rethrowIfCancellation(); sessionError = e; state.value.data.sessionsByWorkspace[ws.jid].orEmpty() }
                             ws.jid to list
                         }
                         ensureActive()
@@ -374,7 +374,7 @@ class AppStore(
                 workflows.unsupported(e)
                 mutableState.update { it.copy(refreshFailed = false, banner = null) }
             }
-            catch (e: Exception) {
+            catch (e: Exception) { e.rethrowIfCancellation();
                 ensureActive()
                 if (e is HappyClawApiError.Unauthorized) expire(R.string.login_expired)
                 else mutableState.update { it.copy(refreshFailed = true, banner = errorMessage(e)) }

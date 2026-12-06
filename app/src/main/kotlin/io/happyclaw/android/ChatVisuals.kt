@@ -74,23 +74,11 @@ internal fun FloatingComposer(chat: ChatSessionState, hasTarget: Boolean, canSen
             if (chat.images.isNotEmpty()) Row(Modifier.horizontalScroll(rememberScrollState())) {
                 chat.images.forEachIndexed { index, image -> InputChip(true, { removeImage(image.id) }, label = { Text("${stringResource(R.string.attach_image)} ${index + 1}") }, trailingIcon = { Icon(Icons.Rounded.Close, stringResource(R.string.remove_image), Modifier.size(16.dp)) }) }
             }
-            BasicTextField(chat.draft, draft, Modifier.fillMaxWidth().heightIn(min = 56.dp, max = 152.dp).padding(horizontal = 12.dp, vertical = 8.dp),
-                textStyle = MaterialTheme.typography.bodyLarge.copy(color = tokens.textPrimary), cursorBrush = SolidColor(tokens.accent), maxLines = 5,
-                decorationBox = { inner -> Box { if (chat.draft.isEmpty()) Text(stringResource(R.string.composer_hint), style = MaterialTheme.typography.bodyLarge, color = tokens.textMuted); inner() } })
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                 ActionIcon(Icons.Rounded.AddPhotoAlternate, stringResource(R.string.attach_image), enabled = hasTarget && chat.images.size < 10, onClick = attach)
-                Spacer(Modifier.weight(1f))
-                if (chat.streaming && followUpsSupported) {
-                    Surface(shape = CircleShape, color = tokens.surface) {
-                        Row(Modifier.padding(2.dp)) {
-                            listOf(FollowUpMode.queue to R.string.queue, FollowUpMode.steer to R.string.steer).forEach { (value, label) ->
-                                Surface(onClick = { mode(value) }, shape = CircleShape, color = if (chat.mode == value) tokens.elevated else tokens.surface) {
-                                    Text(stringResource(label), Modifier.padding(horizontal = 8.dp, vertical = 8.dp), style = MaterialTheme.typography.labelSmall, color = if (chat.mode == value) tokens.textPrimary else tokens.textSecondary)
-                                }
-                            }
-                        }
-                    }
-                }
+                BasicTextField(chat.draft, draft, Modifier.weight(1f).heightIn(max = 168.dp).padding(vertical = 8.dp),
+                    textStyle = MaterialTheme.typography.bodyLarge.copy(color = tokens.textPrimary), cursorBrush = SolidColor(tokens.accent), maxLines = 6,
+                    decorationBox = { inner -> Box { if (chat.draft.isEmpty()) Text(stringResource(R.string.composer_hint), maxLines = 1, style = MaterialTheme.typography.bodyLarge, color = tokens.textMuted); inner() } })
                 val hasDraft = chat.draft.isNotBlank() || chat.images.isNotEmpty()
                 val stopping = chat.streaming
                 if (chat.streaming && hasDraft) FilledTonalIconButton(onClick = {
@@ -104,6 +92,18 @@ internal fun FloatingComposer(chat: ChatSessionState, hasTarget: Boolean, canSen
                     Icon(if (stopping) Icons.Rounded.Stop else Icons.Rounded.ArrowUpward, stringResource(if (stopping) R.string.stop else R.string.send))
                 }
             }
+            if (chat.streaming && followUpsSupported) {
+                Surface(shape = CircleShape, color = tokens.surface) {
+                    Row(Modifier.padding(2.dp)) {
+                        listOf(FollowUpMode.queue to R.string.queue, FollowUpMode.steer to R.string.steer).forEach { (value, label) ->
+                            Surface(onClick = { mode(value) }, shape = CircleShape, color = if (chat.mode == value) tokens.elevated else tokens.surface) {
+                                Text(stringResource(label), Modifier.padding(horizontal = 8.dp, vertical = 8.dp), style = MaterialTheme.typography.labelSmall, color = if (chat.mode == value) tokens.textPrimary else tokens.textSecondary)
+                            }
+                        }
+                    }
+                }
+            }
+
         }
     }
 }

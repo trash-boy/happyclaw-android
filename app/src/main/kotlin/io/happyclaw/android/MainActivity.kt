@@ -4,6 +4,8 @@ import android.content.Intent
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
+import androidx.activity.SystemBarStyle
 import androidx.compose.foundation.layout.*
 import androidx.compose.material3.*
 import androidx.compose.material.icons.Icons
@@ -22,6 +24,7 @@ import com.google.mlkit.vision.barcode.common.Barcode
 import com.google.mlkit.vision.codescanner.GmsBarcodeScannerOptions
 import com.google.mlkit.vision.codescanner.GmsBarcodeScanning
 import io.happyclaw.design.HappyClawTheme
+import io.happyclaw.design.LocalHappyClawTokens
 import io.happyclaw.domain.*
 
 class AppViewModel(private val store: AppStore) : ViewModel() {
@@ -52,6 +55,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        enableEdgeToEdge()
         if (savedInstanceState == null) intent.dataString?.let(store::handleIncomingURL)
         setContent {
             val model: AppViewModel = viewModel(factory = object : ViewModelProvider.Factory {
@@ -64,12 +68,23 @@ class MainActivity : ComponentActivity() {
             val state by model.state.collectAsStateWithLifecycle()
             val appearance by model.appearance.collectAsStateWithLifecycle()
             HappyClawTheme(appearance) {
+                val dark = LocalHappyClawTokens.current.isDark
+                SideEffect {
+                    // Follow the selected app appearance, including changes made in Settings.
+                    enableEdgeToEdge(
+                        statusBarStyle = SystemBarStyle.auto(android.graphics.Color.TRANSPARENT, android.graphics.Color.TRANSPARENT) { dark },
+                        navigationBarStyle = SystemBarStyle.auto(android.graphics.Color.TRANSPARENT, android.graphics.Color.TRANSPARENT) { dark },
+                    )
+                }
                 val visualTime by produceState(System.currentTimeMillis()) {
                     while (true) { kotlinx.coroutines.delay(60_000); value = System.currentTimeMillis() }
                 }
                 CompositionLocalProvider(LocalChatAppearance provides appearance, LocalVisualTime provides visualTime) {
                     Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
-                        Column(Modifier.fillMaxSize().safeDrawingPadding()) {
+                        // Destinations own system/IME insets; do not consume IME at the app root.
+                        Column(Modifier.fillMaxSize().then(if (state.banner != null)
+                            Modifier.windowInsetsPadding(appSystemInsets.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal))
+                            else Modifier)) {
                             state.banner?.let { message ->
                                 Surface(Modifier.fillMaxWidth().padding(12.dp), shape = RoundedCornerShape(24.dp), tonalElevation = 3.dp, shadowElevation = 4.dp) {
                                     Row(Modifier.padding(start = 16.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -88,7 +103,7 @@ class MainActivity : ComponentActivity() {
                             }
                         }
                         state.pendingPairing?.let { link ->
-                            AlertDialog(onDismissRequest = model::dismissPairing,
+                            AppAlertDialog(onDismissRequest = model::dismissPairing,
                                 title = { Text(androidx.compose.ui.res.stringResource(R.string.pair_title)) },
                                 text = { Text(androidx.compose.ui.res.stringResource(R.string.pair_message, link.serverURL)) },
                                 confirmButton = { TextButton(onClick = model::confirmPairing) { Text(androidx.compose.ui.res.stringResource(R.string.pair_confirm)) } },
@@ -120,7 +135,7 @@ class MainActivity : ComponentActivity() {
 @Composable
 private fun LoginNavigation(model: AppViewModel, state: AppState, appearance: AppearancePreferences, scan: () -> Unit) {
     val nav = rememberNavController()
-    NavHost(nav, startDestination = "login") {
+    NavHost(nav, startDestination = "login", modifier = Modifier.windowInsetsPadding(appSystemInsets).imePadding()) {
         composable("login") { ServerLoginScreen(model, state, appearance, scan, { nav.navigate("appearance") }) }
         composable("appearance") { AppearanceScreen(appearance, model::updateAppearance, { nav.popBackStack() }) }
     }

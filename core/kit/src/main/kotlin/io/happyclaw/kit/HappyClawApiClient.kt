@@ -287,6 +287,7 @@ class HappyClawApiClient(
                 try {
                     once()
                 } catch (e: IOException) {
+            e.rethrowIfCancellation()
                     if (method != "GET" || !isTransient(e)) throw e
                     delay(500)
                     once()
@@ -303,6 +304,7 @@ class HappyClawApiClient(
             )
             return result
         } catch (e: IOException) {
+            e.rethrowIfCancellation()
             HCDiagnosticsLog.shared.record(
                 HCDiagnosticEvent.Category.http,
                 HCDiagnosticEvent.Level.error,
@@ -531,6 +533,7 @@ class HappyClawApiClient(
         return try {
             send()
         } catch (e: IOException) {
+            e.rethrowIfCancellation()
             if (!isTransient(e)) throw e
             delay(450)
             send()

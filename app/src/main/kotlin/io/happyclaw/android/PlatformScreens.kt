@@ -253,7 +253,7 @@ private fun ToggleCard(title: String, text: String, checked: Boolean, enabled: B
 }
 @Composable
 private fun ConfirmAction(title: Int, message: Int, dismiss: () -> Unit, confirm: () -> Unit) {
-    AlertDialog(onDismissRequest = dismiss, title = { Text(stringResource(title)) }, text = { Text(stringResource(message)) }, confirmButton = { TextButton(onClick = confirm) { Text(stringResource(R.string.confirm)) } }, dismissButton = { TextButton(onClick = dismiss) { Text(stringResource(R.string.cancel)) } })
+    AppAlertDialog(onDismissRequest = dismiss, title = { Text(stringResource(title)) }, text = { Text(stringResource(message)) }, confirmButton = { TextButton(onClick = confirm) { Text(stringResource(R.string.confirm)) } }, dismissButton = { TextButton(onClick = dismiss) { Text(stringResource(R.string.cancel)) } })
 }
 internal fun MemoryKind.label() = when (this) { MemoryKind.fact -> R.string.memory_fact; MemoryKind.decision -> R.string.memory_decision; MemoryKind.lesson -> R.string.memory_lesson; MemoryKind.openLoop -> R.string.memory_open_loop }
 @Composable
@@ -270,7 +270,7 @@ private fun MemoryEditor(item: WorkspaceMemoryItem?, ws: String, state: AppState
     LaunchedEffect(state.platform.completed["memoryAction"]) {
         if (completion?.let { (state.platform.completed["memoryAction"] ?: 0) > it } == true) dismiss()
     }
-    androidx.compose.ui.window.Dialog(onDismissRequest = { if (!busy) dismiss() }) {
+    InsetDialog(onDismissRequest = { if (!busy) dismiss() }) {
         Surface(shape = MaterialTheme.shapes.large) { Column(Modifier.padding(16.dp).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Text(stringResource(if (item == null) R.string.memory_add else R.string.memory_edit), style = MaterialTheme.typography.titleLarge)
             DomainMessages(state, "memoryAction")
@@ -360,10 +360,12 @@ private fun UsagePage(state: AppState) {
 private fun MonitorPage(state: AppState) {
     var demoCleared by rememberSaveable { mutableStateOf(false) }
     val demoTitle = stringResource(R.string.platform_demo_log)
+    val visualTime = LocalVisualTime.current
+    val demoTimestamp = remember { java.time.Instant.ofEpochMilli(visualTime) }
     var events by remember { mutableStateOf(HCDiagnosticsLog.shared.snapshot(60)) }
     var clear by rememberSaveable { mutableStateOf(false) }
     val clipboard = LocalClipboardManager.current
-    LaunchedEffect(state.platform.monitor, state.platform.busy, state.wsConnected, demoCleared) { events = if (state.isDemo) if (demoCleared) emptyList() else listOf(HCDiagnosticEvent(category = HCDiagnosticEvent.Category.network, level = HCDiagnosticEvent.Level.info, title = demoTitle)) else HCDiagnosticsLog.shared.snapshot(60) }
+    LaunchedEffect(state.platform.monitor, state.platform.busy, state.wsConnected, demoCleared) { events = if (state.isDemo) if (demoCleared) emptyList() else listOf(HCDiagnosticEvent(timestamp = demoTimestamp, category = HCDiagnosticEvent.Category.network, level = HCDiagnosticEvent.Level.info, title = demoTitle)) else HCDiagnosticsLog.shared.snapshot(60) }
     LazyColumn(verticalArrangement = Arrangement.spacedBy(10.dp)) {
         item {
             state.platform.monitor?.let { monitor ->

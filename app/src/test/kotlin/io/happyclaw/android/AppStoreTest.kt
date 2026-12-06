@@ -39,6 +39,35 @@ class AppStoreTest {
 
     @After fun cleanUp() { stores.forEach { it.close() } }
 
+    @Test fun newViewModelKeepsApplicationStateAndSocket() = runTest {
+        val store = store()
+        store.signIn(saved.serverURL, "alice", "password"); advanceUntilIdle()
+        val first = AppViewModel(store)
+        val recreated = AppViewModel(store)
+        assertSame(first.state, recreated.state)
+        assertSame(first.workflows, recreated.workflows)
+        assertEquals(ConnectionState.connected, recreated.state.value.connection)
+        assertEquals(1, sockets)
+        assertEquals(0, socketCloses)
+    }
+
+    @Test fun cancelledRequestsNeverPublishBannersOrRecoveryErrors() = runTest {
+        val store = store()
+        store.signIn(saved.serverURL, "alice", "password"); advanceUntilIdle()
+        for (error in listOf(CancellationException("cancel"), IOException("Canceled"), IOException("wrapped", CancellationException("cancel")))) {
+            service.workspaceError = error
+            store.refresh(AppTab.workspaces, userInitiated = true); advanceUntilIdle()
+            assertNull(store.state.value.banner)
+            assertFalse(store.state.value.refreshFailed)
+            assertTrue(store.state.value.loadingTabs.isEmpty())
+            assertTrue(store.state.value.refreshingTabs.isEmpty())
+        }
+        service.workspaceError = null
+        store.refresh(AppTab.workspaces); advanceUntilIdle()
+        assertEquals(1, sockets)
+        assertEquals(ConnectionState.connected, store.state.value.connection)
+    }
+
     @Test fun loginSavesBearerAndBootstrapsOnlyWorkspaces() = runTest {
         val store = store()
         store.signIn("claw.example/", " alice ", " password ")

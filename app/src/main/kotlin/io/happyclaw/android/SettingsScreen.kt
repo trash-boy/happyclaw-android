@@ -156,7 +156,7 @@ internal fun AccountScreen(state: AppState, logout: () -> Unit, scan: () -> Unit
         AccountRow(R.string.version, stringResource(R.string.app_version))
         Button(onClick = { confirmLogout = true }) { Text(stringResource(if (state.isDemo) R.string.exit_demo else R.string.logout)) }
     }
-    if (confirmLogout) AlertDialog(onDismissRequest = { confirmLogout = false },
+    if (confirmLogout) AppAlertDialog(onDismissRequest = { confirmLogout = false },
         title = { Text(stringResource(if (state.isDemo) R.string.exit_demo_title else R.string.logout_title)) },
         text = { Text(stringResource(if (state.isDemo) R.string.exit_demo_message else R.string.logout_message)) },
         confirmButton = { TextButton(onClick = { confirmLogout = false; logout() }) { Text(stringResource(if (state.isDemo) R.string.exit_demo else R.string.logout)) } },

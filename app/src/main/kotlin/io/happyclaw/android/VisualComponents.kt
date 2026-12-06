@@ -143,7 +143,7 @@ internal fun SessionRow(ws: WorkspaceGroup, session: SessionInfo, selected: Bool
             DropdownMenuItem(text = { Text(stringResource(R.string.rename)) }, onClick = { menu = false; name = session.name; renaming = true })
         }
     }
-    if (renaming) AlertDialog(onDismissRequest = { renaming = false }, title = { Text(stringResource(R.string.rename_session)) },
+    if (renaming) AppAlertDialog(onDismissRequest = { renaming = false }, title = { Text(stringResource(R.string.rename_session)) },
         text = { OutlinedTextField(name, { name = it.take(40) }, singleLine = true, label = { Text(stringResource(R.string.name)) }) },
         confirmButton = { TextButton(onClick = { rename(name); renaming = false }, enabled = name.isNotBlank()) { Text(stringResource(R.string.save)) } },
         dismissButton = { TextButton(onClick = { renaming = false }) { Text(stringResource(R.string.cancel)) } })

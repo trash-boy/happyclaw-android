@@ -65,7 +65,7 @@ class PlatformStore(
             try { block(); ensureActive(); edit { it.copy(completed = it.completed + (key to ((it.completed[key] ?: 0) + 1))) } }
             catch (e: CancellationException) { throw e }
             catch (e: HappyClawApiError.UnsupportedEndpoint) { ensureActive(); update { it.copy(workflow = it.workflow.copy(unsupported = it.workflow.unsupported + e.capability)) } }
-            catch (e: Exception) { ensureActive(); if (e is HappyClawApiError.Unauthorized) unauthorized() else edit { it.copy(errors = it.errors + (key to AppMessage(if (e is IllegalArgumentException) R.string.memory_required else if (e is HappyClawApiError.ServerError && e.status == 409) R.string.memory_conflict else R.string.request_failed))) } }
+            catch (e: Exception) { e.rethrowIfCancellation(); ensureActive(); if (e is HappyClawApiError.Unauthorized) unauthorized() else edit { it.copy(errors = it.errors + (key to AppMessage(if (e is IllegalArgumentException) R.string.memory_required else if (e is HappyClawApiError.ServerError && e.status == 409) R.string.memory_conflict else R.string.request_failed))) } }
             finally { cleanup(currentCoroutineContext()[Job]) }
         }.also { job ->
             jobs[key] = job

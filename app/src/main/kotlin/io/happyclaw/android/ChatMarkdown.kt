@@ -49,7 +49,7 @@ internal fun ChatMarkdown(content: String) {
     val bodyStyle = MaterialTheme.typography.bodyLarge.copy(
         fontFamily = if (LocalAssistantReading.current && preferences.useAnthropicSerif) FontFamily.Serif else MaterialTheme.typography.bodyLarge.fontFamily,
         lineHeight = MaterialTheme.typography.bodyLarge.fontSize * 1.65f)
-    Markdown(content, modifier = Modifier.fillMaxWidth(),
+    Markdown(remember(content) { io.happyclaw.kit.cjkFriendlyMarkdown(content) }, modifier = Modifier.fillMaxWidth(),
         colors = markdownColor(text = tokens.textPrimary, codeBackground = tokens.codeBackground, linkText = tokens.accent),
         typography = markdownTypography(text = bodyStyle, code = codeStyle),
         components = markdownComponents(

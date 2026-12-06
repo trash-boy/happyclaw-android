@@ -9,7 +9,8 @@ import org.intellij.markdown.html.entities.Entities
 import org.intellij.markdown.parser.MarkdownParser
 
 /** One-line session preview. Parse markup so literal punctuation and code survive unchanged. */
-fun plainTextPreview(markdown: String): String {
+fun plainTextPreview(source: String): String {
+    val markdown = cjkFriendlyMarkdown(source)
     if (markdown.isBlank()) return ""
     val root = MarkdownParser(GFMFlavourDescriptor()).buildMarkdownTreeFromString(markdown)
     val plain = StringBuilder()
@@ -70,7 +71,7 @@ fun plainTextPreview(markdown: String): String {
         }
     }
     visit(root)
-    return plain.toString().replace(Regex("\\s+"), " ").trim()
+    return plain.toString().replace("\u200B", "").replace(Regex("\\s+"), " ").trim()
 }
 
 private fun decodePreviewText(value: String): String {

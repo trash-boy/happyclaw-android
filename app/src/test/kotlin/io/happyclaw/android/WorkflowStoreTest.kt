@@ -33,6 +33,30 @@ class WorkflowStoreTest {
     private fun AppStore.delta(type: String, text: String? = null, k: String = key) = event(HappyClawSocketEvent.StreamEvent(k, StreamEventPayload(type, text = text)))
     @After fun close() { stores.forEach { it.close() } }
 
+    @Test fun onlySuccessfulLatestPageMarksCachedTimelineFresh() = runTest {
+        var state = AppState(workflow = WorkflowState(chats = mapOf(key to ChatSessionState(
+            messages = listOf(msg("cached", 5)), hasMore = true))))
+        val workflow = WorkflowStore({ api }, { backgroundScope }, { state }, { state = it(state) }, {})
+        fun current() = state.workflow.chats.getValue(key)
+        assertFalse(current().latestPageLoaded)
+        api.older = HappyClawApiClient.MessagesPage(listOf(msg("older", 1)), true)
+        workflow.loadSession(key, older = true)!!.join()
+        assertFalse("Pagination cannot complete initial positioning", current().latestPageLoaded)
+        api.beforeMessages = { throw IOException("offline") }
+        workflow.loadSession(key)!!.join()
+        assertFalse("A failed refresh is still cached", current().latestPageLoaded)
+        val gate = CompletableDeferred<Unit>()
+        api.beforeMessages = { gate.await() }
+        api.page = HappyClawApiClient.MessagesPage(listOf(msg("latest", 6)), true)
+        val refresh = workflow.loadSession(key)!!
+        assertTrue(current().loading)
+        assertFalse(current().latestPageLoaded)
+        gate.complete(Unit)
+        refresh.join()
+        assertTrue(current().latestPageLoaded)
+        assertEquals("latest", current().messages.last().id)
+    }
+
     @Test fun chatLoadingResetsAfterSuccessFailureAndCancellationAndCanRetry() = runTest {
         val s = live()
         for (outcome in listOf("success", "failure", "cancel", "cancel-before-dispatch")) {

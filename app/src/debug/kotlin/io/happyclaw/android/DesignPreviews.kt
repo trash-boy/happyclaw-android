@@ -19,24 +19,83 @@ import io.happyclaw.kit.*
 @Retention(AnnotationRetention.BINARY)
 internal annotation class DesignPreviews
 
-enum class PreviewScreen { Login, Chat, Sessions, Workspaces, Automations, Platform }
+enum class PreviewScreen { Login, Chat, Sessions, Workspaces, Automations, Platform, Agents, Appearance, Account, ChatEmpty, ChatDraft, ShellChat, ShellWorkspaces, ShellAgents, ShellAutomations, ShellPlatform, Memory, WorkItems, Skills, McpServers, Plugins, Channels, Usage, Monitor, Registry, Inbox }
 
 /** Uses the production screen composables with offline ported fixtures, never a network service. */
 @Composable
-internal fun DesignPreview(screen: PreviewScreen, dark: Boolean? = null) {
+internal fun DesignPreview(screen: PreviewScreen, dark: Boolean? = null, previewDraft: String? = null) {
     val preferences = AppearancePreferences(appearanceMode = when (dark) {
         true -> HappyClawAppearanceMode.dark
         false -> HappyClawAppearanceMode.light
         null -> HappyClawAppearanceMode.system
     })
     val scope = rememberCoroutineScope()
-    var state by remember { mutableStateOf(designPreviewState()) }
+    var state by remember { mutableStateOf(designPreviewState().let { initial ->
+        if (previewDraft == null) initial else initial.copy(workflow = initial.workflow.copy(
+            chats = initial.workflow.chats.mapValues { (_, chat) -> chat.copy(draft = previewDraft) }))
+    }) }
+    val platformStore = remember { PlatformStore({ null }, { scope }, { state }, { state = it(state) }, {}) }
     val store = remember { WorkflowStore({ null }, { scope }, { state }, { state = it(state) }, {}) }
+    val viewModelOwner = remember { object : androidx.lifecycle.ViewModelStoreOwner {
+        override val viewModelStore = androidx.lifecycle.ViewModelStore()
+    } }
+    DisposableEffect(viewModelOwner) { onDispose { viewModelOwner.viewModelStore.clear() } }
     HappyClawTheme(preferences) {
-        CompositionLocalProvider(LocalChatAppearance provides preferences, LocalInspectionMode provides true,
+        CompositionLocalProvider(androidx.lifecycle.viewmodel.compose.LocalViewModelStoreOwner provides viewModelOwner, LocalChatAppearance provides preferences, LocalInspectionMode provides true,
             LocalVisualTime provides java.time.Instant.parse("2026-12-05T11:32:00Z").toEpochMilli()) {
             Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
+                // Standalone screens get the same safe viewport as a navigation destination.
+                // Full shells exercise their own production inset handling.
+                val shell = screen in setOf(PreviewScreen.ShellChat, PreviewScreen.ShellWorkspaces,
+                    PreviewScreen.ShellAgents, PreviewScreen.ShellAutomations, PreviewScreen.ShellPlatform)
+                Box(Modifier.fillMaxSize().then(if (shell) Modifier else Modifier.windowInsetsPadding(appSystemInsets).imePadding())) {
                 when (screen) {
+                    PreviewScreen.Memory, PreviewScreen.WorkItems, PreviewScreen.Skills, PreviewScreen.McpServers, PreviewScreen.Plugins, PreviewScreen.Channels, PreviewScreen.Usage, PreviewScreen.Monitor, PreviewScreen.Registry, PreviewScreen.Inbox -> {
+                        val destination = when (screen) {
+                            PreviewScreen.Memory -> PlatformDestination.memory
+                            PreviewScreen.WorkItems -> PlatformDestination.workItems
+                            PreviewScreen.Skills -> PlatformDestination.skills
+                            PreviewScreen.McpServers -> PlatformDestination.mcpServers
+                            PreviewScreen.Plugins -> PlatformDestination.plugins
+                            PreviewScreen.Channels -> PlatformDestination.channels
+                            PreviewScreen.Usage -> PlatformDestination.usage
+                            PreviewScreen.Monitor -> PlatformDestination.monitor
+                            PreviewScreen.Registry -> PlatformDestination.webParityRegistry
+                            else -> null
+                        }
+                        PlatformPage(destination, screen == PreviewScreen.Inbox, state, platformStore, {}) { _, _ -> }
+                    }
+                    PreviewScreen.Agents -> Column(Modifier.padding(16.dp)) { AgentsScreen(state) }
+                    PreviewScreen.Appearance -> AppearanceScreen(preferences, {}, {})
+                    PreviewScreen.Account -> AccountScreen(state, {}, {}, {})
+                    PreviewScreen.ChatEmpty, PreviewScreen.ChatDraft -> {
+                        val chat = ChatSessionState(draft = if (screen == PreviewScreen.ChatDraft) "第一行内容\n第二行内容\n第三行内容\n第四行内容\n第五行内容\n第六行内容" else "")
+                        AdaptiveChat(state.copy(workflow = state.workflow.copy(chats = mapOf(state.composerKey()!! to chat))), store) { _, _ -> }
+                    }
+                    PreviewScreen.ShellChat, PreviewScreen.ShellWorkspaces, PreviewScreen.ShellAgents, PreviewScreen.ShellAutomations, PreviewScreen.ShellPlatform -> {
+                        val tab = when (screen) {
+                            PreviewScreen.ShellWorkspaces -> AppTab.workspaces
+                            PreviewScreen.ShellAgents -> AppTab.agents
+                            PreviewScreen.ShellAutomations -> AppTab.automations
+                            PreviewScreen.ShellPlatform -> AppTab.platform
+                            else -> AppTab.chat
+                        }
+                        val appStore = remember {
+                            AppStore(object : CredentialStore {
+                                override suspend fun read(): ServerCredentials? = null
+                                override suspend fun save(credentials: ServerCredentials) {}
+                                override suspend fun clear() {}
+                            }, object : AppearanceRepository {
+                                override val preferences = kotlinx.coroutines.flow.flowOf(preferences)
+                                override suspend fun save(value: AppearancePreferences) {}
+                            }, { _, _ -> error("Offline preview") }, object : StateSnapshotStore {
+                                override suspend fun read(credentials: ServerCredentials): StateSnapshot? = null
+                                override suspend fun save(credentials: ServerCredentials, value: StateSnapshot) {}
+                                override suspend fun clear(credentials: ServerCredentials) {}
+                            }, scope = scope, autoRestore = false).apply { enterDemoMode() }
+                        }
+                        MainShell(remember { AppViewModel(appStore) }, state.copy(selectedTab = tab), preferences, {})
+                    }
                     PreviewScreen.Login -> LoginContent(AppState(), {}, {}, { _, _, _ -> }, {}, {}, {})
                     PreviewScreen.Chat -> AdaptiveChat(state, store) { _, _ -> }
                     PreviewScreen.Sessions -> Column(Modifier.padding(16.dp)) { WorkspacesScreen(state, store, { _, _ -> }, compact = true) }
@@ -49,6 +108,7 @@ internal fun DesignPreview(screen: PreviewScreen, dark: Boolean? = null) {
                         AutomationsScreen(state, store)
                     }
                     PreviewScreen.Platform -> PlatformHubContent(state, "", {}, {}, {})
+                }
                 }
             }
         }
@@ -81,3 +141,6 @@ internal fun designPreviewState(): AppState {
 @DesignPreviews @Composable internal fun WorkspaceListPreview() = DesignPreview(PreviewScreen.Workspaces)
 @DesignPreviews @Composable internal fun AutomationsPreview() = DesignPreview(PreviewScreen.Automations)
 @DesignPreviews @Composable internal fun PlatformHubPreview() = DesignPreview(PreviewScreen.Platform)
+
+@DesignPreviews @Composable internal fun FullPhoneShellPreview() = DesignPreview(PreviewScreen.ShellChat)
+@DesignPreviews @Composable internal fun EmptyComposerPreview() = DesignPreview(PreviewScreen.ChatEmpty)

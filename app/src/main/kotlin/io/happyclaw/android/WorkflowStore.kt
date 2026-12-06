@@ -10,6 +10,8 @@ data class ChatSessionState(
     val messages: List<ChatMessage> = emptyList(),
     val hasMore: Boolean = false,
     val loading: Boolean = false,
+    // Runtime-only: cached messages and older pages cannot complete initial positioning.
+    val latestPageLoaded: Boolean = false,
     val sending: Boolean = false,
     val draft: String = "",
     val images: List<OutgoingImageAttachment> = emptyList(),
@@ -118,7 +120,7 @@ class WorkflowStore(
             try { block(); ensureActive(); onMutation() }
             catch (e: CancellationException) { throw e }
             catch (e: HappyClawApiError.UnsupportedEndpoint) { ensureActive(); unsupported(e) }
-            catch (e: Exception) { ensureActive(); if (e is HappyClawApiError.Unauthorized) unauthorized() else work { it.copy(error = e.message ?: "") } }
+            catch (e: Exception) { e.rethrowIfCancellation(); ensureActive(); if (e is HappyClawApiError.Unauthorized) unauthorized() else work { it.copy(error = e.message ?: "") } }
             finally { if (state().identity == identity && generation == requestGeneration) work { it.copy(busy = it.busy - id) } }
         }
     }
@@ -251,7 +253,8 @@ class WorkflowStore(
                 edit(key) { c ->
                     val new = page.messages.map { it.copy(chatJid = key) }.filter { m -> c.messages.none { it.id == m.id } }
                     c.copy(messages = if (older) (new + c.messages).sortedBy { it.displayTimestamp } else mergeMessageLists(page.messages.map { it.copy(chatJid = key) }, c.messages),
-                        hasMore = if (older) page.hasMore && new.isNotEmpty() else page.hasMore || c.hasMore)
+                        hasMore = if (older) page.hasMore && new.isNotEmpty() else page.hasMore || c.hasMore,
+                        latestPageLoaded = c.latestPageLoaded || !older)
                 }
                 if (!older) {
                     // Older servers may lack one metadata endpoint; retain the healthy parts.
@@ -260,7 +263,7 @@ class WorkflowStore(
                         catch (e: CancellationException) { throw e }
                         catch (e: HappyClawApiError.Unauthorized) { throw e }
                         catch (e: HappyClawApiError.UnsupportedEndpoint) { currentCoroutineContext().ensureActive(); unsupported(e) }
-                        catch (e: Exception) { currentCoroutineContext().ensureActive(); edit(key) { it.copy(error = e.message) } }
+                        catch (e: Exception) { e.rethrowIfCancellation(); currentCoroutineContext().ensureActive(); edit(key) { it.copy(error = e.message) } }
                     }
                     part { val queue = guarded { api.followUps(key) }; handle(HappyClawSocketEvent.FollowUpUpdate(key, queue, null)) }
                     part { val context = guarded { api.context(ws, sid) }; edit(key) { it.copy(context = context) } }
@@ -269,7 +272,7 @@ class WorkflowStore(
                     part { val skills = guarded { api.skills() }; work { it.copy(skills = skills) } }
                 }
             } catch (e: CancellationException) { throw e }
-            catch (e: Exception) { ensureActive(); if (e is HappyClawApiError.Unauthorized) unauthorized() else edit(key) { it.copy(error = e.message) } }
+            catch (e: Exception) { e.rethrowIfCancellation(); ensureActive(); if (e is HappyClawApiError.Unauthorized) unauthorized() else edit(key) { it.copy(error = e.message) } }
             finally { if (state().identity == identity && generation == requestGeneration) edit(key) { it.copy(loading = false) } }
         }
     }
@@ -315,7 +318,7 @@ class WorkflowStore(
                     }
                 }
             } catch (e: CancellationException) { throw e }
-            catch (e: Exception) { ensureActive(); if (e is HappyClawApiError.Unauthorized) unauthorized() else edit(key) { it.copy(error = e.message) } }
+            catch (e: Exception) { e.rethrowIfCancellation(); ensureActive(); if (e is HappyClawApiError.Unauthorized) unauthorized() else edit(key) { it.copy(error = e.message) } }
             finally { if (state().identity == identity && generation == requestGeneration) edit(key) { it.copy(sending = false) } }
         }
     }
@@ -355,12 +358,12 @@ class WorkflowStore(
                     response = guarded { api.followUp(key, id, action, if (action in listOf(FollowUpQueueAction.steer, FollowUpQueueAction.interruptAndRun)) chat(key).runId else null, content) }
                 } catch (e: CancellationException) { throw e }
                 catch (e: HappyClawApiError.Unauthorized) { throw e }
-                catch (e: Exception) { failure = e }
+                catch (e: Exception) { e.rethrowIfCancellation(); failure = e }
                 try {
                     val items = guarded { api.followUps(key) }; handle(HappyClawSocketEvent.FollowUpUpdate(key, items, null))
                 } catch (e: CancellationException) { throw e }
                 catch (e: HappyClawApiError.Unauthorized) { throw e }
-                catch (e: Exception) { if (failure == null) failure = e }
+                catch (e: Exception) { e.rethrowIfCancellation(); if (failure == null) failure = e }
                 failure?.let { throw it }
                 check(response?.ok == true) { response?.message ?: response?.error.orEmpty() }
             }
@@ -379,7 +382,7 @@ class WorkflowStore(
                 work { it.copy(traces = it.traces + (key to result)) }
             } catch (e: CancellationException) { throw e }
             catch (e: HappyClawApiError.UnsupportedEndpoint) { currentCoroutineContext().ensureActive(); unsupported(e) }
-            catch (e: Exception) { currentCoroutineContext().ensureActive(); work { it.copy(traceErrors = it.traceErrors + key) }; throw e }
+            catch (e: Exception) { e.rethrowIfCancellation(); currentCoroutineContext().ensureActive(); work { it.copy(traceErrors = it.traceErrors + key) }; throw e }
             finally { if (state().identity == identity && generation == requestGeneration) work { it.copy(loadingTraces = it.loadingTraces - key) } }
         }
     }

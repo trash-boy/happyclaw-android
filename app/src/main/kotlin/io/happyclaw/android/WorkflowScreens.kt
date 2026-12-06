@@ -13,6 +13,9 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.interaction.collectIsDraggedAsState
+import androidx.compose.ui.platform.LocalDensity
+import io.happyclaw.domain.ChatScrollPolicy
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
@@ -29,7 +32,6 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.window.Dialog
 import io.happyclaw.kit.*
 import kotlinx.coroutines.*
 
@@ -128,12 +130,12 @@ internal fun ColumnScope.ChatConversation(state: AppState, store: WorkflowStore,
             ActionIcon(Icons.Rounded.Tune, stringResource(R.string.inspector)) { inspector = true }
         }
     }
-    if (sessions) ModalBottomSheet(onDismissRequest = { sessions = false }) {
+    if (sessions) InsetBottomSheet(onDismissRequest = { sessions = false }) {
         Column(Modifier.fillMaxWidth().heightIn(max = 560.dp).padding(16.dp)) {
             WorkspacesScreen(state, store, { wsJid, sid -> select(wsJid, sid); sessions = false }, compact = true)
         }
     }
-    if (inspector) ModalBottomSheet(onDismissRequest = { inspector = false }) {
+    if (inspector) InsetBottomSheet(onDismissRequest = { inspector = false }) {
         Column(Modifier.padding(20.dp).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text(stringResource(R.string.inspector), Modifier.weight(1f), style = MaterialTheme.typography.titleLarge)
@@ -161,23 +163,75 @@ internal fun ColumnScope.ChatConversation(state: AppState, store: WorkflowStore,
         }
     }
     if (models && ServerCapability.modelSelection !in state.workflow.unsupported && ServerCapability.modelOptions !in state.workflow.unsupported) ModelPicker(chat, state.data.favoriteModelKeys, state.workflow.busy.any { it.startsWith("model:") }, store, { models = false })
-    val listState = rememberLazyListState()
-    val nearBottom by remember { derivedStateOf { listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index?.let { it >= listState.layoutInfo.totalItemsCount - 3 } ?: true } }
-    LaunchedEffect(key) { if (chat.messages.isNotEmpty()) listState.scrollToItem((chat.messages.size - 1).coerceAtLeast(0)) }
-    LaunchedEffect(chat.messages.size, chat.partial) { if (nearBottom && listState.layoutInfo.totalItemsCount > 0) listState.animateScrollToItem(listState.layoutInfo.totalItemsCount - 1) }
-    LazyColumn(Modifier.weight(1f).fillMaxWidth(), state = listState, verticalArrangement = Arrangement.spacedBy(10.dp), contentPadding = PaddingValues(vertical = 12.dp)) {
-        if (chat.hasMore) item { TextButton(onClick = { store.loadSession(older = true) }, enabled = !chat.loading) { Text(stringResource(R.string.load_older)) } }
-        if (chat.loading && chat.messages.isEmpty()) item { LoadingSkeleton() }
-        if (!chat.loading && chat.messages.isEmpty() && !chat.streaming) item { EmptyState(Icons.Rounded.AutoAwesome, stringResource(R.string.chat_empty), stringResource(R.string.choose_session), { sessions = true }) }
-        items(chat.messages.filterNot { it.isHiddenFollowUpInTimeline }, key = { it.id }) { message -> MessageCard(message, state, store) }
-        if (chat.streaming || chat.partial.isNotEmpty()) item {
-            AssistantSurface(stringResource(R.string.app_name), stringResource(R.string.time_now)) {
-                StepsDisclosure(chat.steps, initiallyExpanded = true) { store.send(it) }
-                SelectionContainer { ChatMarkdown(chat.partial) }
-            }
+    val listState = key(key) { rememberLazyListState() }
+    var follow by remember(key) { mutableStateOf(ChatScrollPolicy.resolveFollow(ChatScrollPolicy.FollowLatch(), ChatScrollPolicy.Event.Reset)) }
+    var olderAnchor by remember(key) { mutableStateOf<Pair<String, Int>?>(null) }
+    var initialScroll by remember(key) { mutableStateOf(true) }
+    val dragged by listState.interactionSource.collectIsDraggedAsState()
+    val density = LocalDensity.current.density
+    val distance by remember(listState, density) { derivedStateOf {
+        val info = listState.layoutInfo
+        val last = info.visibleItemsInfo.lastOrNull()
+        when {
+            last == null -> 0f
+            last.index < info.totalItemsCount - 2 -> Float.MAX_VALUE
+            else -> ((last.offset + last.size - info.viewportEndOffset) / density +
+                if (last.index == info.totalItemsCount - 2) 11f else 0f).coerceAtLeast(0f)
         }
+    } }
+    val scrollScope = rememberCoroutineScope()
+    val streaming = rememberUpdatedState(chat.streaming)
+    LaunchedEffect(key) {
+        snapshotFlow { distance to dragged }.collect { (gap, interacting) ->
+            if (interacting) initialScroll = false
+            if (interacting || !follow.isFollowing) follow = ChatScrollPolicy.resolveFollow(follow,
+                if (interacting) ChatScrollPolicy.Event.UserScrollBegin
+                else ChatScrollPolicy.Event.GeometryChanged(gap, streaming.value, false))
+        }
+    }
+    LaunchedEffect(key, chat.messages, chat.loading) {
+        val anchor = olderAnchor
+        if (anchor != null && !chat.loading) {
+            val index = chat.messages.filterNot { it.isHiddenFollowUpInTimeline }.indexOfFirst { it.id == anchor.first }
+            if (index >= 0) listState.scrollToItem(index + if (chat.hasMore) 1 else 0, -anchor.second)
+            olderAnchor = null
+        }
+    }
+    val timelineMessages = chat.messages.filterNot { it.isHiddenFollowUpInTimeline }
+    val itemCount = timelineMessages.size + 1 + (if (chat.hasMore) 1 else 0) +
+        (if (chat.loading && chat.messages.isEmpty() || !chat.loading && chat.messages.isEmpty() && !chat.streaming) 1 else 0) +
+        (if (chat.streaming || chat.partial.isNotEmpty()) 1 else 0) + (if (chat.error != null) 1 else 0)
+    ChatBottomPositioning(key, listState, chat, itemCount, initialScroll, follow.isFollowing,
+        freshPageReady = chat.latestPageLoaded || state.isDemo) { initialScroll = false }
+    Box(Modifier.weight(1f).fillMaxWidth()) {
+        LazyColumn(Modifier.fillMaxSize(), state = listState, verticalArrangement = Arrangement.spacedBy(10.dp), contentPadding = PaddingValues(vertical = 12.dp)) {
+            if (chat.hasMore) item(key = "load-older") { TextButton(onClick = {
+                // Anchor the first visible message, including when the pagination button disappears.
+                val ids = chat.messages.map { it.id }.toSet()
+                listState.layoutInfo.visibleItemsInfo.firstOrNull { it.key in ids }?.let { olderAnchor = (it.key as String) to it.offset }
+                follow = ChatScrollPolicy.FollowLatch(false)
+                initialScroll = false
+                store.loadSession(older = true)
+            }, enabled = !chat.loading) { Text(stringResource(R.string.load_older)) } }
+            if (chat.loading && chat.messages.isEmpty()) item { LoadingSkeleton() }
+            if (!chat.loading && chat.messages.isEmpty() && !chat.streaming) item { EmptyState(Icons.Rounded.AutoAwesome, stringResource(R.string.chat_empty), stringResource(R.string.choose_session), { sessions = true }) }
+            items(timelineMessages, key = { it.id }) { message -> MessageCard(message, state, store) }
+            if (chat.streaming || chat.partial.isNotEmpty()) item(key = "streaming") {
+                AssistantSurface(stringResource(R.string.app_name), stringResource(R.string.time_now)) {
+                    StepsDisclosure(chat.steps, initiallyExpanded = true) { store.send(it) }
+                    SelectionContainer { ChatMarkdown(chat.partial) }
+                }
+            }
 
-        chat.error?.let { error -> item { Text(error, color = MaterialTheme.colorScheme.error) } }
+            chat.error?.let { error -> item { Text(error, color = MaterialTheme.colorScheme.error) } }
+            item(key = "conversation-bottom") { Spacer(Modifier.height(1.dp)) }
+        }
+        if (!initialScroll && ChatScrollPolicy.showsJumpToBottom(distance, chat.streaming, follow.isFollowing, chat.messages.isNotEmpty() || chat.partial.isNotEmpty())) {
+            SmallFloatingActionButton(onClick = {
+                follow = ChatScrollPolicy.resolveFollow(follow, ChatScrollPolicy.Event.Reset)
+                scrollScope.launch { listState.scrollToItem((listState.layoutInfo.totalItemsCount - 1).coerceAtLeast(0)) }
+            }, modifier = Modifier.align(Alignment.BottomEnd).padding(8.dp)) { Text(stringResource(R.string.new_messages), Modifier.padding(horizontal = 12.dp)) }
+        }
     }
     // Insets belong to the whole floating composer, preserving the round-6 IME behavior.
     Column(Modifier.fillMaxWidth().imePadding().padding(bottom = 8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -205,7 +259,7 @@ internal fun ColumnScope.ChatConversation(state: AppState, store: WorkflowStore,
             { store.send() }, { store.stop() }, { store.mode(it) }, { store.removeImage(it) })
     }
     state.workflow.original?.let { bytes ->
-        Dialog(onDismissRequest = store::dismissOriginal) {
+        InsetDialog(onDismissRequest = store::dismissOriginal) {
             Surface { Column(Modifier.padding(12.dp)) {
                 val bitmap by produceState<androidx.compose.ui.graphics.ImageBitmap?>(null, bytes) {
                     value = withContext(Dispatchers.Default) { ChatImageCodec.preview(bytes) }
@@ -250,7 +304,7 @@ internal fun StepsDisclosure(steps: List<StreamingStep>, initiallyExpanded: Bool
     Surface(shape = RoundedCornerShape(12.dp), color = MaterialTheme.colorScheme.surfaceContainerLow) {
         Column(Modifier.padding(12.dp).animateContentSize()) {
             TraceHeader(steps.size, expanded) { expanded = !expanded }
-            if (expanded) Steps(steps, answer, includeQuestions = false)
+            if (expanded) { Steps(steps, answer, includeQuestions = false) }
             val questions = steps.flatMap { it.questions.orEmpty() }
             if (questions.isNotEmpty()) PaperCard { ApprovalQuestions(questions, answer) }
         }
@@ -329,7 +383,7 @@ private fun FollowUpRow(item: QueuedFollowUp, store: WorkflowStore, busy: Boolea
             }
         }
     }
-    if (edit) AlertDialog(onDismissRequest = { edit = false }, title = { Text(stringResource(R.string.edit)) }, text = { OutlinedTextField(text, { text = it }) }, confirmButton = { TextButton(onClick = { store.followUp(item.id, FollowUpQueueAction.edit, text); edit = false }, enabled = text.isNotBlank()) { Text(stringResource(R.string.save)) } })
+    if (edit) AppAlertDialog(onDismissRequest = { edit = false }, title = { Text(stringResource(R.string.edit)) }, text = { OutlinedTextField(text, { text = it }) }, confirmButton = { TextButton(onClick = { store.followUp(item.id, FollowUpQueueAction.edit, text); edit = false }, enabled = text.isNotBlank()) { Text(stringResource(R.string.save)) } })
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -337,7 +391,7 @@ private fun FollowUpRow(item: QueuedFollowUp, store: WorkflowStore, busy: Boolea
 private fun ModelPicker(chat: ChatSessionState, favorites: List<String>, busy: Boolean, store: WorkflowStore, dismiss: () -> Unit) {
     var search by rememberSaveable { mutableStateOf("") }
     var connection by remember { mutableStateOf<String?>(null) }
-    ModalBottomSheet(onDismissRequest = dismiss) {
+    InsetBottomSheet(onDismissRequest = dismiss) {
         LazyColumn(Modifier.fillMaxWidth().heightIn(max = 550.dp), contentPadding = PaddingValues(16.dp)) {
             item { Text(stringResource(R.string.model_picker), style = MaterialTheme.typography.titleLarge) }
             item { TextButton(onClick = { store.setModel(null, null, null) }, enabled = !busy) { Text(stringResource(R.string.reset_model)) } }
@@ -414,8 +468,8 @@ internal fun WorkspacesScreen(state: AppState, store: WorkflowStore, select: (St
             }
         }
     }
-    creating?.let { ws -> AlertDialog(onDismissRequest = { creating = null }, title = { Text(stringResource(R.string.new_session)) }, text = { OutlinedTextField(name, { name = it }, label = { Text(stringResource(R.string.name)) }) }, confirmButton = { TextButton(onClick = { store.createSession(ws, name); creating = null }) { Text(stringResource(R.string.create)) } }, dismissButton = { TextButton(onClick = { creating = null }) { Text(stringResource(R.string.cancel)) } }) }
-    files?.let { (ws, sid) -> ModalBottomSheet(onDismissRequest = { files = null }) { FilesBrowser(ws, sid, state, store) } }
+    creating?.let { ws -> AppAlertDialog(onDismissRequest = { creating = null }, title = { Text(stringResource(R.string.new_session)) }, text = { OutlinedTextField(name, { name = it }, label = { Text(stringResource(R.string.name)) }) }, confirmButton = { TextButton(onClick = { store.createSession(ws, name); creating = null }) { Text(stringResource(R.string.create)) } }, dismissButton = { TextButton(onClick = { creating = null }) { Text(stringResource(R.string.cancel)) } }) }
+    files?.let { (ws, sid) -> InsetBottomSheet(onDismissRequest = { files = null }) { FilesBrowser(ws, sid, state, store) } }
 }
 
 @Composable
@@ -454,7 +508,7 @@ private fun FilesBrowser(ws: String, sid: String, state: AppState, store: Workfl
 }
 
 @Composable
-private fun AgentsScreen(state: AppState) {
+internal fun AgentsScreen(state: AppState) {
     var search by rememberSaveable { mutableStateOf("") }
     var selected by remember { mutableStateOf<AgentProfile?>(null) }
     val profile = selected
@@ -508,7 +562,7 @@ internal fun AutomationsScreen(state: AppState, store: WorkflowStore) {
         }
     }
     if (create || editing != null) AutomationEditor(editing, state, store) { create = false; editingId = null }
-    deleting?.let { item -> AlertDialog(onDismissRequest = { deleting = null }, title = { Text(stringResource(R.string.delete_automation)) }, text = { Text(item.name) }, confirmButton = { TextButton(onClick = { store.delete(item); deleting = null }) { Text(stringResource(R.string.delete)) } }, dismissButton = { TextButton(onClick = { deleting = null }) { Text(stringResource(R.string.cancel)) } }) }
+    deleting?.let { item -> AppAlertDialog(onDismissRequest = { deleting = null }, title = { Text(stringResource(R.string.delete_automation)) }, text = { Text(item.name) }, confirmButton = { TextButton(onClick = { store.delete(item); deleting = null }) { Text(stringResource(R.string.delete)) } }, dismissButton = { TextButton(onClick = { deleting = null }) { Text(stringResource(R.string.cancel)) } }) }
 }
 
 @Composable
@@ -524,7 +578,7 @@ private fun AutomationEditor(item: AutomationItem?, state: AppState, store: Work
     val busy = "automation:save" in state.workflow.busy
     LaunchedEffect(busy, submitted) { if (submitted && !busy && state.workflow.error == null) dismiss() }
     val validValue = when (kind) { "interval" -> value.toLongOrNull()?.let { it in 1..Int.MAX_VALUE / 60000 } == true; "once" -> runCatching { java.time.Instant.parse(value) }.isSuccess; else -> value.trim().split(Regex("\\s+")).size in 5..6 }
-    Dialog(onDismissRequest = { if (!busy) dismiss() }) {
+    InsetDialog(onDismissRequest = { if (!busy) dismiss() }) {
         Surface(shape = MaterialTheme.shapes.large) { Column(Modifier.padding(16.dp).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Text(stringResource(if (item == null) R.string.create_automation else R.string.edit), style = MaterialTheme.typography.titleLarge)
             OutlinedTextField(name, { name = it }, label = { Text(stringResource(R.string.name)) })
