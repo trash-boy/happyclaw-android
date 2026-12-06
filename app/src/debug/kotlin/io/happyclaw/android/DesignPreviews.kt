@@ -19,7 +19,7 @@ import io.happyclaw.kit.*
 @Retention(AnnotationRetention.BINARY)
 internal annotation class DesignPreviews
 
-enum class PreviewScreen { Login, Chat, Sessions, Workspaces, Automations, Platform, Agents, Appearance, Account, ChatEmpty, ChatDraft, ShellChat, ShellWorkspaces, ShellAgents, ShellAutomations, ShellPlatform, Memory, WorkItems, Skills, McpServers, Plugins, Channels, Usage, Monitor, Registry, Inbox, OrganizedSessions, AutomationChat, MessageSources, LongUserMessage }
+enum class PreviewScreen { VaultList, VaultDetail, Login, Chat, Sessions, Workspaces, Automations, Platform, Agents, Appearance, Account, ChatEmpty, ChatDraft, ShellChat, ShellWorkspaces, ShellAgents, ShellAutomations, ShellPlatform, Memory, WorkItems, Skills, McpServers, Plugins, Channels, Usage, Monitor, Registry, Inbox, OrganizedSessions, AutomationChat, MessageSources, LongUserMessage }
 
 /** Uses the production screen composables with offline ported fixtures, never a network service. */
 @Composable
@@ -50,6 +50,8 @@ internal fun DesignPreview(screen: PreviewScreen, dark: Boolean? = null, preview
                     PreviewScreen.ShellAgents, PreviewScreen.ShellAutomations, PreviewScreen.ShellPlatform)
                 Box(Modifier.fillMaxSize().then(if (shell) Modifier else Modifier.windowInsetsPadding(appSystemInsets).imePadding())) {
                 when (screen) {
+                    PreviewScreen.VaultList -> VaultContent(VaultState(apps = HappyClawFixtures.credentialApps))
+                    PreviewScreen.VaultDetail -> VaultContent(VaultState(apps = HappyClawFixtures.credentialApps, selected = HappyClawFixtures.credentialApps.first()))
                     PreviewScreen.Memory, PreviewScreen.WorkItems, PreviewScreen.Skills, PreviewScreen.McpServers, PreviewScreen.Plugins, PreviewScreen.Channels, PreviewScreen.Usage, PreviewScreen.Monitor, PreviewScreen.Registry, PreviewScreen.Inbox -> {
                         val destination = when (screen) {
                             PreviewScreen.Memory -> PlatformDestination.memory

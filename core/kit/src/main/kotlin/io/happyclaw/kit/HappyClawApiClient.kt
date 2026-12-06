@@ -13,9 +13,9 @@ import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.RequestBody.Companion.toRequestBody
 
-// Mirror Swift's "ios" marker. Stock upstream has no native-client handling yet; keep this
-// value until the server and Apple client agree on an Android marker.
-const val NATIVE_CLIENT_HEADER_VALUE = "ios"
+// The native server contract accepts android and returns a signed bearer session.
+// Older servers ignore this marker; Set-Cookie extraction remains the fallback.
+const val NATIVE_CLIENT_HEADER_VALUE = "android"
 
 sealed class HappyClawApiError(message: String) : Exception(message) {
     class InvalidBaseUrl : HappyClawApiError("服务器地址无效，请输入完整的 http(s):// 地址。")
@@ -187,7 +187,7 @@ class HappyClawApiClient(
                             ?.let {
                                 return@synchronized CompletableDeferred(it.wire)
                             }
-                        val conditional = etags[key]
+                        val conditional = if (path.startsWith("/api/credentials")) null else etags[key]
                         conditional?.let { request.header("If-None-Match", it.first) }
                         inFlight[flightKey]
                             ?: scope
@@ -202,7 +202,7 @@ class HappyClawApiClient(
                                             generation == cacheGeneration &&
                                                 resolved.code in 200..299
                                         ) {
-                                            raw.headers["ETag"]?.takeIf(String::isNotEmpty)?.let {
+                                            raw.headers["ETag"]?.takeIf { it.isNotEmpty() && !path.startsWith("/api/credentials") }?.let {
                                                 etags.remove(key)
                                                 etags[key] = it to resolved
                                             }

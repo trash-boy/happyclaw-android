@@ -360,6 +360,19 @@ class AppStoreTest {
         assertEquals(ConnectionState.connected, store.state.value.connection)
     }
 
+    @Test fun missingPairingCapabilityKeepsPasswordLoginAvailable() = runTest {
+        val store = store()
+        service.pairError = HappyClawApiError.UnsupportedEndpoint(ServerCapability.pairing)
+        val server = java.net.URLEncoder.encode(saved.serverURL, "UTF-8")
+        store.handleIncomingURL("happyclaw://pair?server=$server&code=${"a".repeat(16)}")
+        store.confirmPairing(); advanceUntilIdle()
+        assertEquals(ConnectionState.signedOut, store.state.value.connection)
+        assertTrue(ServerCapability.pairing in store.state.value.workflow.unsupported)
+        store.signIn(saved.serverURL, saved.username, "sample"); advanceUntilIdle()
+        assertEquals(ConnectionState.connected, store.state.value.connection)
+        assertFalse(ServerCapability.pairing in store.state.value.workflow.unsupported)
+    }
+
     @Test fun invalidPairingAndDismissNeverCreateTransport() = runTest {
         val store = store()
         store.handleIncomingURL("happyclaw://pair?server=evil&code=short")
@@ -468,6 +481,7 @@ class AppStoreTest {
         var loginResult: LoginOutcome = LoginOutcome.Authenticated(user, "secret")
         var loginError: Exception? = null
         var mfaError: Exception? = null
+        var pairError: Exception? = null
         var meError: Exception? = null
         var logoutError: Exception? = null
         var workspaceError: Exception? = null
@@ -493,7 +507,7 @@ class AppStoreTest {
         override suspend fun verifyTwoFactor(challenge: String, code: String): LoginOutcome.Authenticated {
             mfaArguments = challenge to code; mfaError?.let { throw it }; return LoginOutcome.Authenticated(user, "secret")
         }
-        override suspend fun pair(code: String): LoginOutcome.Authenticated { pairCode = code; return LoginOutcome.Authenticated(user, "secret") }
+        override suspend fun pair(code: String): LoginOutcome.Authenticated { pairCode = code; pairError?.let { throw it }; return LoginOutcome.Authenticated(user, "secret") }
         override suspend fun me(): UserPublic { beforeMe(); meError?.let { throw it }; return meUser }
         override suspend fun logout() { logouts++; logoutError?.let { throw it } }
         override suspend fun workspaces(): HappyClawApiClient.WorkspacesWithSessions { beforeWorkspace(); workspaceError?.let { throw it }; return workspaceResult }

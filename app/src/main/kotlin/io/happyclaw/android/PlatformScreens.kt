@@ -51,7 +51,7 @@ internal fun PlatformHubContent(state: AppState, query: String, search: (String)
             HubTile(Icons.Rounded.Inbox, stringResource(R.string.platform_inbox), state.currentUser?.displayName ?: stringResource(R.string.app_name), state.inboxItems().count { it.kind != InboxKind.running }.toString()) { open("inbox") }
         }
         FeatureCategory.entries.filter { it != FeatureCategory.coreWorkflow }.forEach { category ->
-            val entries = FeatureRegistry.features(category).filter { it.platformDestination != PlatformDestination.voiceInput && (query.isBlank() || it.title.contains(query, true) || it.subtitle.contains(query, true) || it.webRoute.contains(query, true)) }
+            val entries = FeatureRegistry.features(category).filter { it.platformDestination != PlatformDestination.voiceInput && (it.platformDestination != PlatformDestination.credentials || (state.isDemo || ServerCapability.credentials in state.platform.loaded) && state.currentUser?.role != "guest" && ServerCapability.credentials !in state.workflow.unsupported) && (query.isBlank() || it.title.contains(query, true) || it.subtitle.contains(query, true) || it.webRoute.contains(query, true)) }
             if (entries.isNotEmpty()) item(key = "category:${category.name}", span = { GridItemSpan(maxLineSpan) }) {
                 Text(stringResource(when (category) {
                     FeatureCategory.knowledgeAndTasks -> R.string.platform_category_knowledge
@@ -90,6 +90,7 @@ private fun HubTile(icon: ImageVector, title: String, subtitle: String, badge: S
 }
 
 private fun PlatformDestination.icon(): ImageVector = when (this) {
+    PlatformDestination.credentials -> Icons.Rounded.Key
     PlatformDestination.memory -> Icons.Rounded.Psychology
     PlatformDestination.workItems -> Icons.Rounded.TaskAlt
     PlatformDestination.skills -> Icons.Rounded.AutoAwesome
@@ -108,6 +109,7 @@ private fun PlatformDestination.icon(): ImageVector = when (this) {
 private fun platformBadge(destination: PlatformDestination, state: AppState): String {
     if (state.badgeAvailability(destination) != BadgeAvailability.ready) return ""
     return when (destination) {
+        PlatformDestination.credentials -> state.platform.credentialCount.toString()
         PlatformDestination.memory -> if (state.platform.memoryWorkspace == state.data.selectedWorkspaceJid) state.platform.memories.size.toString() else ""
         PlatformDestination.workItems -> state.workflow.workItems.size.toString()
         PlatformDestination.skills -> stringResource(R.string.platform_ratio, state.workflow.skills.count { it.enabled }, state.workflow.skills.size)
@@ -368,6 +370,7 @@ private fun MonitorPage(state: AppState) {
     LaunchedEffect(state.platform.monitor, state.platform.busy, state.wsConnected, demoCleared) { events = if (state.isDemo) if (demoCleared) emptyList() else listOf(HCDiagnosticEvent(timestamp = demoTimestamp, category = HCDiagnosticEvent.Category.network, level = HCDiagnosticEvent.Level.info, title = demoTitle)) else HCDiagnosticsLog.shared.snapshot(60) }
     LazyColumn(verticalArrangement = Arrangement.spacedBy(10.dp)) {
         item {
+            state.platform.serverVersion?.display?.takeIf { it.isNotBlank() }?.let { Text(stringResource(R.string.server_version) + "：" + it) }
             state.platform.monitor?.let { monitor ->
                 Text(stringResource(if (monitor.healthy) R.string.platform_healthy else R.string.platform_unhealthy), style = MaterialTheme.typography.titleLarge)
                 Text(stringResource(R.string.platform_version, monitor.version, monitor.uptimeDisplay))

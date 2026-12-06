@@ -4,6 +4,7 @@ import io.happyclaw.kit.*
 
 /** Protocol boundary shared by the four workflow tabs and JVM fakes. */
 interface WorkflowService {
+    suspend fun hydrate(ws: String, sid: String): SessionHydrationPayload? = null
     suspend fun sessions(ws: String): List<SessionInfo> = emptyList()
     suspend fun messages(ws: String, sid: String, before: String?, beforeSequence: Long? = null): HappyClawApiClient.MessagesPage = HappyClawApiClient.MessagesPage(emptyList(), false)
     suspend fun send(ws: String, sid: String, text: String, images: List<OutgoingImageAttachment>, mode: FollowUpMode, clientId: String): MessageCreateResponse = error("Unsupported")
@@ -30,6 +31,7 @@ interface WorkflowService {
 }
 
 class ApiWorkflowService(private val api: HappyClawApiClient) : WorkflowService {
+    override suspend fun hydrate(ws: String, sid: String) = api.fetchSessionHydration(ws, sid)
     override suspend fun sessions(ws: String) = api.fetchSessions(ws)
     override suspend fun messages(ws: String, sid: String, before: String?, beforeSequence: Long?) = api.fetchMessagesPage(ws, sid, before = before, beforeSequence = beforeSequence)
     override suspend fun send(ws: String, sid: String, text: String, images: List<OutgoingImageAttachment>, mode: FollowUpMode, clientId: String) = api.sendMessage(ws, sid, text, images, mode, clientId)

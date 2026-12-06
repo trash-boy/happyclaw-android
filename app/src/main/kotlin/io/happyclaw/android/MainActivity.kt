@@ -28,6 +28,7 @@ import io.happyclaw.design.LocalHappyClawTokens
 import io.happyclaw.domain.*
 
 class AppViewModel(private val store: AppStore) : ViewModel() {
+    fun vaultStore(scope: kotlinx.coroutines.CoroutineScope) = store.vaultStore(scope)
     val platforms = store.platforms
     val workflows = store.workflows
     val state = store.state

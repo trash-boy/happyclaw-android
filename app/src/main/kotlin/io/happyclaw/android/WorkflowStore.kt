@@ -49,16 +49,12 @@ internal fun AppState.activeKey(): String? = data.selectedWorkspaceJid?.let { ws
 internal fun AppState.composerKey(): String? = activeKey() ?: data.selectedWorkspaceJid?.let { "$it#draft" }
 internal fun AppState.activeChat() = workflow.chats[composerKey()] ?: ChatSessionState()
 
-/** Faithful Apple message reconciliation; tail refreshes preserve paginated history and racing WS arrivals. */
+/** Preserve rich message content, but take delivery state (including null) from the latest WS/REST row. */
 internal fun mergeMessage(incoming: ChatMessage, existing: ChatMessage) = incoming.copy(
     content = incoming.content.ifEmpty { existing.content }, turnId = incoming.turnId ?: existing.turnId,
     steps = incoming.steps?.takeIf { it.isNotEmpty() } ?: existing.steps,
     attachments = incoming.attachments?.takeIf { it.isNotEmpty() } ?: existing.attachments,
     hasTrace = incoming.hasTrace ?: existing.hasTrace,
-    deliveryStatus = incoming.deliveryStatus ?: existing.deliveryStatus,
-    deliveryMode = incoming.deliveryMode ?: existing.deliveryMode,
-    deliveryUpdatedAt = incoming.deliveryUpdatedAt ?: existing.deliveryUpdatedAt,
-    deliveryRunId = incoming.deliveryRunId ?: existing.deliveryRunId,
     sourceKind = incoming.sourceKind ?: existing.sourceKind,
     workflowRuns = incoming.workflowRuns ?: existing.workflowRuns,
     automationRunId = incoming.automationRunId ?: existing.automationRunId,
@@ -231,6 +227,9 @@ class WorkflowStore(
                 val m = event.message
                 val terminal = m.isFromMe && m.sourceKind in listOf(null, "sdk_final", "interrupt_partial", "legacy")
                 insert(event.chatJid, if (terminal && m.steps.isNullOrEmpty()) m.copy(steps = reducer(event.chatJid).steps) else m)
+                if (!m.isFromMe && !m.isHiddenFollowUpInTimeline && m.deliveryStatus != "awaiting_companion") {
+                    edit(event.chatJid) { it.copy(followUps = it.followUps.filterNot { q -> q.id == m.id }) }
+                }
                 if (terminal) { reducer(event.chatJid).reset(); publish(event.chatJid) }
             }
             is HappyClawSocketEvent.MessageDeleted -> edit(event.chatJid) { it.copy(messages = it.messages.filterNot { m -> m.id == event.messageId }, followUps = it.followUps.filterNot { m -> m.id == event.messageId }) }
@@ -241,6 +240,7 @@ class WorkflowStore(
                     val t = event.transition?.takeIf { t -> t.id == m.id }
                     m.copy(content = item?.content ?: m.content, attachments = item?.attachments ?: m.attachments,
                         deliveryStatus = t?.deliveryStatus ?: item?.deliveryStatus ?: m.deliveryStatus,
+                        deliveryMode = item?.deliveryMode ?: m.deliveryMode,
                         deliveryUpdatedAt = t?.deliveryUpdatedAt ?: item?.deliveryUpdatedAt ?: m.deliveryUpdatedAt,
                         deliveryRunId = t?.deliveryRunId ?: m.deliveryRunId)
                 }) }
@@ -275,7 +275,8 @@ class WorkflowStore(
             try {
                 val before = if (older) chat(key).messages.firstOrNull()?.timestamp else null
                 val beforeSequence = if (older) chat(key).messages.mapNotNull { it.ingestSequence }.minOrNull() else null
-                val page = guarded { api.messages(ws, sid, before, beforeSequence) }
+                val hydration = if (older) null else guarded { api.hydrate(ws, sid) }
+                val page = hydration?.let { HappyClawApiClient.MessagesPage(it.messages, it.hasMore) } ?: guarded { api.messages(ws, sid, before, beforeSequence) }
                 edit(key) { c ->
                     val new = page.messages.map { it.copy(chatJid = key) }.filter { m -> c.messages.none { it.id == m.id } }
                     c.copy(messages = if (older) (new + c.messages).sortedBy { it.displayTimestamp } else mergeMessageLists(page.messages.map { it.copy(chatJid = key) }, c.messages),
@@ -291,9 +292,14 @@ class WorkflowStore(
                         catch (e: HappyClawApiError.UnsupportedEndpoint) { currentCoroutineContext().ensureActive(); unsupported(e) }
                         catch (e: Exception) { e.rethrowIfCancellation(); currentCoroutineContext().ensureActive(); edit(key) { it.copy(error = e.message) } }
                     }
-                    part { val queue = guarded { api.followUps(key) }; handle(HappyClawSocketEvent.FollowUpUpdate(key, queue, null)) }
-                    part { val context = guarded { api.context(ws, sid) }; edit(key) { it.copy(context = context) } }
-                    part { val model = guarded { api.model(ws, sid) }; edit(key) { it.copy(model = model) } }
+                    if (hydration != null) {
+                        handle(HappyClawSocketEvent.FollowUpUpdate(key, hydration.followUps, null))
+                        edit(key) { it.copy(context = hydration.contextUsage, model = hydration.modelSelection) }
+                    } else {
+                        part { val queue = guarded { api.followUps(key) }; handle(HappyClawSocketEvent.FollowUpUpdate(key, queue, null)) }
+                        part { val context = guarded { api.context(ws, sid) }; edit(key) { it.copy(context = context) } }
+                        part { val model = guarded { api.model(ws, sid) }; edit(key) { it.copy(model = model) } }
+                    }
                     part { val files = guarded { api.files(ws, sid, "") }; work { it.copy(files = it.files + (ws to files), filePaths = it.filePaths + (ws to "")) } }
                     part { val skills = guarded { api.skills() }; work { it.copy(skills = skills) } }
                 }
@@ -337,10 +343,13 @@ class WorkflowStore(
                     edit(key) { it.copy(draft = if (override == null && it.draft == c.draft) "" else it.draft, images = if (override == null) it.images.filterNot { a -> a.id in images.map { i -> i.id } } else it.images) }
                     if (response.cleared == true) { reducer(key).reset(); edit(key) { it.copy(messages = emptyList(), followUps = emptyList()) }; publish(key) }
                     else {
-                        val msg = ChatMessage(response.messageId ?: UUID.randomUUID().toString(), key, state().currentUser?.id ?: "me", state().currentUser?.displayName ?: text(R.string.demo_self), text, response.timestamp ?: now(key), attachments = images.map { it.asMessageAttachment() }, deliveryStatus = if (response.disposition == "queued") "queued" else null, deliveryMode = c.mode.rawValue)
-                        insert(key, msg)
+                        val pending = response.disposition in setOf("queued", "steered")
+                        val msg = ChatMessage(response.messageId ?: UUID.randomUUID().toString(), key, state().currentUser?.id ?: "me", state().currentUser?.displayName ?: text(R.string.demo_self), text, response.timestamp ?: now(key), attachments = images.map { it.asMessageAttachment() }, deliveryStatus = if (pending) "queued" else null,
+                            deliveryMode = when (response.disposition) { "queued" -> "queue"; "steered" -> "steer"; else -> null })
+                        // Like Web, a send acknowledgment must not overwrite a newer WS delivery for this id.
+                        if (chat(key).messages.none { it.id == msg.id }) insert(key, msg)
                         if (response.disposition == "started") start(key, response.runId)
-                        if (response.disposition == "queued" && chat(key).followUps.none { it.id == msg.id }) edit(key) { it.copy(followUps = it.followUps + QueuedFollowUp(msg.id, key, msg.sender, msg.senderName, text, msg.timestamp, "queued", c.mode.rawValue, attachments = msg.attachments)) }
+                        if (pending && chat(key).messages.any { it.id == msg.id && it.deliveryStatus in setOf("queued", "promoting") } && chat(key).followUps.none { it.id == msg.id }) edit(key) { it.copy(followUps = it.followUps + QueuedFollowUp(msg.id, key, msg.sender, msg.senderName, text, msg.timestamp, "queued", msg.deliveryMode, attachments = msg.attachments)) }
                     }
                 }
             } catch (e: CancellationException) { throw e }

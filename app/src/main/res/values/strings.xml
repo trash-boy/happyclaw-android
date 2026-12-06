@@ -398,4 +398,35 @@
     <string name="preview_other">事件：%1$s</string>
     <string name="message_followup">追加消息</string>
     <string name="automation_result">执行结果</string>
+    <string name="vault_title">密码管理</string>
+    <string name="vault_subtitle">应用凭据、智能体授权与审计</string>
+    <string name="vault_search">搜索应用名称或标识</string>
+    <string name="vault_create_app">创建应用</string>
+    <string name="vault_add_entry">添加条目</string>
+    <string name="vault_bulk">批量更新</string>
+    <string name="vault_audit">审计记录</string>
+    <string name="vault_more">加载更多</string>
+    <string name="vault_delete">删除</string>
+    <string name="vault_delete_title">确认删除</string>
+    <string name="vault_delete_message">确定删除“%1$s”？此操作无法撤销。</string>
+    <string name="vault_entry_count">%1$d 个条目</string>
+    <string name="vault_reveal">显示或隐藏密码（30 秒后自动隐藏）</string>
+    <string name="vault_copy">复制值</string>
+    <string name="vault_exposed">智能体可用</string>
+    <string name="vault_private">仅自己可用</string>
+    <string name="vault_edit">编辑条目</string>
+    <string name="vault_name">应用名称</string>
+    <string name="vault_slug">应用标识（自动生成，可修改）</string>
+    <string name="vault_url">网址（可选）</string>
+    <string name="vault_notes">备注</string>
+    <string name="vault_key">键名</string>
+    <string name="vault_value">密码值</string>
+    <string name="vault_change_value">更新密码值</string>
+    <string name="vault_env">环境变量名（可选）</string>
+    <string name="vault_env_invalid">仅支持 A–Z、0–9、下划线，不能以数字开头。保留名称由服务端校验。</string>
+    <string name="vault_bulk_warning">完整替换所有条目：未列出的键将被删除，空内容将清空应用。现有密码不会预填。</string>
+    <string name="vault_bulk_format">每行 KEY=VALUE，支持引号及 # 注释</string>
+    <string name="vault_bulk_invalid">格式无效：请检查等号、引号、重复键和条目数量（最多 200）。</string>
+    <string name="vault_save">保存</string>
+    <string name="server_version">服务端版本</string>
 </resources>

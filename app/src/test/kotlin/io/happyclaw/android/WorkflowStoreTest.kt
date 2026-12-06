@@ -133,6 +133,85 @@ class WorkflowStoreTest {
         assertEquals("db-r1", conversationRows(merged).first().replies.single().id)
     }
 
+    @Test fun liveDeliveryAndRestReloadForTheSameMessageClassifyIdentically() = runTest {
+        val s = live()
+        api.queue = emptyList()
+        for (mode in listOf("queue", "steer")) {
+            for (status in listOf(null, "released", "delivered")) {
+                val rest = msg("$mode-$status", 1)
+                s.event(HappyClawSocketEvent.NewMessage(key, rest.copy(deliveryMode = mode, deliveryStatus = "queued")))
+                s.event(HappyClawSocketEvent.FollowUpUpdate(key, listOf(QueuedFollowUp(rest.id, key, rest.sender, rest.senderName, rest.content, rest.timestamp, deliveryMode = mode)), null))
+                assertTrue(conversationRows(s.chat().messages).none { it.id == rest.id })
+                val live = rest.copy(deliveryMode = mode, deliveryStatus = status)
+                s.event(HappyClawSocketEvent.NewMessage(key, live))
+                assertEquals(MessageKind.Human, s.chat().messages.single { it.id == rest.id }.messageKind())
+                assertEquals(rest.messageKind(), s.chat().messages.single { it.id == rest.id }.messageKind())
+                assertTrue(conversationRows(s.chat().messages).any { it.id == rest.id })
+                assertTrue(s.chat().followUps.isEmpty())
+                api.page = HappyClawApiClient.MessagesPage(listOf(rest), false)
+                s.workflows.loadSession()!!.join()
+                val reloaded = s.chat().messages.single { it.id == rest.id }
+                assertEquals(live.messageKind(), reloaded.messageKind())
+                assertNull(reloaded.deliveryMode)
+                assertNull(reloaded.deliveryStatus)
+            }
+        }
+    }
+
+    @Test fun restNullDeliveryClearsCachedPendingStateWithoutAReleaseEvent() {
+        val rest = msg("sent", 1)
+        val pending = rest.copy(deliveryMode = "queue", deliveryStatus = "queued", deliveryUpdatedAt = "old", deliveryRunId = "old-run")
+        val refreshed = mergeMessageLists(listOf(rest), listOf(pending)).single()
+        assertEquals(rest, refreshed)
+        assertEquals(MessageKind.Human, refreshed.messageKind())
+        assertEquals(listOf(rest.id), conversationRows(listOf(refreshed)).map { it.id })
+    }
+
+    @Test fun idleComposerSendUsesAnOrdinaryHumanBubble() = runTest {
+        api.queue = emptyList()
+        val s = live()
+        s.workflows.draft("普通消息"); s.workflows.send()!!.join()
+        val sent = s.chat().messages.single()
+        assertEquals(MessageKind.Human, sent.messageKind())
+        assertNull(sent.deliveryMode)
+        assertNull(sent.deliveryStatus)
+        assertTrue(s.chat().followUps.isEmpty())
+    }
+
+    @Test fun sendAcknowledgmentCannotRequeueAReleasedWebSocketMessage() = runTest {
+        api.queue = emptyList()
+        val s = live()
+        val gate = CompletableDeferred<Unit>()
+        api.beforeSend = { gate.await() }
+        api.sendDisposition = "queued"
+        s.workflows.draft("追加内容")
+        val send = s.workflows.send()!!
+        val released = msg("sent", 1, "已消费的内容").copy(deliveryMode = "queue", deliveryStatus = "released", deliveryRunId = "consuming-run")
+        s.event(HappyClawSocketEvent.NewMessage(key, released))
+        gate.complete(Unit); send.join()
+        assertEquals(released, s.chat().messages.single())
+        assertEquals(MessageKind.Human, s.chat().messages.single().messageKind())
+        assertTrue(s.chat().followUps.isEmpty())
+    }
+
+    @Test fun queuedAndSteeredSendsStayPendingUntilConsumed() = runTest {
+        api.queue = emptyList()
+        val s = live()
+        for (disposition in listOf("queued", "steered")) {
+            api.sendDisposition = disposition
+            s.workflows.draft("追加内容"); s.workflows.send()!!.join()
+            val pending = s.chat().messages.single()
+            assertEquals(MessageKind.FollowUp, pending.messageKind())
+            assertEquals(if (disposition == "steered") "steer" else "queue", pending.deliveryMode)
+            assertEquals(pending.deliveryMode, s.chat().followUps.single().deliveryMode)
+            assertTrue(conversationRows(s.chat().messages).isEmpty())
+            s.event(HappyClawSocketEvent.FollowUpUpdate(key, emptyList(), FollowUpTransition("sent", "released", "2026-12-06T01:00:00Z", "run")))
+            assertEquals(MessageKind.Human, s.chat().messages.single().messageKind())
+            assertEquals(1, conversationRows(s.chat().messages).size)
+            s.event(HappyClawSocketEvent.MessageDeleted(key, "sent"))
+        }
+    }
+
     @Test fun runFinishedBeforePersistedReplyNeverBlanksAndProgressDoesNotReset() = runTest {
         val s = live()
         s.event(HappyClawSocketEvent.RunStarted(key, "r99")); s.delta("thinking_delta", "检查中"); s.delta("text_delta", "完整回复")
@@ -447,7 +526,27 @@ class WorkflowStoreTest {
         assertEquals("work", s.state.value.workflow.workItems.single().id); assertNull(s.state.value.banner)
     }
 
+    @Test fun openingSessionUsesHydrationWithoutRepeatingStandaloneMetadataReads() = runTest {
+        var state = AppState()
+        val workflow = WorkflowStore({ api }, { backgroundScope }, { state }, { state = it(state) }, {})
+        api.hydration = SessionHydrationPayload(listOf(msg("bundled", 1)), true,
+            HappyClawFixtures.demoModelSelectionState, listOf(QueuedFollowUp("hydrated-queue")), ContextUsage(10, 100, 10.0))
+        api.queueError = IOException("Standalone queue must not be read")
+        api.modelError = IOException("Standalone model must not be read")
+        api.contextError = IOException("Standalone context must not be read")
+        workflow.loadSession(key)!!.join()
+        val chat = state.workflow.chats.getValue(key)
+        assertEquals("bundled", chat.messages.single().id)
+        assertEquals("hydrated-queue", chat.followUps.single().id)
+        assertEquals(10, chat.context?.usedTokens)
+        assertNotNull(chat.model); assertNull(chat.error); assertEquals(0, api.messageCalls)
+        workflow.loadSession(key, older = true)!!.join()
+        assertEquals(1, api.messageCalls)
+    }
+
     private inner class WorkflowFake : AppService {
+        var hydration: SessionHydrationPayload? = null
+        override suspend fun hydrate(ws: String, sid: String) = hydration
         var sessionList = listOf(SessionInfo("s1", "one"), SessionInfo("s2", "two"))
         var bundled = true; var sessionFetches = 0
         var workspaceList = listOf(WorkspaceGroup(ws, "Main", "main"))
@@ -455,6 +554,7 @@ class WorkflowStoreTest {
         var page = HappyClawApiClient.MessagesPage(emptyList(), false); var older = page
         var beforeMessages: suspend () -> Unit = {}; var before: String? = null; var beforeSequence: Long? = null; var messageCalls = 0
         var beforeSend: suspend () -> Unit = {}; var sendError: Exception? = null; var sentMode: FollowUpMode? = null; var sentText: String? = null; var sentSid: String? = null; var sentImages = emptyList<OutgoingImageAttachment>()
+        var sendDisposition = "started"
         var beforeMe: suspend () -> Unit = {}; var contextError: Exception? = null; var sessionError: String? = null
         var workItemsError: Exception? = null
         var renamed: String? = null
@@ -473,7 +573,7 @@ class WorkflowStoreTest {
         override suspend fun workspaces() = HappyClawApiClient.WorkspacesWithSessions(workspaceList, if (bundled) workspaceList.associate { it.jid to sessionList } else null)
         override suspend fun sessions(ws: String): List<SessionInfo> { sessionFetches++; fetchedWorkspaces += ws; if (ws == sessionError) throw IOException("session failed"); return sessionList }
         override suspend fun messages(ws: String, sid: String, before: String?, beforeSequence: Long?): HappyClawApiClient.MessagesPage { messageCalls++; this.before = before; this.beforeSequence = beforeSequence; beforeMessages(); return if (before == null) page else older }
-        override suspend fun send(ws: String, sid: String, text: String, images: List<OutgoingImageAttachment>, mode: FollowUpMode, clientId: String): MessageCreateResponse { beforeSend(); sendError?.let { throw it }; sentMode = mode; sentText = text; sentImages = images; sentSid = sid; return MessageCreateResponse(messageId = "sent", disposition = "started", runId = "r1") }
+        override suspend fun send(ws: String, sid: String, text: String, images: List<OutgoingImageAttachment>, mode: FollowUpMode, clientId: String): MessageCreateResponse { beforeSend(); sendError?.let { throw it }; sentMode = mode; sentText = text; sentImages = images; sentSid = sid; return MessageCreateResponse(messageId = "sent", disposition = sendDisposition, runId = "r1") }
         override suspend fun followUps(key: String): List<QueuedFollowUp> { queueError?.let { throw it }; return queue }
         override suspend fun followUp(key: String, id: String, action: FollowUpQueueAction, run: String?, content: String?): FollowUpActionResponse { expectedRun = run; followError?.let { throw it }; return followResponse }
         override suspend fun trace(key: String, turn: String): TurnTraceData { traceCalls++; traceError?.let { throw it }; return TurnTraceData(turn, thinking = "thinking") }

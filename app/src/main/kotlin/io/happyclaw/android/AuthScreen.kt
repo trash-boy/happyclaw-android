@@ -76,7 +76,10 @@ internal fun LoginContent(state: AppState, scan: () -> Unit, openAppearance: () 
                     visualTransformation = if (passwordVisible) VisualTransformation.None else PasswordVisualTransformation(), keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, imeAction = ImeAction.Done),
                     keyboardActions = KeyboardActions(onDone = { submit() }))
                 Button(onClick = submit, Modifier.fillMaxWidth().height(48.dp), enabled = canSignIn) { Text(stringResource(R.string.login)) }
-                OutlinedButton(onClick = scan, Modifier.fillMaxWidth(), enabled = !busy) { Icon(Icons.Rounded.QrCodeScanner, null, Modifier.size(18.dp)); Spacer(Modifier.width(8.dp)); Text(stringResource(R.string.scan_pair)) }
+                if (io.happyclaw.kit.ServerCapability.pairing !in state.workflow.unsupported ||
+                    runCatching { io.happyclaw.kit.ServerUrl.normalize(server) }.getOrNull() != state.serverURL) {
+                    OutlinedButton(onClick = scan, Modifier.fillMaxWidth(), enabled = !busy) { Icon(Icons.Rounded.QrCodeScanner, null, Modifier.size(18.dp)); Spacer(Modifier.width(8.dp)); Text(stringResource(R.string.scan_pair)) }
+                }
             } else {
                 Text(stringResource(R.string.two_factor), style = MaterialTheme.typography.titleLarge)
                 Text(stringResource(R.string.two_factor_hint))

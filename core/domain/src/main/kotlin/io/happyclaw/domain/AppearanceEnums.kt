@@ -282,6 +282,7 @@ enum class PlatformDestination {
     @SerialName("skills") skills,
     @SerialName("mcpServers") mcpServers,
     @SerialName("plugins") plugins,
+    @SerialName("credentials") credentials,
     @SerialName("channels") channels,
     @SerialName("usage") usage,
     @SerialName("monitor") monitor,
@@ -298,6 +299,7 @@ enum class PlatformDestination {
                 skills -> "skills"
                 mcpServers -> "mcpServers"
                 plugins -> "plugins"
+                credentials -> "credentials"
                 channels -> "channels"
                 usage -> "usage"
                 monitor -> "monitor"

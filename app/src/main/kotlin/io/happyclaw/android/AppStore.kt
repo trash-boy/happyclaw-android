@@ -75,6 +75,9 @@ class AppStore(
     private var retryJob: Job? = null
     private val refreshJobs = mutableMapOf<AppTab, Job>()
 
+    fun vaultStore(parent: CoroutineScope) = VaultStore(checkNotNull(if (state.value.isDemo) object : VaultService {} else service), parent, state.value.isDemo, unauthorized = { expire(R.string.login_expired) },
+        onUnsupported = { cap -> mutableState.update { it.copy(workflow = it.workflow.copy(unsupported = it.workflow.unsupported + cap)) } })
+
     val workflows = WorkflowStore({ service }, { sessionScope }, { state.value }, { block -> mutableState.update(block) },
         unauthorized = { expire(R.string.login_expired) }, onMutation = { persistSnapshot() }, clockMs = streamClock, text = text)
 
@@ -437,7 +440,10 @@ class AppStore(
 
     fun showScannerError() { mutableState.update { it.copy(banner = AppMessage(R.string.scanner_failed)) } }
     fun dismissBanner() { mutableState.update { it.copy(banner = null) } }
-    private fun authFailed(e: Exception) { mutableState.update { it.copy(connection = ConnectionState.signedOut, authError = errorMessage(e)) } }
+    private fun authFailed(e: Exception) {
+        mutableState.update { current -> current.copy(connection = ConnectionState.signedOut, authError = errorMessage(e),
+            workflow = if (e is HappyClawApiError.UnsupportedEndpoint) current.workflow.copy(unsupported = current.workflow.unsupported + e.capability) else current.workflow) }
+    }
     private fun errorMessage(e: Exception) = when (e) {
         is HappyClawApiError.InvalidBaseUrl, is IllegalArgumentException -> AppMessage(R.string.invalid_server)
         is HappyClawApiError.Unauthorized -> AppMessage(R.string.auth_rejected)

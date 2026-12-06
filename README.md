@@ -1,6 +1,6 @@
 # HappyClaw Android
 
-Round 5 completes the native Platform tab alongside the four core workflows: streaming chat, workspace sessions and files, agent profiles, scheduled automations/work items, and platform management. Sign in with a password and optional 2FA, pair by QR code/deep link, or choose **体验全功能 Demo（无需服务器）** for offline streaming and local mutations.
+Round 12 adds a capability-gated credential vault, native bearer sessions, device pairing, session hydration, and server version diagnostics. Earlier rounds completed the native Platform tab alongside the four core workflows: streaming chat, workspace sessions and files, agent profiles, scheduled automations/work items, and platform management. Sign in with a password and optional 2FA, pair by QR code/deep link, or choose **体验全功能 Demo（无需服务器）** for offline streaming and local mutations.
 
 ## Build
 
@@ -53,7 +53,7 @@ The reference is `../happyclaw-apple`, with server payloads checked in `../happy
 
 ### Authentication compatibility
 
-Login, 2FA, and pairing send **`X-HappyClaw-Client: ios`**. This deliberately mirrors Swift: stock upstream currently has no native-client handling. The marker lives in exactly one Kotlin constant, `NATIVE_CLIENT_HEADER_VALUE`; change it only when the server contract changes.
+Login, 2FA, and pairing send **`X-HappyClaw-Client: android`**, accepted by the native server contract alongside `ios`. The marker lives in one Kotlin constant, `NATIVE_CLIENT_HEADER_VALUE`. JSON `session_token` takes precedence over Set-Cookie; older servers retain the signed cookie fallback. The same credential authenticates HTTP and WebSocket upgrades.
 
 Authenticated HTTP and `/ws` use **`Authorization: Bearer <token>`**. For stock servers without a bearer response, the Swift-compatible `cookie:` credential fallback handles both session-cookie names, cleared alternate cookies, and comma-joined Set-Cookie headers. There is no ambient cookie jar or token query parameter.
 
@@ -140,111 +140,32 @@ Golden PNGs live in `app/src/test/snapshots/images`; the generated review report
 
 The HappyClaw logo is copied from the MIT-licensed Web `public/icons/icon-192.png`; the copyright and license notice ships in `app/src/main/assets/happyclaw-brand-LICENSE.txt`. References in sibling repositories remain read-only.
 
-## Server compatibility (audited against c30fa04)
+## Server compatibility
 
-Audited against HappyClaw server commit [c30fa04](https://github.com/riba2534/happyclaw/commit/c30fa04ac29ceaf940ab331b6e4fde5164c8ae8f) (package 1.0.0, Nov 2026), which is 314 commits behind upstream main [2eabc316](https://github.com/riba2534/happyclaw/commit/2eabc316069f268acd8a1bf99bf151a9bbc52cff) at audit time. No API-affecting differences from the commit.
+Capabilities are detected from requests, with no version-number checks. A missing optional route (plain 404) is negatively cached for the current client/account. JSON resource or permission 404s remain ordinary errors. Required auth/chat routes still report failures.
 
-### HTTP contract matrix
+| Endpoint / method | Current native contract | Older server fallback |
+| --- | --- | --- |
+| `POST /api/auth/login`, `POST /api/auth/login/2fa` | `X-HappyClaw-Client: android`; successful auth returns `user` and `session_token`; 2FA first returns a challenge without a token | Extract signed Set-Cookie credentials; show 2FA only when challenged |
+| Authenticated HTTP and `/ws` | `Authorization: Bearer <session_token>`; credential saved in Keystore-backed storage | Use Cookie for credentials extracted from Set-Cookie; no token in URLs |
+| `POST /api/auth/pair-codes/redeem` | `{code, device_name}`; device model; returns the same auth outcome | `pairing` capability hides scanning for the unsupported server; ordinary password login remains available |
+| `GET /api/groups?include_sessions=1` | Workspace and optional session bundle | Fetch per-workspace sessions; formal `/sessions` falls back to conversation-only `/agents` |
+| `GET /api/groups/w/sessions/s/hydrate?limit=50` | One response for messages, hasMore, modelSelection, followUps, contextUsage | Cache missing `sessionHydration`; compose standalone messages/model/follow-up/context reads; keep older-message pagination separate |
+| `GET /api/version` | Optional `{version, revision, dirty, builtAt}`; display version and first seven revision characters in Settings and Diagnostics | Cache missing `serverVersion`; omit version row |
+| `GET /api/credentials` | `{apps}` with masked entries only; Platform key destination | Cache missing `credentials`; hide vault destination; guests do not see it |
+| `POST /api/credentials/apps` | `{name, slug, url, notes}`; `{app}` | Requires credential capability |
+| `GET /api/credentials/apps/a`, `PATCH /api/credentials/apps/a`, `DELETE /api/credentials/apps/a` | Masked detail; application field updates; confirmed deletion | Resource 404s do not disable the vault |
+| `POST /api/credentials/apps/a/entries` | `{key, value, expose_to_agents, env_var_name}` | Requires credential capability |
+| `PATCH /api/credentials/apps/a/entries/e`, `DELETE /api/credentials/apps/a/entries/e` | Optional value preserves existing password when omitted; null env clears mapping; confirmed deletion | Resource 404s remain ordinary errors |
+| `POST /api/credentials/apps/a/entries/e/reveal` | Empty JSON body; `{value}`; audited on server | No reveal cache; errors never expose response bodies in UI |
+| `PUT /api/credentials/apps/a` | `{entries: {KEY: VALUE}}`; complete replacement, omitted keys deleted | Explicit warning before submission; up to 200 keys; quotes, comments, embedded equals supported |
+| `GET /api/credentials/audit?before=id` | `{items, nextCursor}`; descending cursor pages, action/key/actor/time only | Requires credential capability; no values retained |
+| Model options, follow-ups, traces, memory, work items, automation actions, skills, MCP, plugins, channels, usage, monitor | Optional routes tracked independently by `ServerCapability` | Keep healthy features available when another route is missing |
 
-`w` = encoded workspace JID; `s` = session ID; `r` = runtime JID `w#agent:s`. All authenticated requests retain Swift's cookie fallback as well as bearer support for servers that explicitly issue a bearer token. Route absence is capability-cached; a JSON resource/ACL 404 remains an ordinary error. No commit-number feature checks are used.
+`w`, `s`, `a`, and `e` denote encoded workspace/session/application/entry identifiers. All vault responses are treated as no-store; revealed values never enter disk snapshots, SavedStateHandle, or rememberSaveable. Vault windows and editors use FLAG_SECURE. Reveals auto-hide after 30 seconds, on backgrounding, and on navigation. Copy requires a revealed value, marks clips sensitive on API 33+, and attempts to clear only the unchanged clip after 60 seconds where Android permits background clipboard access.
 
-| Endpoint / method | Android expectation before audit | Deployed behavior | Action |
-| --- | --- | --- | --- |
-| `GET /api/auth/status` | `initialized`, optional deployment fields | Same | Keep; live read |
-| `POST /api/auth/login` | `user` plus `session_token` or Set-Cookie; `X-HappyClaw-Client: ios` | Returns `user` and signed session cookies; header has no special handling | Keep constant and cookie extraction; live login/me/WS verify fallback |
-| `POST /api/auth/login/2fa` | `{challenge,code}` and same login outcome | Absent here; present on current main with matching fields | Add `twoFactor` capability; retain challenge-driven flow for newer servers |
-| `POST /api/auth/pair-codes/redeem` | `{code,device_name}`, user and credential | Absent here and on audited main | Add `pairing` capability; fail clearly on missing bridge; requires server support |
-| `GET /api/auth/passkey/apple-bridge` | Optional HTML bridge probe | Absent here | Keep optional unauthenticated probe; no Android passkey implementation |
-| `GET /api/auth/me`, `POST /api/auth/logout` | User/deployment response; clear credential after logout | Signed Cookie required; Bearer ignored | Existing fallback works; bearer support would require server changes |
-| `GET /api/groups?include_sessions=1` | Keyed `groups`, optional `sessions_by_group` | `groups` only; parameter ignored | Keep per-workspace session fallback; both reads covered live |
-| `POST /api/groups` | Name, `execution_mode`, optional `agent_profile_id`; jid/group response | Matches; server owns folder generation | Keep; no live mutation |
-| `PATCH /api/groups/w` | Name or `is_pinned`; `pinned_at` | Matches | Keep |
-| `DELETE /api/groups/w` | Owner deletion; HTTP error propagation | Matches; may refuse dirty worktrees with 409 | Keep refusal; never force deletion |
-| `GET /api/groups/w/agents` | Conversation list | Includes conversation **and spawn tasks** | Prefer formal sessions; filter legacy fallback to conversation/null kinds |
-| `GET /api/groups/w/sessions` | Previously unused | Formal conversation-only list with origin/title metadata | Add `sessions` capability and legacy `/agents` fallback |
-| `POST /api/groups/w/sessions` | Optional trimmed name; `session`/`agent` envelope | Matches; owner-only, workspace parent required | Keep |
-| `PATCH /api/groups/w/sessions/s` | Name or `pinned`; `pinned_at` | Native-thread/root titles cannot be renamed; pinning still allowed | Preserve `title_source`, thread/root and automation origin; disable only rename for managed titles |
-| `DELETE /api/groups/w/sessions/s` | Session deletion | Matches; dirty worktree may return 409 | Keep refusal; no forced deletion |
-| `POST /api/groups/w/stop` | `{agentId:s}` | Matches | Keep |
-| `POST /api/groups/w/reset-session` | `{agentId:s}` | Matches | Keep |
-| `POST /api/groups/w/clear-history` | `{agentId:s}` | Matches | Keep |
-| `GET /api/groups/w/messages` | `agentId`, limit, timestamp `before`; messages + hasMore | Also supports `beforeSequence`/`afterSequence`; newest-first ingest order; timestamp ties possible | Preserve 64-bit `ingest_sequence`; use sequence cursor in app, retaining timestamp fallback; live cursor check |
-| `POST /api/messages` | chatJid, UUID agentId, content, up to ten images, queue/steer, reusable UUID clientMessageId | Matches; idempotency, disposition/runId; `/clear` and `/fresh` handled before input pipeline | Keep; request contracts verified without sending live messages |
-| `GET /api/groups/r/messages/m/attachments/i/original` | Authenticated image bytes | Matches, virtual JID required for session rows | Keep; live read when sample has an original |
-| `GET /api/groups/w/files` | agentId and path; file records | Matches; agentId selects session worktree root | Keep |
-| `POST /api/groups/w/files` | Multipart files/path; expected object records in response | Returns `{success:true,files:["name"]}`; agentId query selects worktree | Decode string and object responses; carry selected session through upload so list and write share a root; mock-only upload verification |
-| `GET /api/groups/r/turn-traces/t` | Snake-case trace and steps | Matches | Keep; live sampled trace |
-| `GET /api/follow-ups?chatJid=r` | items with delivery metadata; attachments may be JSON strings | Matches | Keep normalization and capability; live queue read |
-| `POST /api/follow-ups/m/action` | chatJid, steer/cancel/edit/move_up/move_down/interrupt_and_run, expectedRunId/content | All six actions supported; steer/interrupt require a run, conflicts return 409 | Keep; do not hide deployed follow-up actions |
-| `GET /api/groups/w/context-usage?agentId=s` | Nullable usedTokens/contextWindow/percentage | Matches | Keep; live read; also consume context WS updates |
-| `GET /api/groups/w/model-selection?agentId=s` | Selection, default, connections/options and effort metadata | Matches and already includes model choices | Keep picker independent of workspace-only catalog capability |
-| `PUT /api/groups/w/model-selection` | agentId, nullable modelConfigId/model/effort | Matches; server owns model validation and runner draining | Keep; no live model mutation |
-| `GET /api/groups/w/model-options` | Workspace-only options | Absent here; current main adds route in `dc396d86` | Keep capability probe for newer servers; optional session argument falls back to selection's options without reprobing missing catalog |
-| `GET /api/groups/w/sessions/s/hydrate` | Bundled messages/model/follow-ups/context | Absent here and on audited main | Add `sessionHydration` capability; helper composes supported standalone reads; app already uses standalone reads |
-| `GET /api/agent-profiles` | Profiles with prompt/model/built-in metadata | Matches existing aliases (`is_default`, `model`) | Keep; live read |
-| `GET /api/automations` | automations list | Matches (optional workspace filter) | Keep; live list |
-| `POST /api/automations`, `PATCH /api/automations/a` | name/prompt/silentWhenIdle/schedule, workspaceJid/sessionMode=fresh on create, expectedRevision on edit | Matches schemas; conflict response is 409 | Keep |
-| `DELETE /api/automations/a?sessions=keep` | Delete schedule, retain sessions | Matches, 204 | Keep |
-| `POST /api/automations/a/pause`, `/resume`, `/run` | Owner action; authoritative list refresh after revision changes | Matches; run returns 202 | Keep |
-| `GET /api/automations/a/runs` | runs list and startedAt/summary aliases | Matches; bounded limit, no cursor contract | Keep server default; live sampled list |
-| `POST /api/automations/a/runs/read`, `/runs/r/cancel` | runIds or cancel action; empty success body | Matches, 204 | Keep; no live mutations |
-| `GET /api/work-items?needs=me` | items/workItems envelope, subject/summary aliases | Matches; pending human stages only | Keep; live list |
-| `GET /api/work-items/i`, `POST /api/work-items/i/approve`, `/stop` | item envelope | Matches; missing/unauthorized item is JSON 404 | Keep; resource 404 no longer disables detail/actions globally; live detail conditional on available item |
-| `GET /api/memory/workspaces/w/items` | items list | Cursor-paginated, default 50; nextCursor | Follow opaque cursors and deduplicate; reject repeated cursor instead of looping |
-| `GET /api/memory/workspaces/w/items/search?q=...` | hits containing item | Matches; bounded search, no cursor | Keep; live search |
-| `GET /api/memory/workspaces/w/items/i`, `/items/i/versions` | item; versions and nextCursor | Matches; versions accept opaque cursor | Keep; live detail/version and next-page read when available |
-| `POST /api/memory/workspaces/w/items`, `PATCH /items/i`, `DELETE /items/i` | kind/title/content, expectedRevision, optional reason | Matches; optimistic conflicts preserved | Keep |
-| `GET /api/skills`, `PATCH /api/skills/i` | skills list; enabled boolean | Matches; only user skills are mutable, project entries can return JSON 404 | Keep; missing skill cannot poison toggle capability |
-| `GET /api/mcp-servers`, `PATCH /api/mcp-servers/i` | Flat list with id; toggle by id | System/user IDs can collide; sourceKey/readonly and `?source=system|user` define scope | Preserve scoped IDs/read-only state, send source query, prevent readonly toggles |
-| `GET /api/plugins`, `PATCH /api/plugins/enabled/i` | Flat plugins list; full ID toggle | List is `marketplaces[].plugins[]`; fullId still used by toggle | Flatten catalog with marketplace names; retain flat-response compatibility |
-| `GET /api/channel-accounts` | Accounts/status, optional pairedCount | Account list/status matches; pairedCount omitted | Preserve unknown count instead of displaying invented zero |
-| `GET /api/usage/stats` | summary and per-model breakdown | Matches aliases, logical run counts, input/cache/output/cost rows | Keep; live aggregation |
-| `GET /api/status` | health/uptime/activity/version | Matches activity; claudeCodeVersions are engine versions, not backend revision | Retain diagnostics; engine versions do not identify the backend revision |
-| `GET /api/billing/my/balance`, `/subscription`, `/quota` | balance_usd, plan/subscription.auto_renew, warningPercent | Matches; null plan allowed | Keep; add live coverage for all three reads |
+The login scanner accepts pairing QR links through the existing Google code scanner. `happyclaw://pair?server=<encoded-http(s)-url>&code=<one-time-code>` also works through the exported intent filter. Both paths show the destination for confirmation before redeeming. Demo vault data remains entirely offline and screenshots always use masked entries.
 
-Public source anchors: [auth routes](https://github.com/riba2534/happyclaw/blob/c30fa04ac29ceaf940ab331b6e4fde5164c8ae8f/src/routes/auth.ts), [auth middleware](https://github.com/riba2534/happyclaw/blob/c30fa04ac29ceaf940ab331b6e4fde5164c8ae8f/src/middleware/auth.ts), [groups](https://github.com/riba2534/happyclaw/blob/c30fa04ac29ceaf940ab331b6e4fde5164c8ae8f/src/routes/groups.ts), [sessions](https://github.com/riba2534/happyclaw/blob/c30fa04ac29ceaf940ab331b6e4fde5164c8ae8f/src/routes/agents.ts), [schemas](https://github.com/riba2534/happyclaw/blob/c30fa04ac29ceaf940ab331b6e4fde5164c8ae8f/src/schemas.ts), [files](https://github.com/riba2534/happyclaw/blob/c30fa04ac29ceaf940ab331b6e4fde5164c8ae8f/src/routes/files.ts), and the matching named modules under `src/routes/` for Platform/Automation.
+WebSocket reconnect retains keepalive, pong watchdog and backoff. Replay acknowledgments and event sequence metadata remain optional; REST refresh on connection does not depend on server replay support. Session/model selection, stream run identity, message ingest sequence pagination, and legacy payload aliases retain their existing compatibility behavior.
 
-### WebSocket contract matrix
-
-The deployed `/ws` authenticates signed cookies and handles RFC 6455 ping/pong. It does **not** implement `afterSeq`, event sequence envelopes, or `ws_resume_ack`. Android keeps those optional newer/bridge protocols but refreshes the selected session on every connection, so reconnection does not rely on replay support.
-
-| Event / transport | Android expectation before audit | Deployed behavior | Action |
-| --- | --- | --- | --- |
-| `/ws`, ping/pong | Bearer or cookie fallback; OkHttp keepalive/watchdog/backoff | Signed Cookie, protocol pong; JSON ping also gets JSON pong | Existing cookie fallback and OkHttp watchdog verified live/unit tests; no token query parameter |
-| `ws_resume_ack`, `seq`, `afterSeq` | Optional replay acknowledgment | Not emitted/implemented | Keep optional parsing; REST resync on Connected is required and retained |
-| `new_message` | chatJid/agentId plus message; raw runtime address possible | Matches; snake-case source/delivery/automation/channel/attachments | Keep runtime routing and integer-bool/string-attachment normalization |
-| `message_deleted` | Exact message ID and messageChatJid | Matches | Keep exact-session removal |
-| `message_trace` | messageId/turnId/messageChatJid | Matches | Keep trace association |
-| `agent_reply` | Text, optional runId | Matches but deployed event omits runId | Keep null-tolerant reply reconciliation |
-| `stream_event` | eventType, text/thinking/tools/tasks/questions, nested flags | Matches; **runId is on envelope** | Preserve envelope runId; discard stale frames from another known active attempt before delta buffering |
-| `active_run_snapshot` | runs + queuedChatJids | Matches; also optional usageLimitWaits | Keep active/queued reconciliation; extra wait metadata remains outside current UI |
-| `stream_snapshot` | Partial text, thinking/duration, tools, progress, turnId | Matches; server also offers recentEvents/traceEvents/taskStates/todos/contextAudit | Keep supported process summary; extra detailed Web inspector fields are ignored |
-| `follow_up_update` | Queue items and optional release/cancel transition | Matches | Keep queue edits/reordering/promotion and timeline updates |
-| `run_started`, `run_finished` | Exact chat/run identity | Matches | Keep idempotency and stale terminal guards; refresh after finish |
-| `runner_state` | idle/running by runtime JID | Matches | Keep |
-| `agent_status` | Previously ignored | Session name/status/kind, removed sentinel, worktree, titleGenerating | Consume title/status updates and removal, exclude spawn tasks; detailed worktree inspector remains Web-only |
-| `context_usage` | Previously ignored | Workspace + agentId and nullable context values | Consume per-session updates/clear values |
-| `work_item_updated` | item payload | Matches | Keep authoritative merge |
-| `automation_changed`, `automation_run_updated` | automationId, deleted or run | Matches | Keep authoritative merges/cache invalidation |
-| `agent_error` | Optional error/message | No such output type here; runtime failure arrives via stream/run state | Retain compatibility parser for other servers |
-
-The remaining server events (`typing`, `usage_limit_wait`, `task_state`, `group_created`, `billing_update`, `channel_account_status`, `whatsapp_status`, terminal and Docker progress, `ws_error`, JSON `pong`) have no consumer in the current Android feature surface. They are intentionally ignored, not renamed variants of the events above. REST refresh still supplies Platform state. This round does not add Web terminal/admin UI, usage-limit scheduling UI, or push presence.
-
-Message/source contracts preserve unknown kinds, automation origin, source JIDs and channel context; retired scheduled tasks remain readable. See the pinned [message/session/WS types](https://github.com/riba2534/happyclaw/blob/c30fa04ac29ceaf940ab331b6e4fde5164c8ae8f/src/types.ts) and [broadcast implementations](https://github.com/riba2534/happyclaw/blob/c30fa04ac29ceaf940ab331b6e4fde5164c8ae8f/src/web.ts).
-
-Client changes:
-
-- Prefer formal sessions, filter spawn tasks in the legacy fallback, preserve title/origin metadata, and respect managed-title rename restrictions.
-- Preserve message ingest sequences for pagination, retain stream run IDs for stale-frame checks, and consume session/context WebSocket updates.
-- Decode string upload results and keep uploads scoped to the selected session.
-- Cache missing optional routes, preserve resource/ACL errors, and fall back to session model choices and standalone hydration reads.
-- Follow memory cursors, flatten plugin catalogs, preserve MCP source/read-only scope and unknown channel counts, and recognize WeChat/DingTalk sources.
-
-Needs server changes:
-
-- Issue native bearer credentials and verify them in both HTTP middleware and WebSocket upgrades.
-- Implement native pairing redemption and Apple bridge routes.
-- Expose a backend revision endpoint.
-- Upgrade for TOTP/2FA and sessionless model options. Cookie auth, session model choices, standalone hydration and normal chat work with the audited commit.
-
-Validation: local contract fixtures and MockWebServer cover payloads, fallbacks, uploads and mutations. Run `./gradlew assembleDebug testDebugUnitTest :core:kit:test :core:domain:test lintDebug :app:verifyPaparazziDebug`; live E2E coverage is optional and requires separately supplied credentials.
+Validation uses local MockWebServer contracts, coroutine virtual-time store tests, and Paparazzi phone/tablet light/dark goldens. Run `./gradlew assembleDebug testDebugUnitTest :core:kit:test :core:domain:test lintDebug :app:verifyPaparazziDebug`. No device or emulator is required.

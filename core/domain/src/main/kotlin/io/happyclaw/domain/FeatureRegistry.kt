@@ -2,6 +2,7 @@ package io.happyclaw.domain
 object FeatureRegistry {
     val allFeatures =
         listOf(
+            WebFeatureDescriptor("credentials", "密码管理", "应用凭据、智能体授权与审计", "key.fill", FeatureCategory.capabilities, "/credentials", "web/src/pages/CredentialsPage.tsx", "/api/credentials", platformDestination = PlatformDestination.credentials),
             WebFeatureDescriptor(
                 id = "chat",
                 title = "对话",

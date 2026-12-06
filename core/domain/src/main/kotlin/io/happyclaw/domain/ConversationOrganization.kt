@@ -14,7 +14,8 @@ fun ChatMessage.messageKind(): MessageKind = when {
     sourceKind in setOf("input_rejection_warning", "provider_fallback_notice") -> MessageKind.Notice
     sourceKind in setOf("work_item_input", "auto_continue", "truncation_continue") || sender in setOf("system", "notice") -> MessageKind.System
     isFromMe || sourceKind in setOf("sdk_final", "sdk_send_message", "proactive_sdk_fallback", "interrupt_partial", "overflow_partial", "compact_partial") || sender in setOf("happyclaw-agent", "happyclaw", "assistant") -> MessageKind.Assistant
-    deliveryMode in setOf("queue", "steer") || deliveryStatus == "awaiting_companion" -> MessageKind.FollowUp
+    // Mode records how an input was sent; only pending delivery makes it a follow-up.
+    deliveryStatus in setOf("queued", "promoting", "awaiting_companion") -> MessageKind.FollowUp
     channelProvider() != null -> MessageKind.Channel
     sourceKind == null || sourceKind in setOf("legacy", "user_command") -> MessageKind.Human
     else -> MessageKind.System

@@ -100,12 +100,13 @@ internal fun MainShell(model: AppViewModel, state: AppState, appearance: Appeara
                             if (item == AppTab.platform) {
                                 composable("platform/detail/{destination}") { target ->
                                     val route = target.arguments?.getString("destination")
-                                    PlatformPage(PlatformDestination.entries.firstOrNull { it.name == route }, route == "inbox", state, model.platforms, { nav.popBackStack() }) { ws, sid ->
+                                    if (route == PlatformDestination.credentials.name) VaultScreen(model, state.identity) { nav.popBackStack() }
+                                    else PlatformPage(PlatformDestination.entries.firstOrNull { it.name == route }, route == "inbox", state, model.platforms, { nav.popBackStack() }) { ws, sid ->
                                         model.selectSession(ws, sid); navigate(AppTab.chat)
                                     }
                                 }
                                 composable("appearance") { AppearanceScreen(appearance, model::updateAppearance, { nav.popBackStack() }) }
-                                composable("settings") { AccountScreen(state, model::signOut, scan, { nav.popBackStack() }) }
+                                composable("settings") { LaunchedEffect(Unit) { model.platforms.version() }; AccountScreen(state, model::signOut, scan, { nav.popBackStack() }) }
                             }
                         }
                     }

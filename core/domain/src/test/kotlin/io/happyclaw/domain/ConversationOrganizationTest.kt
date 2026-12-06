@@ -24,14 +24,25 @@ class ConversationOrganizationTest {
         for (source in listOf("work_item_input", "auto_continue", "truncation_continue")) assertEquals(MessageKind.System, message(source = source).messageKind())
         assertEquals(MessageKind.System, message().copy(sender = "system").messageKind())
         assertEquals(MessageKind.System, message(source = "future_host_input").messageKind())
-        assertEquals(MessageKind.FollowUp, message().copy(deliveryMode = "queue", deliveryStatus = "released").messageKind())
-        assertEquals(MessageKind.FollowUp, message().copy(deliveryMode = "steer", deliveryStatus = "released").messageKind())
         assertEquals(MessageKind.FollowUp, message().copy(deliveryStatus = "awaiting_companion").messageKind())
         assertEquals(MessageKind.Channel, message().copy(sourceJid = "feishu:group").messageKind())
         for (provider in listOf("telegram", "qq", "wecom", "wechat", "dingtalk", "discord", "whatsapp"))
             assertEquals(provider, MessageKind.Channel, message().copy(sourceJid = "$provider:group").messageKind())
         assertEquals(MessageKind.Channel, message().copy(channelContext = buildJsonObject { put("provider", "telegram") }).messageKind())
         assertEquals(MessageKind.Assistant, message().copy(sourceJid = "feishu:group", isFromMe = true).messageKind())
+    }
+
+    @Test fun followUpPresentationRequiresPendingDeliveryRatherThanSendMode() {
+        for (mode in listOf(null, "queue", "steer")) {
+            for (status in listOf("queued", "promoting", "awaiting_companion")) {
+                val pending = message().copy(deliveryMode = mode, deliveryStatus = status)
+                assertEquals("$mode/$status", MessageKind.FollowUp, pending.messageKind())
+                assertEquals(MessageKind.Assistant, pending.copy(isFromMe = true).messageKind())
+            }
+            for (status in listOf(null, "released", "delivered", "cancelled", "subsumed", "sending", "failed")) {
+                assertEquals("$mode/$status", MessageKind.Human, message().copy(deliveryMode = mode, deliveryStatus = status).messageKind())
+            }
+        }
     }
 
     @Test fun interleavedAutomationsMatchOnlyTheirOwnRepliesAndFilterAsOneTurn() {

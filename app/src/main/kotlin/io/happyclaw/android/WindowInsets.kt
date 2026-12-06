@@ -45,11 +45,13 @@ internal fun AppAlertDialog(
     title: @Composable () -> Unit,
     text: @Composable () -> Unit,
     dismissButton: (@Composable () -> Unit)? = null,
+    secure: Boolean = false,
 ) {
     // Small alerts retain the platform-fitted floating window: Android resizes it for the IME
     // and protects system bars/cutouts. Custom, scrollable editors use InsetDialog instead.
     AlertDialog(onDismissRequest = onDismissRequest, confirmButton = confirmButton,
-        title = { DialogSystemBars(); title() }, text = text, dismissButton = dismissButton)
+        title = { DialogSystemBars(); title() }, text = text, dismissButton = dismissButton,
+        properties = DialogProperties(securePolicy = if (secure) androidx.compose.ui.window.SecureFlagPolicy.SecureOn else androidx.compose.ui.window.SecureFlagPolicy.Inherit))
 }
 
 @Composable

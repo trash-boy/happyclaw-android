@@ -18,6 +18,8 @@ data class PlatformState(
     val usage: UsageSummary? = null,
     val billing: BillingBalance? = null,
     val monitor: MonitorSystemStatus? = null,
+    val serverVersion: ServerVersion? = null,
+    val credentialCount: Int = 0,
     val loaded: Set<ServerCapability> = emptySet(),
     val busy: Set<String> = emptySet(),
     val errors: Map<String, AppMessage> = emptyMap(),
@@ -88,7 +90,8 @@ class PlatformStore(
     }
     fun overview(force: Boolean = false): Job? {
         // Start every independent read before waiting, so a slow domain cannot delay counts.
-        val reads = listOf(PlatformDestination.workItems, PlatformDestination.skills, PlatformDestination.mcpServers,
+        version(force)
+        val reads = listOf(PlatformDestination.credentials, PlatformDestination.workItems, PlatformDestination.skills, PlatformDestination.mcpServers,
             PlatformDestination.plugins, PlatformDestination.channels, PlatformDestination.usage,
             PlatformDestination.monitor, PlatformDestination.memory).mapNotNull { load(it, force) }
         val allReads = (reads + listOfNotNull(jobs[ServerCapability.billing.name])).distinct()
@@ -97,7 +100,9 @@ class PlatformStore(
             finally { if (!isActive) allReads.forEach { it.cancel() } }
         }
     }
+    fun version(force: Boolean = false) = load(ServerCapability.serverVersion, force, { ServerVersion("demo") }, { it.serverVersion() }) { v -> edit { it.copy(serverVersion = v) } }
     fun load(destination: PlatformDestination, force: Boolean = false): Job? = when (destination) {
+        PlatformDestination.credentials -> load(ServerCapability.credentials, force, { HappyClawFixtures.credentialApps }, { it.credentialApps() }) { v -> edit { it.copy(credentialCount = v.size) } }
         PlatformDestination.memory -> memories(force = force)
         PlatformDestination.workItems -> load(ServerCapability.workItems, force, { HappyClawFixtures.workItems to emptyMap<String, Int>() }, { api -> val before = workRevisions.toMap(); api.workItems() to before }) { (items, before) ->
             val fetched = items.map { item -> if (before[item.id] != workRevisions[item.id]) state().platform.workDetails[item.id] ?: item else item }

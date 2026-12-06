@@ -3,6 +3,7 @@ package io.happyclaw.android
 import io.happyclaw.domain.*
 
 internal fun WebFeatureDescriptor.titleResource(): Int = when (id) {
+    "credentials" -> R.string.vault_title
     "chat" -> R.string.feature_chat
     "workspaces" -> R.string.feature_workspaces
     "agents" -> R.string.feature_agents
@@ -22,6 +23,7 @@ internal fun WebFeatureDescriptor.titleResource(): Int = when (id) {
     else -> R.string.platform
 }
 internal fun WebFeatureDescriptor.subtitleResource(): Int = when (id) {
+    "credentials" -> R.string.vault_subtitle
     "chat" -> R.string.feature_chat_subtitle
     "workspaces" -> R.string.feature_workspaces_subtitle
     "agents" -> R.string.feature_agents_subtitle
@@ -41,6 +43,7 @@ internal fun WebFeatureDescriptor.subtitleResource(): Int = when (id) {
     else -> R.string.platform
 }
 internal fun PlatformDestination.capability(): io.happyclaw.kit.ServerCapability? = when (this) {
+    PlatformDestination.credentials -> io.happyclaw.kit.ServerCapability.credentials
     PlatformDestination.memory -> io.happyclaw.kit.ServerCapability.memory
     PlatformDestination.workItems -> io.happyclaw.kit.ServerCapability.workItems
     PlatformDestination.skills -> io.happyclaw.kit.ServerCapability.skills
