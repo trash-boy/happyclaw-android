@@ -32,7 +32,16 @@ class AppViewModel(private val store: AppStore) : ViewModel() {
     fun signOut() { store.signOut() }
     fun selectTab(tab: AppTab) = store.selectTab(tab)
     fun selectSession(workspace: String, session: String) = store.selectSession(workspace, session)
-    fun refresh() { store.refresh() }
+    fun refresh() {
+        if (state.value.selectedTab == AppTab.platform && !state.value.offline) {
+            // Refresh workspace-dependent counts too, and resolve any previous shell refresh error.
+            store.refresh(AppTab.workspaces)
+            platforms.overview(true)
+            platforms.inbox(true)
+        }
+        else store.refresh()
+    }
+    fun reconnect() { store.reconnect(); refresh() }
     fun updateAppearance(value: AppearancePreferences) = store.updateAppearance(value)
     fun incomingURL(raw: String) = store.handleIncomingURL(raw)
     fun confirmPairing() { store.confirmPairing() }

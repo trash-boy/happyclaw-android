@@ -1,0 +1,70 @@
+package io.happyclaw.kit
+
+import org.intellij.markdown.MarkdownElementTypes as Elements
+import org.intellij.markdown.MarkdownTokenTypes as Tokens
+import org.intellij.markdown.ast.ASTNode
+import org.intellij.markdown.flavours.gfm.GFMFlavourDescriptor
+import org.intellij.markdown.flavours.gfm.GFMTokenTypes
+import org.intellij.markdown.html.entities.Entities
+import org.intellij.markdown.parser.MarkdownParser
+
+/** One-line session preview. Parse markup so literal punctuation and code survive unchanged. */
+fun plainTextPreview(markdown: String): String {
+    if (markdown.isBlank()) return ""
+    val root = MarkdownParser(GFMFlavourDescriptor()).buildMarkdownTreeFromString(markdown)
+    val plain = StringBuilder()
+    fun raw(node: ASTNode) = markdown.substring(node.startOffset, node.endOffset)
+    fun visit(node: ASTNode) {
+        when (node.type) {
+            Elements.LINK_DEFINITION, Elements.LINK_DESTINATION, Elements.LINK_TITLE,
+            Tokens.HTML_TAG, Tokens.ATX_HEADER, Tokens.SETEXT_1, Tokens.SETEXT_2,
+            Tokens.LIST_BULLET, Tokens.LIST_NUMBER, Tokens.BLOCK_QUOTE,
+            Tokens.HORIZONTAL_RULE, GFMTokenTypes.CHECK_BOX, GFMTokenTypes.TABLE_SEPARATOR -> return
+            Elements.INLINE_LINK, Elements.FULL_REFERENCE_LINK, Elements.SHORT_REFERENCE_LINK -> {
+                node.children.firstOrNull { it.type == Elements.LINK_TEXT || it.type == Elements.LINK_LABEL }?.let(::visit)
+                return
+            }
+            Elements.LINK_TEXT, Elements.LINK_LABEL -> {
+                node.children.filterNot { it.type == Tokens.LBRACKET || it.type == Tokens.RBRACKET }.forEach(::visit)
+                return
+            }
+            Elements.AUTOLINK -> { plain.append(decodePreviewText(raw(node).removePrefix("<").removeSuffix(">"))); return }
+            Elements.CODE_SPAN -> {
+                val source = raw(node)
+                val delimiterLength = source.takeWhile { it == '`' }.length
+                val code = source.drop(delimiterLength).dropLast(delimiterLength).replace('\n', ' ')
+                plain.append(if (code.startsWith(' ') && code.endsWith(' ') && code.isNotBlank()) code.drop(1).dropLast(1) else code)
+                return
+            }
+            Elements.CODE_FENCE -> {
+                node.children.filter { it.type == Tokens.CODE_FENCE_CONTENT || it.type == Tokens.EOL }.forEach { plain.append(raw(it)) }
+                plain.append(' ')
+                return
+            }
+            Elements.CODE_BLOCK -> { plain.append(raw(node)); plain.append(' '); return }
+            Tokens.EMPH -> if (node.parent?.type == Elements.EMPH || node.parent?.type == Elements.STRONG) return
+            GFMTokenTypes.TILDE -> if (node.parent?.type == org.intellij.markdown.flavours.gfm.GFMElementTypes.STRIKETHROUGH) return
+            Tokens.EXCLAMATION_MARK -> if (node.parent?.type == Elements.IMAGE) return
+        }
+        if (node.children.isEmpty()) plain.append(decodePreviewText(raw(node)))
+        else {
+            node.children.forEach(::visit)
+            if (node.type == Elements.PARAGRAPH || node.type == Elements.LIST_ITEM) plain.append(' ')
+        }
+    }
+    visit(root)
+    return plain.toString().replace(Regex("\\s+"), " ").trim()
+}
+
+private fun decodePreviewText(value: String): String {
+    val unescaped = value.replace(Regex("""\\(\p{Punct})"""), "$1")
+    return Regex("&(#(?:[xX][0-9a-fA-F]+|[0-9]+)|[a-zA-Z][a-zA-Z0-9]+);").replace(unescaped) { match ->
+        val entity = match.groupValues[1]
+        val codePoint = when {
+            entity.startsWith("#x", ignoreCase = true) -> entity.drop(2).toIntOrNull(16)
+            entity.startsWith('#') -> entity.drop(1).toIntOrNull()
+            else -> Entities.map[match.value]
+        }
+        if (codePoint != null && Character.isValidCodePoint(codePoint) && codePoint !in 0xD800..0xDFFF) String(Character.toChars(codePoint)) else match.value
+    }
+}

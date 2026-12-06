@@ -1,16 +1,23 @@
 package io.happyclaw.android
 
+import androidx.compose.animation.EnterTransition
+import androidx.compose.animation.ExitTransition
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.layout.*
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material.icons.automirrored.filled.List
 import androidx.compose.material3.*
+import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import androidx.navigation.NavDestination.Companion.hierarchy
+import androidx.navigation.NavDestination
 import androidx.navigation.NavGraph.Companion.findStartDestination
 import androidx.navigation.compose.*
 import androidx.navigation.navigation
@@ -30,6 +37,8 @@ private fun AppTab.icon(): ImageVector = when (this) {
     AppTab.automations -> Icons.Default.DateRange
     AppTab.platform -> Icons.Default.Settings
 }
+
+private fun NavDestination.isPlatform() = hierarchy.any { it.route == AppTab.platform.name }
 
 @Composable
 internal fun MainShell(model: AppViewModel, state: AppState, appearance: AppearancePreferences, scan: () -> Unit) {
@@ -61,7 +70,13 @@ internal fun MainShell(model: AppViewModel, state: AppState, appearance: Appeara
                     }
                 }
             }) { padding ->
-                NavHost(nav, startDestination = AppTab.chat.name, modifier = Modifier.padding(padding)) {
+                NavHost(nav, startDestination = AppTab.chat.name, modifier = Modifier.padding(padding),
+                    // Tab switches are immediate, including when leaving a platform detail page.
+                    enterTransition = { if (initialState.destination.isPlatform() && targetState.destination.isPlatform()) fadeIn(tween(120)) else EnterTransition.None },
+                    exitTransition = { if (initialState.destination.isPlatform() && targetState.destination.isPlatform()) fadeOut(tween(120)) else ExitTransition.None },
+                    popEnterTransition = { if (initialState.destination.isPlatform() && targetState.destination.isPlatform()) fadeIn(tween(120)) else EnterTransition.None },
+                    popExitTransition = { if (initialState.destination.isPlatform() && targetState.destination.isPlatform()) fadeOut(tween(120)) else ExitTransition.None },
+                ) {
                     AppTab.entries.forEach { item ->
                         navigation(startDestination = "${item.name}/home", route = item.name) {
                             composable("${item.name}/home") {
@@ -88,11 +103,22 @@ internal fun MainShell(model: AppViewModel, state: AppState, appearance: Appeara
 }
 
 @Composable
+@OptIn(ExperimentalMaterial3Api::class)
 private fun TabContent(tab: AppTab, state: AppState, model: AppViewModel, open: (String) -> Unit, selectSession: (String, String) -> Unit) {
-    if (tab == AppTab.platform) {
-        PlatformHub(state, model.platforms, open)
-    } else Column(Modifier.fillMaxSize()) {
-        Box(Modifier.weight(1f)) { WorkflowContent(tab, state, model, selectSession) }
-        if (!state.isDemo) TextButton(onClick = model::refresh) { Text(stringResource(R.string.retry)) }
+    Column(Modifier.fillMaxSize()) {
+        PullToRefreshBox(
+            isRefreshing = state.loadingTabs.isNotEmpty() || (tab == AppTab.platform && state.platform.busy.isNotEmpty()),
+            onRefresh = model::refresh,
+            modifier = Modifier.weight(1f).fillMaxWidth(),
+        ) {
+            if (tab == AppTab.platform) PlatformHub(state, model.platforms, open)
+            else WorkflowContent(tab, state, model, selectSession)
+        }
+        if (state.showConnectionRecovery) {
+            Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp), horizontalArrangement = Arrangement.SpaceBetween) {
+                Text(stringResource(if (state.wsConnected) R.string.request_failed else R.string.reconnecting))
+                TextButton(onClick = model::reconnect) { Text(stringResource(R.string.retry)) }
+            }
+        }
     }
 }

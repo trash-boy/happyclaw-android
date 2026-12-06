@@ -8,6 +8,7 @@ kotlin { jvmToolchain(17) }
 dependencies {
     api(libs.coroutines.core)
     api(libs.serialization.json)
+    implementation(libs.markdown.parser)
     testImplementation(libs.junit)
     testImplementation(libs.coroutines.test)
     api(libs.okhttp)

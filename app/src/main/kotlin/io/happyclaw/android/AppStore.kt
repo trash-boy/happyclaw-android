@@ -31,10 +31,14 @@ data class AppState(
     val data: StateSnapshot = StateSnapshot(),
     val offline: Boolean = false,
     val loadingTabs: Set<AppTab> = emptySet(),
+    val refreshFailed: Boolean = false,
     val platform: PlatformState = PlatformState(),
     val workflow: WorkflowState = WorkflowState(),
     val demoMessages: List<ChatMessage> = emptyList(),
 )
+
+internal val AppState.showConnectionRecovery: Boolean
+    get() = !isDemo && (!wsConnected || refreshFailed)
 
 /**
  * Application-owned state. Each identity has a cancellable lifetime, so replies from a retired
@@ -294,6 +298,10 @@ class AppStore(
         workflows.loadSession()
     }
 
+    fun reconnect() {
+        if (!state.value.isDemo && !state.value.wsConnected) socket?.reconnect()
+    }
+
     fun refresh(tab: AppTab = state.value.selectedTab): Job? {
         if (state.value.offline) return retrySavedSession()
         if (state.value.isDemo || state.value.connection != ConnectionState.connected) return null
@@ -319,11 +327,11 @@ class AppStore(
                         mutableState.update { old ->
                             val ws = result.workspaces.firstOrNull { it.jid == old.data.selectedWorkspaceJid } ?: result.workspaces.firstOrNull()
                             val sid = sessions[ws?.jid]?.firstOrNull { it.id == old.data.selectedSessionId } ?: sessions[ws?.jid]?.firstOrNull()
-                            old.copy(banner = sessionError?.let { errorMessage(it) }, data = old.data.copy(workspaces = result.workspaces, sessionsByWorkspace = sessions,
+                            old.copy(refreshFailed = sessionError != null, banner = sessionError?.let { errorMessage(it) }, data = old.data.copy(workspaces = result.workspaces, sessionsByWorkspace = sessions,
                                 selectedWorkspaceJid = ws?.jid, selectedSessionId = sid?.id))
                         }
                     }
-                    AppTab.agents -> { val items = client.agents(); ensureActive(); mutableState.update { it.copy(banner = null, data = it.data.copy(agents = items)) } }
+                    AppTab.agents -> { val items = client.agents(); ensureActive(); mutableState.update { it.copy(refreshFailed = false, banner = null, data = it.data.copy(agents = items)) } }
                     AppTab.automations -> {
                         try {
                             val items = client.automations()
@@ -337,7 +345,7 @@ class AppStore(
                         }
                         val work = client.workItems()
                         ensureActive()
-                        mutableState.update { it.copy(workflow = it.workflow.copy(workItems = work)) }
+                        mutableState.update { it.copy(refreshFailed = false, workflow = it.workflow.copy(workItems = work)) }
                     }
                     else -> Unit
                 }
@@ -347,12 +355,12 @@ class AppStore(
             catch (e: HappyClawApiError.UnsupportedEndpoint) {
                 ensureActive()
                 workflows.unsupported(e)
-                mutableState.update { it.copy(banner = null) }
+                mutableState.update { it.copy(refreshFailed = false, banner = null) }
             }
             catch (e: Exception) {
                 ensureActive()
                 if (e is HappyClawApiError.Unauthorized) expire(R.string.login_expired)
-                else mutableState.update { it.copy(banner = errorMessage(e)) }
+                else mutableState.update { it.copy(refreshFailed = true, banner = errorMessage(e)) }
             } finally { if (isActive) mutableState.update { it.copy(loadingTabs = it.loadingTabs - key) } }
         }.also { refreshJobs[key] = it }
     }

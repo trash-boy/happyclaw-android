@@ -23,6 +23,7 @@ class AppStoreTest {
     private var creates = 0
     private var sockets = 0
     private var socketCloses = 0
+    private var socketReconnects = 0
     private var socketError: Exception? = null
     private val socketEvents = MutableSharedFlow<Boolean>()
 
@@ -31,6 +32,7 @@ class AppStoreTest {
         socketFactory = { sockets++; object : AppSocket {
             override val events = flow { socketError?.let { throw it }; emitAll(socketEvents.map { if (it) HappyClawSocketEvent.Connected else HappyClawSocketEvent.Disconnected(null) }) }
             override fun close() { socketCloses++ }
+            override fun reconnect() { socketReconnects++ }
         } },
         scope = CoroutineScope(SupervisorJob() + StandardTestDispatcher(testScheduler)), autoRestore = autoRestore,
     ).also { stores += it }
@@ -209,6 +211,34 @@ class AppStoreTest {
         assertNull(credentials.value)
         assertEquals(1, socketCloses)
         assertTrue(store.state.value.data.workspaces.isEmpty())
+    }
+
+    @Test fun recoveryAppearsOnDisconnectOrRefreshFailureAndClearsAfterRecovery() = runTest {
+        val store = store()
+        store.signIn(saved.serverURL, "alice", "password"); advanceUntilIdle()
+        socketEvents.emit(true); advanceUntilIdle()
+        assertFalse(store.state.value.showConnectionRecovery)
+        store.reconnect()
+        assertEquals(0, socketReconnects)
+
+        socketEvents.emit(false); advanceUntilIdle()
+        assertTrue(store.state.value.showConnectionRecovery)
+        store.reconnect()
+        assertEquals(1, socketReconnects)
+        socketEvents.emit(true); advanceUntilIdle()
+        assertFalse(store.state.value.showConnectionRecovery)
+
+        service.agentsError = IOException("offline")
+        store.selectTab(AppTab.agents); advanceUntilIdle()
+        assertTrue(store.state.value.wsConnected)
+        assertTrue(store.state.value.refreshFailed)
+        assertTrue(store.state.value.showConnectionRecovery)
+        store.dismissBanner()
+        assertTrue(store.state.value.showConnectionRecovery)
+        service.agentsError = null
+        store.refresh(); advanceUntilIdle()
+        assertFalse(store.state.value.refreshFailed)
+        assertFalse(store.state.value.showConnectionRecovery)
     }
 
     @Test fun socketUnauthorizedExpiresSessionWithoutWaitingForHttpRefresh() = runTest {

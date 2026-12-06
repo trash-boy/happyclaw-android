@@ -20,6 +20,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import io.happyclaw.kit.*
@@ -122,19 +123,22 @@ private fun ColumnScope.ChatScreen(state: AppState, store: WorkflowStore, select
             items(chat.followUps, key = { it.id }) { item -> FollowUpRow(item, store, item.id.let { "follow:$it" in state.workflow.busy }) }
         }
     }
-    if (pickError) Text(stringResource(R.string.image_failed), color = MaterialTheme.colorScheme.error)
-    Autocomplete(chat.draft, state) { store.draft(it) }
-    Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState())) {
-        chat.images.forEach { image -> TextButton(onClick = { store.removeImage(image.id) }) { Text(stringResource(R.string.remove_image)) } }
-    }
-    OutlinedTextField(chat.draft, store::draft, Modifier.fillMaxWidth().heightIn(max = 160.dp), label = { Text(stringResource(R.string.composer_hint)) }, maxLines = 5)
-    Row(Modifier.fillMaxWidth().imePadding(), horizontalArrangement = Arrangement.SpaceBetween) {
-        TextButton(onClick = { imageTarget = Triple(key, store, store.generation); photoPicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)) }, enabled = key != null && chat.images.size < 10) { Text(stringResource(R.string.attach_image)) }
-        if (chat.streaming) {
-            if (ServerCapability.followUps !in state.workflow.unsupported) TextButton(onClick = { store.mode(if (chat.mode == FollowUpMode.queue) FollowUpMode.steer else FollowUpMode.queue) }) { Text(stringResource(if (chat.mode == FollowUpMode.queue) R.string.queue else R.string.steer)) }
-            TextButton(onClick = { store.stop() }) { Text(stringResource(R.string.stop)) }
+    // Insets belong to the entire composer so its action row is measured above the IME.
+    Column(Modifier.fillMaxWidth().imePadding()) {
+        if (pickError) Text(stringResource(R.string.image_failed), color = MaterialTheme.colorScheme.error)
+        Autocomplete(chat.draft, state) { store.draft(it) }
+        Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState())) {
+            chat.images.forEach { image -> TextButton(onClick = { store.removeImage(image.id) }) { Text(stringResource(R.string.remove_image)) } }
         }
-        Button(onClick = { store.send() }, enabled = (!chat.sending || state.isDemo && chat.streaming) && !state.offline && (chat.draft.isNotBlank() || chat.images.isNotEmpty())) { Text(stringResource(R.string.send)) }
+        OutlinedTextField(chat.draft, store::draft, Modifier.fillMaxWidth().heightIn(max = 160.dp), label = { Text(stringResource(R.string.composer_hint)) }, maxLines = 5)
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+            TextButton(onClick = { imageTarget = Triple(key, store, store.generation); photoPicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)) }, enabled = key != null && chat.images.size < 10) { Text(stringResource(R.string.attach_image)) }
+            if (chat.streaming) {
+                if (ServerCapability.followUps !in state.workflow.unsupported) TextButton(onClick = { store.mode(if (chat.mode == FollowUpMode.queue) FollowUpMode.steer else FollowUpMode.queue) }) { Text(stringResource(if (chat.mode == FollowUpMode.queue) R.string.queue else R.string.steer)) }
+                TextButton(onClick = { store.stop() }) { Text(stringResource(R.string.stop)) }
+            }
+            Button(onClick = { store.send() }, enabled = (!chat.sending || state.isDemo && chat.streaming) && !state.offline && (chat.draft.isNotBlank() || chat.images.isNotEmpty())) { Text(stringResource(R.string.send)) }
+        }
     }
     state.workflow.original?.let { bytes ->
         Dialog(onDismissRequest = store::dismissOriginal) {
@@ -307,10 +311,13 @@ private fun WorkspacesScreen(state: AppState, store: WorkflowStore, select: (Str
                 }
             }
             items(state.data.sessionsByWorkspace[ws.jid].orEmpty().filter { ws.name.contains(search, true) || it.name.contains(search, true) }, key = { "${ws.jid}:${it.id}" }) { sid ->
-                Row(Modifier.fillMaxWidth()) {
-                    TextButton(onClick = { select(ws.jid, sid.id) }, Modifier.weight(1f)) { Column { Text(sid.name.ifBlank { stringResource(R.string.new_session) }); sid.lastMessagePreview?.let { Text(it, maxLines = 1, style = MaterialTheme.typography.bodySmall) } } }
-                    TextButton(onClick = { store.pin(ws.jid, sid) }) { Text(stringResource(if (sid.isPinned) R.string.unpin else R.string.pin)) }
-                }
+                val preview = remember(sid.lastMessagePreview) { plainTextPreview(sid.lastMessagePreview.orEmpty()) }
+                ListItem(
+                    modifier = Modifier.fillMaxWidth().clickable { select(ws.jid, sid.id) },
+                    headlineContent = { Text(sid.name.ifBlank { stringResource(R.string.new_session) }, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                    supportingContent = { if (preview.isNotBlank()) Text(preview, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                    trailingContent = { TextButton(onClick = { store.pin(ws.jid, sid) }) { Text(stringResource(if (sid.isPinned) R.string.unpin else R.string.pin)) } },
+                )
             }
         }
     }
@@ -402,7 +409,15 @@ private fun AutomationsScreen(state: AppState, store: WorkflowStore) {
         } else {
             items(state.data.automations.filter { it.name.contains(search, true) || it.prompt.orEmpty().contains(search, true) }, key = { it.id }) { item -> Card(Modifier.fillMaxWidth()) { Column(Modifier.padding(12.dp)) {
                 Row { Text(item.name, Modifier.weight(1f), style = MaterialTheme.typography.titleMedium); Switch(item.isActive, { store.toggle(item) }, enabled = "automation:${item.id}" !in state.workflow.busy) }
-                Text(item.prompt.orEmpty(), maxLines = 3); Text(scheduleSummary(item.schedule)); Text(item.nextRunAt.orEmpty())
+                var expanded by rememberSaveable(item.id, item.prompt) { mutableStateOf(false) }
+                var canExpand by remember(item.prompt) { mutableStateOf(false) }
+                Text(item.prompt.orEmpty(), maxLines = if (expanded) Int.MAX_VALUE else 3,
+                    overflow = TextOverflow.Ellipsis, onTextLayout = { if (!expanded) canExpand = it.hasVisualOverflow })
+                if (expanded || canExpand) TextButton(onClick = { expanded = !expanded }) { Text(stringResource(if (expanded) R.string.collapse_prompt else R.string.expand_prompt)) }
+                Text(stringResource(R.string.automation_schedule, scheduleSummary(item.schedule)), style = MaterialTheme.typography.bodySmall)
+                item.nextRunAt?.takeIf { it.isNotBlank() }?.let { next ->
+                    Text(stringResource(R.string.automation_next_run, localAutomationTime(next)), style = MaterialTheme.typography.bodySmall)
+                }
                 if (item.silentWhenIdle) Text(stringResource(R.string.silent_mode))
                 Row {
                     TextButton(onClick = { store.run(item) }, enabled = "automation:${item.id}" !in state.workflow.busy) { Text(stringResource(R.string.run_now)) }
@@ -462,22 +477,21 @@ private fun workflowStatus(status: String): String = when (status) {
 
 @Composable
 private fun localizedPhase(value: String): String = when {
-    value == "压缩上下文中" -> stringResource(R.string.phase_compacting)
-    value == "思考中" -> stringResource(R.string.phase_thinking)
-    value == "回复中" -> stringResource(R.string.phase_reply)
-    value == "等待模型响应" -> stringResource(R.string.phase_awaiting)
-    value == "调用工具中" -> stringResource(R.string.phase_tool)
     value.startsWith("使用技能 ") -> stringResource(R.string.phase_skill, value.removePrefix("使用技能 "))
     value.startsWith("调用 ") -> stringResource(R.string.phase_call, value.removePrefix("调用 "))
-    else -> value
+    else -> stringResource(phaseLabelResource(value))
 }
 @Composable
 private fun scheduleSummary(schedule: AutomationSchedule?): String = when (schedule?.kind) {
-    "cron" -> schedule.cronExpr ?: stringResource(R.string.schedule_cron)
+    "cron" -> schedule.cronExpr?.let { stringResource(R.string.schedule_cron_expression, it) } ?: stringResource(R.string.schedule_cron)
     "interval" -> schedule.intervalMs?.let { stringResource(R.string.schedule_interval, maxOf(1, it / 60000)) } ?: stringResource(R.string.schedule_interval_default)
-    "once" -> schedule.runAt ?: stringResource(R.string.schedule_once)
+    "once" -> schedule.runAt?.let { localAutomationTime(it) } ?: stringResource(R.string.schedule_once)
     else -> stringResource(R.string.schedule_manual)
 }
+
+@Composable
+private fun localAutomationTime(value: String): String = formatAutomationTime(value, stringResource(R.string.automation_time_pattern))
+    ?: stringResource(R.string.automation_time_unknown)
 
 @Composable
 private fun localizedModelLabel(value: String): String = when (value) {
