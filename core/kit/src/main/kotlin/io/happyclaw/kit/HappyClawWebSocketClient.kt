@@ -239,6 +239,10 @@ class HappyClawWebSocketClient(
                 return if (msgJid.contains("#agent:")) msgJid else jid.ifEmpty { msgJid }
             }
             return when (type) {
+                "runner_state" -> if (jid.isNotEmpty() && json.str("state") in listOf("idle", "running")) HappyClawSocketEvent.RunnerState(jid, json.required("state")) else null
+                "work_item_updated" -> HappyClawSocketEvent.WorkItemUpdated(decodeWorkItem(json.getValue("item").jsonObject))
+                "automation_changed" -> HappyClawSocketEvent.AutomationChanged(json.required("automationId"), json.bool("deleted") ?: false)
+                "automation_run_updated" -> HappyClawSocketEvent.AutomationRunUpdated(json.required("automationId"), HappyClawJson.decodeFromJsonElement<AutomationRunRecord>(json.getValue("run")))
                 "ws_resume_ack" ->
                     HappyClawSocketEvent.Resumed(
                         json.int("replayed") ?: 0,

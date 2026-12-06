@@ -65,11 +65,17 @@ internal fun MainShell(model: AppViewModel, state: AppState, appearance: Appeara
                     AppTab.entries.forEach { item ->
                         navigation(startDestination = "${item.name}/home", route = item.name) {
                             composable("${item.name}/home") {
-                                TabContent(item, state, model, { nav.navigate("appearance") }, { nav.navigate("settings") }) { ws, sid ->
+                                TabContent(item, state, model, { route -> nav.navigate(when (route) { "appearance", "settings" -> route; else -> "platform/detail/$route" }) }) { ws, sid ->
                                     model.selectSession(ws, sid); navigate(AppTab.chat)
                                 }
                             }
                             if (item == AppTab.platform) {
+                                composable("platform/detail/{destination}") { target ->
+                                    val route = target.arguments?.getString("destination")
+                                    PlatformPage(PlatformDestination.entries.firstOrNull { it.name == route }, route == "inbox", state, model.platforms, { nav.popBackStack() }) { ws, sid ->
+                                        model.selectSession(ws, sid); navigate(AppTab.chat)
+                                    }
+                                }
                                 composable("appearance") { AppearanceScreen(appearance, model::updateAppearance, { nav.popBackStack() }) }
                                 composable("settings") { AccountScreen(state, model::signOut, scan, { nav.popBackStack() }) }
                             }
@@ -82,13 +88,9 @@ internal fun MainShell(model: AppViewModel, state: AppState, appearance: Appeara
 }
 
 @Composable
-private fun TabContent(tab: AppTab, state: AppState, model: AppViewModel, appearance: () -> Unit, settings: () -> Unit, selectSession: (String, String) -> Unit) {
+private fun TabContent(tab: AppTab, state: AppState, model: AppViewModel, open: (String) -> Unit, selectSession: (String, String) -> Unit) {
     if (tab == AppTab.platform) {
-        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-            Text(stringResource(tab.label()), style = MaterialTheme.typography.headlineLarge)
-            Button(onClick = appearance) { Text(stringResource(R.string.appearance)) }
-            OutlinedButton(onClick = settings) { Text(stringResource(R.string.settings)) }
-        }
+        PlatformHub(state, model.platforms, open)
     } else Column(Modifier.fillMaxSize()) {
         Box(Modifier.weight(1f)) { WorkflowContent(tab, state, model, selectSession) }
         if (!state.isDemo) TextButton(onClick = model::refresh) { Text(stringResource(R.string.retry)) }

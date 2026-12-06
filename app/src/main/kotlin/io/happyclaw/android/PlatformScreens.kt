@@ -1,0 +1,359 @@
+package io.happyclaw.android
+
+import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.*
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.unit.dp
+import io.happyclaw.domain.*
+import io.happyclaw.kit.*
+
+@Composable
+internal fun PlatformHub(state: AppState, store: PlatformStore, open: (String) -> Unit) {
+    var query by rememberSaveable { mutableStateOf("") }
+    LaunchedEffect(state.data.selectedWorkspaceJid) { store.overview(); store.inbox() }
+    LazyColumn(Modifier.fillMaxSize().padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        item { Text(stringResource(R.string.platform_hub), style = MaterialTheme.typography.headlineLarge) }
+        item { OutlinedTextField(query, { query = it }, label = { Text(stringResource(R.string.platform_search)) }, modifier = Modifier.fillMaxWidth()) }
+        item { TextButton(onClick = { store.overview(true); store.inbox(true) }) { Text(stringResource(R.string.platform_refresh)) } }
+        item { OutlinedCard(onClick = { open("inbox") }, Modifier.fillMaxWidth()) { Text(stringResource(R.string.platform_inbox) + " · " + state.inboxItems().count { it.kind != InboxKind.running }, Modifier.padding(16.dp)) } }
+        if (query.isBlank()) item { OutlinedCard(onClick = { open(PlatformDestination.settings.name) }, Modifier.fillMaxWidth()) { Column(Modifier.padding(16.dp)) {
+            Text(state.currentUser?.displayName ?: state.currentUser?.username.orEmpty(), style = MaterialTheme.typography.titleMedium)
+            Text(if (state.isDemo) stringResource(R.string.demo_mode) else state.serverURL)
+        } } }
+        FeatureCategory.entries.filter { it != FeatureCategory.coreWorkflow }.forEach { category ->
+            val entries = FeatureRegistry.features(category).filter { it.platformDestination != PlatformDestination.voiceInput && (query.isBlank() || it.title.contains(query, true) || it.subtitle.contains(query, true) || it.webRoute.contains(query, true)) }
+            if (entries.isNotEmpty()) item(key = "category:${category.name}") { Text(stringResource(when (category) {
+                FeatureCategory.knowledgeAndTasks -> R.string.platform_category_knowledge
+                FeatureCategory.capabilities -> R.string.platform_category_capabilities
+                FeatureCategory.observability -> R.string.platform_category_observability
+                else -> R.string.platform_category_personalization
+            }), style = MaterialTheme.typography.titleMedium) }
+            items(entries, key = { it.id }) { descriptor -> OutlinedCard(onClick = { open(descriptor.platformDestination!!.name) }, Modifier.fillMaxWidth()) {
+                Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Row { Text(stringResource(descriptor.titleResource()), Modifier.weight(1f), style = MaterialTheme.typography.titleMedium); Text(platformBadge(descriptor.platformDestination!!, state)) }
+                    Text(stringResource(descriptor.subtitleResource()), style = MaterialTheme.typography.bodySmall)
+                    if (descriptor.platformDestination!!.capability() in state.workflow.unsupported) Text(stringResource(R.string.server_unsupported))
+                }
+            } }
+        }
+        items(state.platform.errors.keys.sorted(), key = { "error:$it" }) { key -> Text(state.platform.errors.getValue(key).text(), color = MaterialTheme.colorScheme.error) }
+    }
+}
+
+@Composable
+private fun platformBadge(destination: PlatformDestination, state: AppState): String {
+    if (destination.capability()?.let { it !in state.platform.loaded } == true) return stringResource(R.string.platform_unchecked)
+    return when (destination) {
+        PlatformDestination.memory -> if (state.platform.memoryWorkspace == state.data.selectedWorkspaceJid) state.platform.memories.size.toString() else stringResource(R.string.platform_unchecked)
+        PlatformDestination.workItems -> state.workflow.workItems.size.toString()
+        PlatformDestination.skills -> stringResource(R.string.platform_ratio, state.workflow.skills.count { it.enabled }, state.workflow.skills.size)
+        PlatformDestination.mcpServers -> state.platform.mcp.count { it.enabled }.toString()
+        PlatformDestination.plugins -> state.platform.plugins.size.toString()
+        PlatformDestination.channels -> state.platform.channels.count { it.enabled }.toString()
+        PlatformDestination.webParityRegistry -> stringResource(R.string.platform_count, FeatureRegistry.allFeatures.size)
+        else -> ""
+    }
+}
+
+@Composable
+internal fun PlatformPage(destination: PlatformDestination?, inbox: Boolean, state: AppState, store: PlatformStore, back: () -> Unit, selectSession: (String, String) -> Unit) {
+    var query by rememberSaveable { mutableStateOf("") }
+    var detail by rememberSaveable { mutableStateOf<String?>(null) }
+    var automationDetail by rememberSaveable { mutableStateOf<String?>(null) }
+    var adding by rememberSaveable { mutableStateOf(false) }
+    var selectedKind by rememberSaveable { mutableStateOf<String?>(null) }
+    var forget by rememberSaveable { mutableStateOf<String?>(null) }
+    val ws = state.data.selectedWorkspaceJid
+    LaunchedEffect(destination, ws) { destination?.let { store.load(it) }; if (inbox) store.inbox() }
+    var detailWorkspace by rememberSaveable { mutableStateOf(ws) }
+    LaunchedEffect(ws) { if (detailWorkspace != ws) { detail = null; adding = false; forget = null; detailWorkspace = ws } }
+    if (automationDetail != null) {
+        AutomationRunsPage(automationDetail!!, state, store, { automationDetail = null }, selectSession)
+        BackHandler { automationDetail = null }
+        return
+    }
+    val goBack = { if (detail != null) detail = null else back() }
+    BackHandler(detail != null) { detail = null }
+    if (detail != null && destination == PlatformDestination.memory) {
+        val item = state.platform.memories.firstOrNull { it.id == detail } ?: WorkspaceMemoryItem(detail!!, MemoryKind.fact, "", "")
+        MemoryDetail(item, ws, state, store, goBack)
+        return
+    }
+    if (detail != null) {
+        val item = state.platform.workDetails[detail] ?: state.workflow.workItems.firstOrNull { it.id == detail } ?: WorkItem(detail!!, stringResource(R.string.platform_work_detail), "open")
+        WorkDetail(item, state, store, goBack, selectSession)
+        return
+    }
+    val cap = destination?.capability()
+    Column(Modifier.fillMaxSize().padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Row { TextButton(onClick = back) { Text(stringResource(R.string.back)) }; Spacer(Modifier.weight(1f)); TextButton(onClick = { if (inbox) store.inbox(true) else destination?.let { store.load(it, true) } }) { Text(stringResource(R.string.platform_refresh)) } }
+        Text(stringResource(if (inbox) R.string.platform_inbox else FeatureRegistry.descriptor(destination!!)!!.titleResource()), style = MaterialTheme.typography.headlineMedium)
+        DomainMessages(state, cap?.name ?: "workItems", "inbox")
+        if (cap in state.workflow.unsupported) { Text(stringResource(R.string.server_unsupported)); if (destination != PlatformDestination.monitor && destination != PlatformDestination.usage) return@Column }
+        if (cap?.name in state.platform.busy || "memory" in state.platform.busy) LinearProgressIndicator(Modifier.fillMaxWidth())
+        when (destination) {
+            PlatformDestination.usage -> UsagePage(state)
+            PlatformDestination.monitor -> MonitorPage(state)
+            PlatformDestination.webParityRegistry -> ParityPage()
+            else -> {
+                OutlinedTextField(query, { query = it }, label = { Text(stringResource(if (destination == PlatformDestination.memory) R.string.memory_search else R.string.platform_search_items)) }, modifier = Modifier.fillMaxWidth())
+                if (destination == PlatformDestination.memory) {
+                    if (ws == null) { Text(stringResource(R.string.memory_no_workspace)); return@Column }
+                    Row(Modifier.horizontalScroll(rememberScrollState())) {
+                        TextButton(onClick = { store.memories(query) }) { Text(stringResource(R.string.platform_search_go)) }
+                        TextButton(onClick = { adding = true }) { Text(stringResource(R.string.memory_add)) }
+                    }
+                    ChoicePicker(stringResource(R.string.memory_kind), selectedKind, listOf(null) + MemoryKind.entries.map { it.name }, { name -> stringResource(name?.let { MemoryKind.valueOf(it).label() } ?: R.string.memory_all) }) { selectedKind = it }
+                    DomainMessages(state, "memory", "memoryAction")
+                    if (ServerCapability.memoryActions in state.workflow.unsupported) Text(stringResource(R.string.server_unsupported))
+                }
+                LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    when (destination) {
+                        PlatformDestination.memory -> {
+                            val values = state.platform.memories.filter { (selectedKind == null || it.kind.name == selectedKind) && (it.title.contains(query, true) || it.content.contains(query, true)) }
+                            if (values.isEmpty()) item { Text(stringResource(R.string.platform_empty)) }
+                            items(values, key = { it.id }) { item -> OutlinedCard(onClick = { detail = item.id }, Modifier.fillMaxWidth()) { Column(Modifier.padding(12.dp)) {
+                                Text(stringResource(item.kind.label()), style = MaterialTheme.typography.labelMedium); Text(item.title, style = MaterialTheme.typography.titleMedium); Text(item.content, maxLines = 4)
+                                TextButton(onClick = { forget = item.id }) { Text(stringResource(R.string.memory_forget)) }
+                            } } }
+                        }
+                        PlatformDestination.skills -> {
+                            val values = state.workflow.skills.filter { it.name.contains(query, true) || it.description.orEmpty().contains(query, true) }
+                            if (values.isEmpty()) item { Text(stringResource(R.string.platform_empty)) }
+                            if (ServerCapability.skillToggle in state.workflow.unsupported) item { Text(stringResource(R.string.server_unsupported)) }
+                            items(values, key = { it.id }) { item -> ToggleCard(item.name, listOfNotNull(item.source, item.description).joinToString("\n"), item.enabled, "skill:${item.id}" !in state.platform.busy && ServerCapability.skillToggle !in state.workflow.unsupported, { store.toggle(item) }); DomainMessages(state, "skill:${item.id}") }
+                        }
+                        PlatformDestination.mcpServers -> {
+                            val values = state.platform.mcp.filter { it.name.contains(query, true) }
+                            if (values.isEmpty()) item { Text(stringResource(R.string.platform_empty)) }
+                            if (ServerCapability.mcpToggle in state.workflow.unsupported) item { Text(stringResource(R.string.server_unsupported)) }
+                            items(values, key = { it.id }) { item -> ToggleCard(item.name, listOfNotNull(item.transport, item.status, item.toolCount?.let { stringResource(R.string.platform_tools, it) }).joinToString(" · "), item.enabled, "mcp:${item.id}" !in state.platform.busy && ServerCapability.mcpToggle !in state.workflow.unsupported, { store.toggle(item) }); DomainMessages(state, "mcp:${item.id}") }
+                        }
+                        PlatformDestination.plugins -> {
+                            val values = state.platform.plugins.filter { it.name.contains(query, true) || it.description.orEmpty().contains(query, true) }
+                            if (values.isEmpty()) item { Text(stringResource(R.string.platform_empty)) }
+                            items(values, key = { it.id }) { item -> ToggleCard(item.name, listOfNotNull(item.marketplace, item.description).joinToString("\n"), item.enabled, "plugin:${item.id}" !in state.platform.busy && ServerCapability.pluginToggle !in state.workflow.unsupported, { store.toggle(item) }); DomainMessages(state, "plugin:${item.id}") }
+                            if (ServerCapability.pluginToggle in state.workflow.unsupported) item { Text(stringResource(R.string.server_unsupported)) }
+                        }
+                        PlatformDestination.channels -> {
+                            val values = state.platform.channels.filter { it.name.contains(query, true) || it.provider.contains(query, true) }
+                            if (values.isEmpty()) item { Text(stringResource(R.string.platform_empty)) }
+                            items(values, key = { it.id }) { item -> InfoCard(item.name, stringResource(R.string.platform_channel, item.provider, item.status, item.pairedCount) + "\n" + stringResource(if (item.enabled) R.string.platform_enabled else R.string.platform_disabled)) }
+                        }
+                        else -> {
+                            if (inbox) {
+                                val pending = state.inboxItems().filter { it.title.orEmpty().contains(query, true) || it.subtitle.contains(query, true) }
+                                if (pending.isEmpty()) item { Text(stringResource(R.string.platform_empty)) }
+                                items(pending, key = { it.id }) { pendingItem -> OutlinedCard(onClick = {
+                                    when (pendingItem.target) {
+                                        InboxTarget.session -> SessionAddress.split(pendingItem.key).let { (ws, sid) -> if (sid != null) selectSession(ws, sid) }
+                                        InboxTarget.workItem -> { state.workflow.workItems.firstOrNull { it.id == pendingItem.key }?.let { store.workItem(it) }; detail = pendingItem.key }
+                                        InboxTarget.automation -> automationDetail = pendingItem.key
+                                    }
+                                }, Modifier.fillMaxWidth()) { Column(Modifier.padding(12.dp)) { Text(pendingItem.title ?: stringResource(R.string.platform_pending_running), style = MaterialTheme.typography.titleMedium); Text(pendingItem.subtitle) } } }
+                            } else {
+                            val values = state.workflow.workItems.filter { (!inbox || !it.isEnded) && (it.title.contains(query, true) || it.summary.orEmpty().contains(query, true) || it.workspaceName.orEmpty().contains(query, true)) }
+                            if (values.isEmpty()) item { Text(stringResource(R.string.platform_empty)) }
+                            items(values, key = { it.id }) { item -> OutlinedCard(onClick = { store.workItem(item); detail = item.id }, Modifier.fillMaxWidth()) { Column(Modifier.padding(12.dp)) { Text(item.title, style = MaterialTheme.typography.titleMedium); Text(workStage(item)); Text(item.attention ?: item.summary.orEmpty()); Text(item.workspaceName.orEmpty()) } } }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if (adding && ws != null) MemoryEditor(null, ws, state, store) { adding = false }
+    forget?.let { id -> ConfirmAction(R.string.memory_forget_confirm, R.string.memory_forget_message, { forget = null }) {
+        state.platform.memories.firstOrNull { it.id == id }?.let { item -> ws?.let { store.forget(item, it) } }; forget = null
+    } }
+}
+
+@Composable
+private fun DomainMessages(state: AppState, vararg keys: String) { keys.distinct().forEach { key -> state.platform.errors[key]?.let { Text(it.text(), color = MaterialTheme.colorScheme.error) } } }
+@Composable
+private fun InfoCard(title: String, text: String) { OutlinedCard(Modifier.fillMaxWidth()) { Column(Modifier.padding(12.dp)) { Text(title, style = MaterialTheme.typography.titleMedium); Text(text) } } }
+@Composable
+private fun ToggleCard(title: String, text: String, checked: Boolean, enabled: Boolean, toggle: () -> Unit) {
+    OutlinedCard(Modifier.fillMaxWidth()) { Row(Modifier.padding(12.dp)) { Column(Modifier.weight(1f)) { Text(title, style = MaterialTheme.typography.titleMedium); Text(text, style = MaterialTheme.typography.bodySmall) }; Switch(checked, { toggle() }, enabled = enabled) } }
+}
+@Composable
+private fun ConfirmAction(title: Int, message: Int, dismiss: () -> Unit, confirm: () -> Unit) {
+    AlertDialog(onDismissRequest = dismiss, title = { Text(stringResource(title)) }, text = { Text(stringResource(message)) }, confirmButton = { TextButton(onClick = confirm) { Text(stringResource(R.string.confirm)) } }, dismissButton = { TextButton(onClick = dismiss) { Text(stringResource(R.string.cancel)) } })
+}
+internal fun MemoryKind.label() = when (this) { MemoryKind.fact -> R.string.memory_fact; MemoryKind.decision -> R.string.memory_decision; MemoryKind.lesson -> R.string.memory_lesson; MemoryKind.openLoop -> R.string.memory_open_loop }
+@Composable
+private fun workStage(item: WorkItem) = stringResource(when (item.stage ?: item.status) { "approval", "waiting_human" -> R.string.platform_stage_approval; "answer" -> R.string.platform_stage_answer; "blocked" -> R.string.platform_stage_blocked; "failed" -> R.string.platform_stage_failed; "working", "running" -> R.string.platform_stage_working; "idle" -> R.string.platform_stage_idle; "ended", "completed" -> R.string.platform_stage_ended; else -> R.string.platform_stage_idle })
+
+@Composable
+private fun MemoryEditor(item: WorkspaceMemoryItem?, ws: String, state: AppState, store: PlatformStore, dismiss: () -> Unit) {
+    var title by rememberSaveable(item?.id) { mutableStateOf(item?.title.orEmpty()) }
+    var content by rememberSaveable(item?.id) { mutableStateOf(item?.content.orEmpty()) }
+    var kind by rememberSaveable(item?.id) { mutableStateOf(item?.kind?.name ?: MemoryKind.fact.name) }
+    val expectedRevision by rememberSaveable(item?.id) { mutableIntStateOf(item?.revision ?: 0) }
+    var completion by rememberSaveable { mutableStateOf<Long?>(null) }
+    val busy = "memoryAction" in state.platform.busy
+    LaunchedEffect(state.platform.completed["memoryAction"]) {
+        if (completion?.let { (state.platform.completed["memoryAction"] ?: 0) > it } == true) dismiss()
+    }
+    androidx.compose.ui.window.Dialog(onDismissRequest = { if (!busy) dismiss() }) {
+        Surface(shape = MaterialTheme.shapes.large) { Column(Modifier.padding(16.dp).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text(stringResource(if (item == null) R.string.memory_add else R.string.memory_edit), style = MaterialTheme.typography.titleLarge)
+            DomainMessages(state, "memoryAction")
+            if (ServerCapability.memoryActions in state.workflow.unsupported) Text(stringResource(R.string.server_unsupported))
+            if (item == null) ChoicePicker(stringResource(R.string.memory_kind), kind, MemoryKind.entries.map { it.name }, { stringResource(MemoryKind.valueOf(it).label()) }) { kind = it }
+            OutlinedTextField(title, { title = it }, label = { Text(stringResource(R.string.memory_title)) }, enabled = !busy)
+            OutlinedTextField(content, { content = it }, label = { Text(stringResource(R.string.memory_content)) }, minLines = 5, maxLines = 10, enabled = !busy)
+            Row {
+                TextButton(onClick = dismiss, enabled = !busy) { Text(stringResource(R.string.cancel)) }
+                TextButton(onClick = { completion = state.platform.completed["memoryAction"] ?: 0; store.saveMemory(ws, item?.copy(revision = expectedRevision), MemoryKind.valueOf(kind), title, content) }, enabled = !busy && ServerCapability.memoryActions !in state.workflow.unsupported && title.isNotBlank() && content.isNotBlank()) { Text(stringResource(R.string.platform_save)) }
+            }
+        } }
+    }
+}
+
+@Composable
+private fun MemoryDetail(original: WorkspaceMemoryItem, ws: String?, state: AppState, store: PlatformStore, back: () -> Unit) {
+    val item = state.platform.memories.firstOrNull { it.id == original.id } ?: original
+    var editing by rememberSaveable(item.id) { mutableStateOf(false) }
+    LaunchedEffect(item.id, ws) { ws?.let { store.memoryDetails(item, it); store.versions(item, it) } }
+    val page = state.platform.versions[item.id]
+    LazyColumn(Modifier.fillMaxSize().padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        item { TextButton(onClick = back) { Text(stringResource(R.string.back)) }; Text(stringResource(R.string.memory_detail), style = MaterialTheme.typography.headlineMedium) }
+        item { DomainMessages(state, "memoryDetail:${item.id}", "versions:${item.id}", "memoryAction") }
+        if (ServerCapability.memoryDetails in state.workflow.unsupported) item { Text(stringResource(R.string.server_unsupported)) }
+        item { Text(stringResource(R.string.memory_revision, item.revision, item.title), style = MaterialTheme.typography.titleMedium); SelectionContainer { Text(item.content) } }
+        item { TextButton(onClick = { editing = true }, enabled = item.id in state.platform.readyMemories && "memoryAction" !in state.platform.busy) { Text(stringResource(R.string.memory_edit)) } }
+        item { TextButton(onClick = { ws?.let { store.memoryDetails(item, it); store.versions(item, it) } }) { Text(stringResource(R.string.memory_reload)) } }
+        item { Text(stringResource(R.string.memory_versions), style = MaterialTheme.typography.titleLarge) }
+        if (ServerCapability.memoryVersions in state.workflow.unsupported) item { Text(stringResource(R.string.server_unsupported)) }
+        items(page?.versions.orEmpty(), key = { it.revision }) { version -> InfoCard(stringResource(R.string.memory_revision, version.revision, version.title), version.content) }
+        if (page?.versions.isNullOrEmpty()) item { Text(stringResource(R.string.platform_no_versions)) }
+        if (page?.nextCursor != null) item { TextButton(onClick = { ws?.let { store.versions(item, it, page.nextCursor) } }, enabled = "versions:${item.id}" !in state.platform.busy) { Text(stringResource(R.string.memory_older)) } }
+    }
+    if (editing && ws != null) MemoryEditor(item, ws, state, store) { editing = false; store.versions(item, ws) }
+}
+
+@Composable
+private fun WorkDetail(original: WorkItem, state: AppState, store: PlatformStore, back: () -> Unit, selectSession: (String, String) -> Unit) {
+    val item = state.platform.workDetails[original.id] ?: state.workflow.workItems.firstOrNull { it.id == original.id } ?: original
+    var action by rememberSaveable(item.id) { mutableStateOf<Boolean?>(null) }
+    LaunchedEffect(item.id) { store.workItem(item) }
+    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        TextButton(onClick = back) { Text(stringResource(R.string.back)) }
+        Text(item.title, style = MaterialTheme.typography.headlineMedium)
+        DomainMessages(state, "workItem:${item.id}")
+        if (ServerCapability.workItemDetails in state.workflow.unsupported) Text(stringResource(R.string.server_unsupported))
+        Text(workStage(item)); item.workspaceName?.let { Text(it) }
+        item.attention?.let { InfoCard(stringResource(R.string.platform_work_question), it) }
+        InfoCard(stringResource(R.string.platform_work_summary), item.summary ?: stringResource(R.string.platform_work_no_summary))
+        if (item.workspaceJid != null && item.agentId != null) TextButton(onClick = { selectSession(checkNotNull(item.workspaceJid), checkNotNull(item.agentId)) }) { Text(stringResource(R.string.platform_work_open)) }
+        if (ServerCapability.workItemActions in state.workflow.unsupported) Text(stringResource(R.string.server_unsupported))
+        else if (!item.isEnded) {
+            if (item.needsApproval) Button(onClick = { action = true }, enabled = "workItem:${item.id}" !in state.platform.busy) { Text(stringResource(R.string.platform_work_approve)) }
+            OutlinedButton(onClick = { action = false }, enabled = "workItem:${item.id}" !in state.platform.busy) { Text(stringResource(R.string.platform_work_stop)) }
+        }
+    }
+    action?.let { approve -> ConfirmAction(if (approve) R.string.platform_work_approve_confirm else R.string.platform_work_stop_confirm, if (approve) R.string.platform_work_approve_message else R.string.platform_work_stop_message, { action = null }) { store.workItem(item, approve); action = null } }
+}
+
+@Composable
+private fun UsagePage(state: AppState) {
+    LazyColumn(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        item { DomainMessages(state, "billing") }
+        if (ServerCapability.billing in state.workflow.unsupported) item { Text(stringResource(R.string.server_unsupported)) }
+        state.platform.billing?.let { billing -> item {
+            Text(stringResource(R.string.platform_billing), style = MaterialTheme.typography.titleLarge)
+            Text(stringResource(R.string.platform_plan, billing.planName.ifEmpty { stringResource(R.string.platform_no_plan) }))
+            Text(stringResource(R.string.platform_balance, billing.balanceDisplay))
+            LinearProgressIndicator(progress = { billing.quotaUsedRatio.toFloat().coerceIn(0f, 1f) }, modifier = Modifier.fillMaxWidth())
+            Text(stringResource(R.string.platform_quota, (billing.quotaUsedRatio * 100).toInt()))
+            Text(stringResource(if (billing.autoRenew) R.string.platform_auto_renew else R.string.platform_no_plan))
+        } }
+        state.platform.usage?.let { usage ->
+            item { Text(stringResource(R.string.platform_token_total, usage.totalTokens)); Text(stringResource(R.string.platform_requests, usage.totalRequests)); usage.cacheHitRate?.let { Text(stringResource(R.string.platform_cache, (it * 100).toInt())) }; usage.estimatedCostUSD?.let { Text(stringResource(R.string.platform_cost, it)) } }
+            item { Text(stringResource(R.string.platform_model_usage), style = MaterialTheme.typography.titleLarge) }
+            items(usage.byModel, key = { it.id }) { model -> Column {
+                Text(model.model, style = MaterialTheme.typography.titleMedium)
+                LinearProgressIndicator(progress = { (model.totalTokens.toFloat() / (usage.byModel.maxOfOrNull { it.totalTokens } ?: 1).coerceAtLeast(1)).coerceIn(0f, 1f) }, modifier = Modifier.fillMaxWidth())
+                Text(stringResource(R.string.platform_model_tokens, model.inputTokens, model.outputTokens)); model.costUSD?.let { Text(stringResource(R.string.platform_cost, it)) }
+            } }
+        } ?: item { Text(stringResource(R.string.platform_empty)) }
+    }
+}
+
+@Composable
+private fun MonitorPage(state: AppState) {
+    var demoCleared by rememberSaveable { mutableStateOf(false) }
+    val demoTitle = stringResource(R.string.platform_demo_log)
+    var events by remember { mutableStateOf(HCDiagnosticsLog.shared.snapshot(60)) }
+    var clear by rememberSaveable { mutableStateOf(false) }
+    val clipboard = LocalClipboardManager.current
+    LaunchedEffect(state.platform.monitor, state.platform.busy, state.wsConnected, demoCleared) { events = if (state.isDemo) if (demoCleared) emptyList() else listOf(HCDiagnosticEvent(category = HCDiagnosticEvent.Category.network, level = HCDiagnosticEvent.Level.info, title = demoTitle)) else HCDiagnosticsLog.shared.snapshot(60) }
+    LazyColumn(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        item {
+            state.platform.monitor?.let { monitor ->
+                Text(stringResource(if (monitor.healthy) R.string.platform_healthy else R.string.platform_unhealthy), style = MaterialTheme.typography.titleLarge)
+                Text(stringResource(R.string.platform_version, monitor.version, monitor.uptimeDisplay))
+                Text(stringResource(R.string.platform_active_sessions, monitor.activeSessions)); Text(stringResource(R.string.platform_containers, monitor.activeContainers))
+            }
+            Text(state.serverURL.ifEmpty { stringResource(R.string.not_set) })
+            Text(stringResource(if (state.isDemo) R.string.demo_mode else R.string.real_server))
+            Text(stringResource(if (state.wsConnected) R.string.connected else R.string.reconnecting))
+            Text(stringResource(if (state.offline) R.string.offline_retry else R.string.connected))
+        }
+        item { Text(stringResource(R.string.platform_diagnostics), style = MaterialTheme.typography.titleLarge)
+            Row { TextButton(onClick = { clipboard.setText(AnnotatedString(if (state.isDemo) events.joinToString("\n") { it.title } else HCDiagnosticsLog.shared.formattedReport())) }, enabled = events.isNotEmpty()) { Text(stringResource(R.string.platform_copy)) }; TextButton(onClick = { clear = true }, enabled = events.isNotEmpty()) { Text(stringResource(R.string.platform_clear)) } }
+        }
+        if (events.isEmpty()) item { Text(stringResource(R.string.platform_diagnostics_empty)) }
+        items(events, key = { it.id.toString() }) { event -> InfoCard(event.title, listOfNotNull(event.detail, stringResource(R.string.platform_log_meta, event.timestamp.toString(), event.statusCode?.toString().orEmpty(), event.durationMs?.toString().orEmpty())).joinToString("\n")) }
+    }
+    if (clear) ConfirmAction(R.string.platform_log_clear, R.string.platform_log_clear_message, { clear = false }) { if (state.isDemo) demoCleared = true else HCDiagnosticsLog.shared.clear(); events = emptyList(); clear = false }
+}
+
+@Composable
+private fun ParityPage() { LazyColumn(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+    items(FeatureRegistry.allFeatures, key = { it.id }) { feature -> InfoCard(stringResource(feature.titleResource()), listOf(
+        stringResource(R.string.platform_parity_route, feature.webRoute), stringResource(R.string.platform_parity_api, feature.apiPrefix), stringResource(R.string.platform_parity_source, feature.webPageFile),
+        stringResource(R.string.platform_parity_android, if (feature.platformDestination == PlatformDestination.voiceInput) stringResource(R.string.platform_voice_skipped) else stringResource(feature.titleResource())),
+    ).joinToString("\n")) }
+} }
+
+@Composable
+private fun AutomationRunsPage(id: String, state: AppState, store: PlatformStore, back: () -> Unit, selectSession: (String, String) -> Unit) {
+    var cancel by rememberSaveable { mutableStateOf<String?>(null) }
+    LaunchedEffect(id) { store.runs(id) }
+    LazyColumn(Modifier.fillMaxSize().padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        item { TextButton(onClick = back) { Text(stringResource(R.string.back)) }; Text(state.data.automations.firstOrNull { it.id == id }?.name ?: stringResource(R.string.platform_runs), style = MaterialTheme.typography.headlineMedium) }
+        item { DomainMessages(state, "runs:$id", "runAction:$id") }
+        if (ServerCapability.automationRuns in state.workflow.unsupported || ServerCapability.automationRunActions in state.workflow.unsupported) item { Text(stringResource(R.string.server_unsupported)) }
+        item { TextButton(onClick = { store.runs(id) }) { Text(stringResource(R.string.platform_refresh)) }; TextButton(onClick = { store.markRunsRead(id) }, enabled = "runAction:$id" !in state.platform.busy && ServerCapability.automationRunActions !in state.workflow.unsupported) { Text(stringResource(R.string.platform_runs_read)) } }
+        val runs = state.platform.runs[id].orEmpty()
+        if (runs.isEmpty()) item { Text(stringResource(R.string.platform_no_run)) }
+        items(runs, key = { it.id }) { run -> OutlinedCard(Modifier.fillMaxWidth()) { Column(Modifier.padding(12.dp)) {
+            Text(platformRunStatus(run.status), style = MaterialTheme.typography.titleMedium); Text(run.failure ?: run.summary.orEmpty()); Text(run.startedAt.orEmpty())
+            run.sessionJid?.let { key -> TextButton(onClick = { val (ws, sid) = SessionAddress.split(key); if (sid != null) selectSession(ws, sid) }) { Text(stringResource(R.string.platform_run_session)) } }
+            if (run.status == "running") TextButton(onClick = { cancel = run.id }, enabled = "runAction:$id" !in state.platform.busy && ServerCapability.automationRunActions !in state.workflow.unsupported) { Text(stringResource(R.string.platform_run_cancel)) }
+        } } }
+    }
+    cancel?.let { runId -> ConfirmAction(R.string.platform_run_cancel_title, R.string.platform_run_cancel_message, { cancel = null }) { state.platform.runs[id]?.firstOrNull { it.id == runId }?.let { store.cancelRun(id, it) }; cancel = null } }
+}
+
+@Composable
+private fun platformRunStatus(status: String): String = when (status) {
+    "running" -> stringResource(R.string.status_running)
+    "success", "succeeded", "completed" -> stringResource(R.string.status_completed)
+    "failed", "error" -> stringResource(R.string.status_failed)
+    "cancelled", "canceled" -> stringResource(R.string.status_cancelled)
+    else -> status
+}

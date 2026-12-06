@@ -24,7 +24,7 @@ class WorkflowStoreTest {
     private fun TestScope.store(): AppStore = AppStore(credentials, MemoryAppearance(), { _, _ -> api }, snapshots,
         socketFactory = { object : AppSocket { override val events = this@WorkflowStoreTest.events; override fun close() {} } },
         scope = CoroutineScope(SupervisorJob() + StandardTestDispatcher(testScheduler)), autoRestore = false,
-        networkMonitor = object : NetworkMonitor { override val available = network }, streamClock = { testScheduler.currentTime },
+        networkMonitor = object : NetworkMonitor { override val available = network }, streamClock = { testScheduler.currentTime }, text = { if (it == R.string.demo_reply_request) "%s" else "Demo" },
     ).also { stores += it }
     private suspend fun TestScope.live(): AppStore { val s = store(); s.signIn("https://claw.example", "alice", "pw"); advanceUntilIdle(); return s }
     private fun AppStore.chat(k: String = key) = state.value.workflow.chats[k] ?: ChatSessionState()

@@ -6,7 +6,7 @@ import java.io.Closeable
 import kotlinx.coroutines.flow.Flow
 
 /** Narrow boundary keeps the state machine testable without Android or a live server. */
-interface AppService : Closeable, WorkflowService {
+interface AppService : Closeable, WorkflowService, PlatformService {
     suspend fun login(username: String, password: String): LoginOutcome
     suspend fun verifyTwoFactor(challenge: String, code: String): LoginOutcome.Authenticated
     suspend fun pair(code: String): LoginOutcome.Authenticated
@@ -17,7 +17,7 @@ interface AppService : Closeable, WorkflowService {
     suspend fun automations(): List<AutomationItem>
 }
 
-class ApiAppService(private val api: HappyClawApiClient) : AppService, WorkflowService by ApiWorkflowService(api) {
+class ApiAppService(private val api: HappyClawApiClient) : AppService, WorkflowService by ApiWorkflowService(api), PlatformService by ApiPlatformService(api) {
     override suspend fun login(username: String, password: String) = api.login(username, password)
     override suspend fun verifyTwoFactor(challenge: String, code: String) = api.verifyTwoFactor(challenge, code)
     override suspend fun pair(code: String) = api.redeemPairingCode(code, "HappyClaw Android")

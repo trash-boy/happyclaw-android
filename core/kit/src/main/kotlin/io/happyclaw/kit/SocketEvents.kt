@@ -1,6 +1,11 @@
 package io.happyclaw.kit
 
 sealed interface HappyClawSocketEvent {
+    data class RunnerState(val chatJid: String, val state: String) : HappyClawSocketEvent
+    data class WorkItemUpdated(val item: WorkItem) : HappyClawSocketEvent
+    data class AutomationChanged(val id: String, val deleted: Boolean) : HappyClawSocketEvent
+    data class AutomationRunUpdated(val id: String, val run: AutomationRunRecord) : HappyClawSocketEvent
+
     data object Connected : HappyClawSocketEvent
 
     data class Disconnected(val reason: String?) : HappyClawSocketEvent

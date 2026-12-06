@@ -32,3 +32,5 @@ code-scanner = { module = "com.google.android.gms:play-services-code-scanner", v
 compose-icons = { module = "androidx.compose.material:material-icons-core" }
 
 markdown-m3 = { module = "com.mikepenz:multiplatform-markdown-renderer-m3", version = "0.30.0" }
+
+lifecycle-runtime-compose = { module = "androidx.lifecycle:lifecycle-runtime-compose", version = "2.8.7" }

@@ -9,6 +9,7 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.Modifier
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewmodel.compose.viewModel
@@ -20,6 +21,7 @@ import io.happyclaw.design.HappyClawTheme
 import io.happyclaw.domain.*
 
 class AppViewModel(private val store: AppStore) : ViewModel() {
+    val platforms = store.platforms
     val workflows = store.workflows
     val state = store.state
     val appearance = store.appearance
@@ -54,8 +56,8 @@ class MainActivity : ComponentActivity() {
                     return AppViewModel(store) as T
                 }
             })
-            val state by model.state.collectAsState()
-            val appearance by model.appearance.collectAsState()
+            val state by model.state.collectAsStateWithLifecycle()
+            val appearance by model.appearance.collectAsStateWithLifecycle()
             HappyClawTheme(appearance) {
                 CompositionLocalProvider(LocalChatAppearance provides appearance) {
                     Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
@@ -68,7 +70,7 @@ class MainActivity : ComponentActivity() {
                             }
                             Box(Modifier.weight(1f)) {
                                 val connected = state.connection == ConnectionState.connected
-                                key(connected) {
+                                key(state.identity, connected) {
                                     if (connected) MainShell(model, state, appearance, ::scanPairing)
                                     else LoginNavigation(model, state, appearance, ::scanPairing)
                                 }

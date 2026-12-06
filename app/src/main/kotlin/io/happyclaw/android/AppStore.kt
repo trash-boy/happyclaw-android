@@ -16,6 +16,7 @@ data class AppMessage(val resource: Int, val detail: String? = null)
 enum class ConnectionState { signedOut, authenticating, connected }
 
 data class AppState(
+    val identity: Long = 0,
     val connection: ConnectionState = ConnectionState.signedOut,
     val restoring: Boolean = false,
     val isDemo: Boolean = false,
@@ -30,6 +31,7 @@ data class AppState(
     val data: StateSnapshot = StateSnapshot(),
     val offline: Boolean = false,
     val loadingTabs: Set<AppTab> = emptySet(),
+    val platform: PlatformState = PlatformState(),
     val workflow: WorkflowState = WorkflowState(),
     val demoMessages: List<ChatMessage> = emptyList(),
 )
@@ -49,6 +51,7 @@ class AppStore(
     autoRestore: Boolean = true,
     networkMonitor: NetworkMonitor? = null,
     streamClock: () -> Long = System::currentTimeMillis,
+    text: (Int) -> String = { "" },
 ) : Closeable {
     private val mutableState = MutableStateFlow(AppState(restoring = autoRestore))
     val state = mutableState.asStateFlow()
@@ -58,6 +61,7 @@ class AppStore(
     private var appearanceEdited = false
     // Disk mutation is serialized across identities, including cancelled IO finishing its write.
     private val persistence = Mutex()
+    private var identity = 0L
     private var lifetime = SupervisorJob(scope.coroutineContext[Job])
     private var sessionScope = CoroutineScope(scope.coroutineContext + lifetime)
     private var service: AppService? = null
@@ -67,7 +71,10 @@ class AppStore(
     private val refreshJobs = mutableMapOf<AppTab, Job>()
 
     val workflows = WorkflowStore({ service }, { sessionScope }, { state.value }, { block -> mutableState.update(block) },
-        unauthorized = { expire(R.string.login_expired) }, onMutation = { persistSnapshot() }, clockMs = streamClock)
+        unauthorized = { expire(R.string.login_expired) }, onMutation = { persistSnapshot() }, clockMs = streamClock, text = text)
+
+    val platforms = PlatformStore({ service }, { sessionScope }, { state.value }, { block -> mutableState.update(block) },
+        unauthorized = { expire(R.string.login_expired) }, clock = streamClock, refreshWorkspaces = { refresh(AppTab.workspaces) })
 
     init {
         networkMonitor?.let { monitor -> scope.launch {
@@ -107,6 +114,7 @@ class AppStore(
         socket = null
         refreshJobs.clear()
         retryJob = null
+        platforms.reset()
         workflows.reset()
         val old = service
         service = null
@@ -114,7 +122,7 @@ class AppStore(
         lifetime = SupervisorJob(scope.coroutineContext[Job])
         sessionScope = CoroutineScope(scope.coroutineContext + lifetime)
         val server = state.value.serverURL
-        mutableState.value = AppState(serverURL = server)
+        mutableState.value = AppState(identity = ++identity, serverURL = server)
         return old
     }
 
@@ -173,7 +181,8 @@ class AppStore(
                 if (user.username != saved.username) {
                     persistence.withLock { snapshots.clear(saved) }
                     workflows.reset()
-                    mutableState.update { it.copy(data = StateSnapshot(), workflow = WorkflowState()) }
+                    platforms.reset()
+                    mutableState.update { it.copy(data = StateSnapshot(), workflow = WorkflowState(), platform = PlatformState()) }
                 }
                 val verified = saved.copy(username = user.username)
                 persistence.withLock { credentials.save(verified) }
@@ -261,7 +270,7 @@ class AppStore(
             sessionScope.launch {
                 try {
                     socket = factory(saved)
-                    socket!!.events.collect { event -> workflows.handle(event) }
+                    socket!!.events.collect { event -> workflows.handle(event); platforms.handle(event) }
                 } catch (e: CancellationException) { throw e }
                 catch (e: Exception) {
                     ensureActive()
@@ -357,12 +366,13 @@ class AppStore(
     fun enterDemoMode() {
         retire()?.close()
         val fixtures = HappyClawFixtures
-        mutableState.value = AppState(connection = ConnectionState.connected, isDemo = true,
+        mutableState.value = AppState(identity = identity, connection = ConnectionState.connected, isDemo = true,
             currentUser = fixtures.demoUser,
             data = StateSnapshot(fixtures.workspaces, fixtures.workspaces.associate { it.jid to fixtures.sessions }, fixtures.agentProfiles,
                 fixtures.automations, fixtures.workspaces.firstOrNull()?.jid, fixtures.sessions.firstOrNull()?.id),
             demoMessages = fixtures.initialMessages)
         workflows.seedDemo()
+        platforms.overview()
     }
 
     fun signOut(): Job {

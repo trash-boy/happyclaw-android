@@ -27,6 +27,7 @@ data class ChatSessionState(
 
 data class WorkflowState(
     val unsupported: Set<ServerCapability> = emptySet(),
+    val runnerStates: Map<String, String> = emptyMap(),
     val chats: Map<String, ChatSessionState> = emptyMap(),
     val files: Map<String, List<WorkspaceFileEntry>> = emptyMap(),
     val filePaths: Map<String, String> = emptyMap(),
@@ -87,6 +88,7 @@ class WorkflowStore(
     private val unauthorized: suspend () -> Unit,
     private val onMutation: () -> Unit = {},
     private val clockMs: () -> Long = System::currentTimeMillis,
+    private val text: (Int) -> String = { "" },
 ) {
     private val pendingDeltas = mutableMapOf<String, MutableList<StreamEventPayload>>()
     private var flushJob: Job? = null
@@ -180,6 +182,9 @@ class WorkflowStore(
         // Terminal events and snapshots must see every buffered delta before reconciliation.
         flushDeltas()
         when (event) {
+            is HappyClawSocketEvent.RunnerState -> work { it.copy(runnerStates = it.runnerStates + (event.chatJid to event.state)) }
+            is HappyClawSocketEvent.WorkItemUpdated -> work { it.copy(workItems = listOf(event.item) + it.workItems.filterNot { w -> w.id == event.item.id }) }
+            is HappyClawSocketEvent.AutomationChanged, is HappyClawSocketEvent.AutomationRunUpdated -> Unit
             HappyClawSocketEvent.Connected -> { update { it.copy(wsConnected = true) }; loadSession() }
             is HappyClawSocketEvent.Disconnected -> update { it.copy(wsConnected = false) }
             is HappyClawSocketEvent.Resumed -> if (event.gap) loadSession()
@@ -189,6 +194,8 @@ class WorkflowStore(
             is HappyClawSocketEvent.ActiveRunSnapshot -> {
                 event.runs.forEach { start(it.chatJid, it.runId) }
                 val active = event.runs.map { it.chatJid }.toSet() + event.queuedChatJids
+                val known = state().data.sessionsByWorkspace.flatMap { (ws, sessions) -> sessions.map { SessionAddress.runtimeJid(ws, it.id) } }.toSet() + state().workflow.chats.keys + state().workflow.runnerStates.keys
+                work { it.copy(runnerStates = known.associateWith { key -> if (key in active) "running" else "idle" }) }
                 reducers.keys.toList().filter { it !in active }.forEach { reducer(it).finish(); edit(it) { c -> c.copy(runId = null) }; publish(it) }
             }
             is HappyClawSocketEvent.NewMessage -> {
@@ -288,14 +295,14 @@ class WorkflowStore(
                     edit(key) { it.copy(draft = if (override == null) "" else it.draft, images = if (override == null) emptyList() else it.images) }
                     if (c.streaming) {
                         val id = "demo-q-${UUID.randomUUID()}"
-                        edit(key) { it.copy(followUps = it.followUps + QueuedFollowUp(id, key, "demo", "我", text, now(key), "queued", c.mode.rawValue, attachments = images.map { a -> a.asMessageAttachment() })) }
+                        edit(key) { it.copy(followUps = it.followUps + QueuedFollowUp(id, key, "demo", text(R.string.demo_self), text, now(key), "queued", c.mode.rawValue, attachments = images.map { a -> a.asMessageAttachment() })) }
                     } else simulate(key, text, images)
                 } else {
                     val response = guarded { requireNotNull(service()).send(ws, sid, text, images, c.mode, UUID.randomUUID().toString()) }
                     edit(key) { it.copy(draft = if (override == null && it.draft == c.draft) "" else it.draft, images = if (override == null) it.images.filterNot { a -> a.id in images.map { i -> i.id } } else it.images) }
                     if (response.cleared == true) { reducer(key).reset(); edit(key) { it.copy(messages = emptyList(), followUps = emptyList()) }; publish(key) }
                     else {
-                        val msg = ChatMessage(response.messageId ?: UUID.randomUUID().toString(), key, state().currentUser?.id ?: "me", state().currentUser?.displayName ?: "我", text, response.timestamp ?: now(key), attachments = images.map { it.asMessageAttachment() }, deliveryStatus = if (response.disposition == "queued") "queued" else null, deliveryMode = c.mode.rawValue)
+                        val msg = ChatMessage(response.messageId ?: UUID.randomUUID().toString(), key, state().currentUser?.id ?: "me", state().currentUser?.displayName ?: text(R.string.demo_self), text, response.timestamp ?: now(key), attachments = images.map { it.asMessageAttachment() }, deliveryStatus = if (response.disposition == "queued") "queued" else null, deliveryMode = c.mode.rawValue)
                         insert(key, msg)
                         if (response.disposition == "started") start(key, response.runId)
                         if (response.disposition == "queued" && chat(key).followUps.none { it.id == msg.id }) edit(key) { it.copy(followUps = it.followUps + QueuedFollowUp(msg.id, key, msg.sender, msg.senderName, text, msg.timestamp, "queued", c.mode.rawValue, attachments = msg.attachments)) }
@@ -307,12 +314,12 @@ class WorkflowStore(
         }
     }
     private suspend fun simulate(key: String, prompt: String, images: List<OutgoingImageAttachment>) {
-        insert(key, ChatMessage("demo-u-${UUID.randomUUID()}", key, "demo", "我", prompt, now(key), attachments = images.map { it.asMessageAttachment() }))
-        val r = reducer(key); r.reset(); r.start(); r.apply(StreamEventPayload("thinking_delta", text = "正在理解你的意图并检索工作区上下文与持久记忆…")); publish(key)
+        insert(key, ChatMessage("demo-u-${UUID.randomUUID()}", key, "demo", text(R.string.demo_self), prompt, now(key), attachments = images.map { it.asMessageAttachment() }))
+        val r = reducer(key); r.reset(); r.start(); r.apply(StreamEventPayload("thinking_delta", text = text(R.string.demo_thinking))); publish(key)
         val job = currentCoroutineContext()[Job]!!; demoJobs[key] = job
         delay(380); r.apply(StreamEventPayload("tool_use_start", toolUseId = "demo-tool-1", toolName = "workspace_memory_search")); publish(key)
         delay(420); r.apply(StreamEventPayload("tool_use_end", toolUseId = "demo-tool-1"))
-        val chunks = listOf("已收到你的请求：**「$prompt」**。\n\n", "在当前 Demo 模式下，你可以继续体验：\n", "- 切换底部导航栏查看 **对话 / 工作区 / 智能体 / 自动化 / 平台**\n", "- 进入「平台 → 外观与主题」实时切换 **Claude 暖陶土 / HappyClaw 翡翠青 / 极简石墨** 色板与衬线字体\n", "- 点击右上角信息按钮打开 **会话检查器** 查看上下文用量与模型切换。")
+        val chunks = listOf(java.lang.String.format(text(R.string.demo_reply_request), prompt), text(R.string.demo_reply_intro), text(R.string.demo_reply_tabs), text(R.string.demo_reply_appearance), text(R.string.demo_reply_inspector))
         chunks.forEach { r.apply(StreamEventPayload("text_delta", text = it)); publish(key); delay(220) }
         commitReply(key, r.partialText, "demo-${UUID.randomUUID()}"); demoJobs.remove(key)
     }

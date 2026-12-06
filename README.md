@@ -1,13 +1,13 @@
 # HappyClaw Android
 
-Round 3 adds the four core workflows to the native Android client: streaming chat, workspace sessions and files, agent profiles, and scheduled automations/work items. Sign in with a password and optional 2FA, pair by QR code/deep link, or choose **体验全功能 Demo（无需服务器）** for offline streaming and local mutations.
+Round 5 completes the native Platform tab alongside the four core workflows: streaming chat, workspace sessions and files, agent profiles, scheduled automations/work items, and platform management. Sign in with a password and optional 2FA, pair by QR code/deep link, or choose **体验全功能 Demo（无需服务器）** for offline streaming and local mutations.
 
 ## Build
 
 Use JDK 17 and Android SDK 35. Set `ANDROID_HOME` or configure `sdk.dir` in your untracked `local.properties`.
 
 ```sh
-./gradlew assembleDebug testDebugUnitTest :core:kit:test :core:domain:test
+./gradlew assembleDebug testDebugUnitTest :core:kit:test :core:domain:test lintDebug
 ```
 
 The wrapper pins Gradle **8.11.1**, generated using the system `gradle wrapper` task, with AGP **8.9.1** and Kotlin **2.1.10**. The app ID is `io.happyclaw.android`; minSdk is 28 and compileSdk/targetSdk are 35. Dependency versions live in `gradle/libs.versions.toml`.
@@ -86,8 +86,37 @@ Appearance applies live and persists through DataStore: all seven palettes, syst
 
 ## Tests and deliberate exclusions
 
-The required command runs **173 offline tests**: **70 app**, **93 kit**, **8 domain**, and **2 design**, plus the optional live E2E test (skipped without credentials). Workflow tests port Apple reply reconciliation, run-finish/progress races, reconnect union merges, pagination, stream coalescing, follow-ups, historical trace retry/cache, draft/image retention, demo streaming/cancellation, and identity isolation. Fake-service tests cover each tab's loads and supported mutations, metadata endpoint failures, network-driven offline restore retry, and Unauthorized expiration. MockWebServer additionally verifies automation creation schedules, expected revision/escaping, authenticated deletion, and conflict propagation.
+The required command runs the app, kit, domain and design JVM tests plus Android lint. Live E2E tests are skipped without credentials. Platform fake-service tests port the Apple initial-load/count/TTL cases, memory validation/conflicts and workspace isolation, identity cancellation, pending-detail retention, ledger event races and offline mutations. MockWebServer verifies detail/version/action routes, bearer auth, encoded IDs, revision conflicts, plugin toggles and billing payloads. Workflow tests port Apple reply reconciliation, run-finish/progress races, reconnect union merges, pagination, stream coalescing, follow-ups, historical trace retry/cache, draft/image retention, demo streaming/cancellation, and identity isolation. Fake-service tests cover each tab's loads and supported mutations, metadata endpoint failures, network-driven offline restore retry, and Unauthorized expiration. MockWebServer additionally verifies automation creation schedules, expected revision/escaping, authenticated deletion, and conflict propagation.
 
-Voice dictation is intentionally omitted: `VoiceDictation` is a TODO provider boundary and the composer exposes no mic button. Agent profile editing remains in Agent Builder as in Apple. The round does not add workspace CRUD beyond the requested session creation/pinning, cloud draft sync, passkeys, push notifications, biometrics, server bookmarks, or platform feature screens. Chat drafts/images are in-memory and do not survive process death. Automation forms cover agent execution with fresh sessions; advanced server-only script/precheck/session-binding policies are not exposed.
+Voice dictation is intentionally omitted: `VoiceDictation` is a TODO provider boundary and the composer exposes no mic button. Agent profile editing remains in Agent Builder as in Apple. The round does not add workspace CRUD beyond the requested session creation/pinning, cloud draft sync, passkeys, push notifications, biometrics, or server bookmarks. Chat drafts/images are in-memory and do not survive process death. Automation forms cover agent execution with fresh sessions; advanced server-only script/precheck/session-binding policies are not exposed.
 
-Validation is local Gradle builds and JVM tests only. No adb commands, device/emulator interaction, or live HappyClaw server validation was performed for Round 3. Photo Picker, SAF, image decoding, and Compose layout are compiled but require a separately authorized UI validation round.
+Validation is local Gradle builds and JVM tests only. No adb commands, device/emulator interaction, or live HappyClaw server validation was performed for Round 5. Photo Picker, SAF, image decoding, and Compose layout are compiled but require a separately authorized UI validation round.
+
+## Apple → Android feature parity
+
+Status describes native UI and actions in this repository, not unimplemented Web admin tools.
+
+| Apple feature | Android status |
+| --- | --- |
+| PlatformHubView / FeatureRegistry destinations | Complete: categorized searchable list, loaded counts, account link, refresh, per-domain errors |
+| Workspace memory | Complete: workspace-scoped list, search/kind filter, create, full-content detail/edit, revision conflicts, forget confirmation, version pagination |
+| Work items | Complete: pending list/search, authoritative detail cache, approve/stop confirmations, open linked session, WebSocket updates |
+| Skills | Complete: list/search, enable/disable, failure retention |
+| MCP servers | Complete: list/search, transport/status/tool counts, enable/disable |
+| Plugins | Complete: list/search and server-supported enable/disable (Apple currently displays status only) |
+| Channel accounts | Complete: provider/status/mount counts and search; read-only as in Apple |
+| Usage / billing summary | Complete: aggregate/model token counts, cache rate/cost, wallet, plan, auto-renew status and quota progress; no billing purchase/admin actions |
+| Monitor / diagnostics | Complete: health/version/uptime/session/container counts, connection mode/status, bounded redacted log, copy and confirmed clear |
+| Pending inbox | Complete: live/settled questions across sessions, approvals, unread automation failures, running sessions; history, mark read, cancel run and session links |
+| Web↔App capability map | Complete: all registry entries with Web routes/source files, API prefixes and Android destination; explicitly marks Apple-only voice |
+| Account / server settings | Linked existing account, server, pairing, connection status and confirmed sign-out |
+| Appearance | Linked existing seven themes, independent day/night palettes, typography, accents and code controls; uses native Material 3 styling |
+| Voice input / offline ASR | Intentionally hidden: Apple-only, excluded from this round |
+| Chat / workspaces / agents / automations | Existing native workflows retained; see “Core workflows” and exclusions above |
+| Apple services (APNs, iCloud, passkeys, biometrics) | Not ported; existing Android provider boundaries remain |
+
+Platform endpoints share the round-4b server capability cache. A 404 displays **当前服务端版本不支持**, with separately cached detail/version/action capabilities so an absent optional detail route does not hide a supported list. Other errors stay visible beside cached data. Successful domains use 30s freshness (45s for capability lists); failed domains can retry independently. Account retirement cancels outstanding work before clearing state; memory results also check their workspace. All Platform pages, including history and diagnostics, have offline demo data, and local demo mutations survive refresh.
+
+The polish pass adds lifecycle-aware Flow collection, saved search/form/answer state, stable lazy-list keys, resource-backed UI copy and a terracotta adaptive vector launcher icon. IO and image decoding remain off the main dispatcher; jobs are owned by composition, session or application lifetime.
+
+Known limits: no device/layout/instrumentation validation in this round; live server behavior is covered by fakes and MockWebServer rather than a connected instance. Draft/image persistence and the advanced Web automation policies listed above remain outside this platform round.

@@ -4,13 +4,21 @@ package io.happyclaw.kit
 enum class ServerCapability {
     modelOptions, modelSelection, contextUsage, turnTraces, followUps,
     agentProfiles, automations, automationRuns, workItems, memory, skills,
-    mcpServers, plugins, channelAccounts, usage, monitor;
+    mcpServers, plugins, channelAccounts, usage, monitor, billing, workItemDetails, workItemActions, memoryDetails, memoryVersions, pluginToggle, skillToggle, mcpToggle, memoryActions, automationRunActions;
 
     companion object {
         internal fun forRequest(method: String, path: String): ServerCapability? {
             if (path.matches(Regex("/api/groups/[^/]+/model-selection"))) return modelSelection
             if (path == "/api/follow-ups" || path.matches(Regex("/api/follow-ups/[^/]+/action"))) return followUps
-            if (method != "GET") return null
+            if (path.matches(Regex("/api/plugins/enabled/[^/]+"))) return pluginToggle
+            if (path.matches(Regex("/api/work-items/[^/]+/(approve|stop)"))) return workItemActions
+            if (method != "GET") return when {
+                path.matches(Regex("/api/skills/[^/]+")) -> skillToggle
+                path.matches(Regex("/api/mcp-servers/[^/]+")) -> mcpToggle
+                path.startsWith("/api/memory/workspaces/") -> memoryActions
+                path.matches(Regex("/api/automations/[^/]+/runs/.+")) -> automationRunActions
+                else -> null
+            }
             return when {
                 path.matches(Regex("/api/groups/[^/]+/model-options")) -> modelOptions
                 path.matches(Regex("/api/groups/[^/]+/context-usage")) -> contextUsage
@@ -19,6 +27,10 @@ enum class ServerCapability {
                 path == "/api/automations" -> automations
                 path.matches(Regex("/api/automations/[^/]+/runs")) -> automationRuns
                 path == "/api/work-items" -> workItems
+                path.matches(Regex("/api/work-items/[^/]+")) -> workItemDetails
+                path.endsWith("/versions") && path.startsWith("/api/memory/") -> memoryVersions
+                path.matches(Regex("/api/memory/workspaces/[^/]+/items/[^/]+")) && !path.endsWith("/search") -> memoryDetails
+                path.startsWith("/api/billing/my/") -> billing
                 path.startsWith("/api/memory/workspaces/") -> memory
                 path == "/api/skills" -> skills
                 path == "/api/mcp-servers" -> mcpServers

@@ -39,6 +39,16 @@ class ServerCapabilityTest {
                     ServerCapability.channelAccounts to { api.fetchChannelAccounts() },
                     ServerCapability.usage to { api.fetchUsageSummary() },
                     ServerCapability.monitor to { api.fetchMonitorStatus() },
+                    ServerCapability.billing to { api.fetchBillingBalance() },
+                    ServerCapability.workItemDetails to { api.fetchWorkItem("w") },
+                    ServerCapability.workItemActions to { api.actOnWorkItem("w", true) },
+                    ServerCapability.memoryDetails to { api.fetchMemoryItem("web:w", "m") },
+                    ServerCapability.memoryVersions to { api.fetchMemoryVersions("web:w", "m") },
+                    ServerCapability.pluginToggle to { api.togglePlugin("p@m", false) },
+                    ServerCapability.skillToggle to { api.toggleSkill("s", false) },
+                    ServerCapability.mcpToggle to { api.toggleMcpServer("m", false) },
+                    ServerCapability.memoryActions to { api.forgetMemoryItem("web:w", "m", 1) },
+                    ServerCapability.automationRunActions to { api.cancelAutomationRun("a", "r") },
                 )
                 reads.forEachIndexed { index, (capability, read) ->
                     server.missing()

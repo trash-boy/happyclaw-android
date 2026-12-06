@@ -268,7 +268,12 @@ data class AutomationRunRecord(
     val finishedAt: String? = null,
     val summary: String? = null,
     val silenced: Boolean = false,
-) {}
+    @SerialName("error") val failure: String? = null,
+    val sessionJid: String? = null,
+    val readAt: String? = null,
+) {
+    val isFailure get() = status in setOf("failed", "error") || !failure.isNullOrEmpty()
+}
 
 @Serializable
 internal data class AutomationRunRecordWire(
@@ -278,6 +283,9 @@ internal data class AutomationRunRecordWire(
     val finishedAt: String? = null,
     val summary: String? = null,
     val silenced: Boolean = false,
+    @SerialName("error") val failure: String? = null,
+    val sessionJid: String? = null,
+    val readAt: String? = null,
 )
 
 object AutomationRunRecordSerializer : KSerializer<AutomationRunRecord> {
@@ -297,6 +305,7 @@ object AutomationRunRecordSerializer : KSerializer<AutomationRunRecord> {
             finishedAt = v.finishedAt,
             summary = v.summary,
             silenced = v.silenced,
+            failure = v.failure, sessionJid = v.sessionJid, readAt = v.readAt,
         )
     }
 
@@ -313,6 +322,7 @@ object AutomationRunRecordSerializer : KSerializer<AutomationRunRecord> {
                 finishedAt = v.finishedAt,
                 summary = v.summary,
                 silenced = v.silenced,
+                failure = v.failure, sessionJid = v.sessionJid, readAt = v.readAt,
             ),
         )
     }
@@ -326,7 +336,17 @@ data class WorkItem(
     val workspaceName: String? = null,
     val summary: String? = null,
     val updatedAt: String? = null,
-) {}
+    val workspaceJid: String? = null,
+    val agentId: String? = null,
+    val stage: String? = null,
+    val attention: String? = null,
+) {
+    val needsApproval get() = stage == "approval" || status == "waiting_human"
+    val isEnded get() = status == "ended" || status == "completed"
+}
+
+@Serializable
+data class MemoryVersionPage(val versions: List<WorkspaceMemoryItem> = emptyList(), val nextCursor: String? = null)
 
 @Serializable(with = WorkspaceMemoryItemSerializer::class)
 data class WorkspaceMemoryItem(

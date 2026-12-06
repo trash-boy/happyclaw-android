@@ -150,7 +150,7 @@ internal fun AccountScreen(state: AppState, logout: () -> Unit, scan: () -> Unit
         AccountRow(R.string.connection_mode, stringResource(if (state.isDemo) R.string.demo_mode else R.string.real_server))
         if (!state.isDemo) AccountRow(R.string.websocket, stringResource(if (state.wsConnected) R.string.connected else R.string.reconnecting))
         OutlinedButton(onClick = scan) { Text(stringResource(R.string.scan_pair)) }
-        AccountRow(R.string.version, "0.1.0")
+        AccountRow(R.string.version, stringResource(R.string.app_version))
         Button(onClick = { confirmLogout = true }) { Text(stringResource(if (state.isDemo) R.string.exit_demo else R.string.logout)) }
     }
     if (confirmLogout) AlertDialog(onDismissRequest = { confirmLogout = false },

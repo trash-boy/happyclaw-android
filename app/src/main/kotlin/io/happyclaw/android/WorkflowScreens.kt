@@ -15,6 +15,7 @@ import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.platform.LocalContext
@@ -92,7 +93,7 @@ private fun ColumnScope.ChatScreen(state: AppState, store: WorkflowStore, select
             }
             Text(state.data.workspaces.find { it.jid == state.data.selectedWorkspaceJid }?.let { "${it.agentProfileName.orEmpty()} · ${it.executionMode.orEmpty()} · ${it.folder}" }.orEmpty())
             if (chat.model != null && ServerCapability.modelSelection !in state.workflow.unsupported && ServerCapability.modelOptions !in state.workflow.unsupported) {
-                TextButton(onClick = { inspector = false; models = true }) { Text(chat.model.triggerLabel) }
+                TextButton(onClick = { inspector = false; models = true }) { Text(localizedModelLabel(chat.model.triggerLabel)) }
             } else if (ServerCapability.modelSelection in state.workflow.unsupported || ServerCapability.modelOptions in state.workflow.unsupported) Text(stringResource(R.string.server_unsupported))
         }
     }
@@ -108,7 +109,7 @@ private fun ColumnScope.ChatScreen(state: AppState, store: WorkflowStore, select
         if (chat.streaming || chat.partial.isNotEmpty()) item {
             OutlinedCard(Modifier.fillMaxWidth()) {
                 Column(Modifier.padding(12.dp)) {
-                    Text(chat.phase, style = MaterialTheme.typography.labelMedium)
+                    Text(localizedPhase(chat.phase), style = MaterialTheme.typography.labelMedium)
                     Steps(chat.steps) { store.send(it) }
                     SelectionContainer { ChatMarkdown(chat.partial) }
                 }
@@ -194,8 +195,8 @@ private fun Steps(steps: List<StreamingStep>, answer: (String) -> Unit) {
 
 @Composable
 private fun ApprovalQuestions(questions: List<StepQuestion>, answer: (String) -> Unit) {
-    var picks by remember(questions) { mutableStateOf(mapOf<Int, Set<Int>>()) }
-    var custom by remember(questions) { mutableStateOf(mapOf<Int, String>()) }
+    var picks by rememberSaveable(questions) { mutableStateOf(mapOf<Int, Set<Int>>()) }
+    var custom by rememberSaveable(questions) { mutableStateOf(mapOf<Int, String>()) }
     questions.forEachIndexed { index, question ->
         Text(question.question, style = MaterialTheme.typography.titleSmall)
         question.options.forEachIndexed { optionIndex, option ->
@@ -222,8 +223,8 @@ private fun ApprovalQuestions(questions: List<StepQuestion>, answer: (String) ->
 @Composable
 private fun FollowUpRow(item: QueuedFollowUp, store: WorkflowStore, busy: Boolean) {
     var menu by remember { mutableStateOf(false) }
-    var edit by remember { mutableStateOf(false) }
-    var text by remember(item.content) { mutableStateOf(item.content) }
+    var edit by rememberSaveable { mutableStateOf(false) }
+    var text by rememberSaveable(item.id, item.content) { mutableStateOf(item.content) }
     Row(Modifier.fillMaxWidth()) {
         Text(item.content, Modifier.weight(1f), maxLines = 2)
         Box {
@@ -241,7 +242,7 @@ private fun FollowUpRow(item: QueuedFollowUp, store: WorkflowStore, busy: Boolea
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun ModelPicker(chat: ChatSessionState, favorites: List<String>, busy: Boolean, store: WorkflowStore, dismiss: () -> Unit) {
-    var search by remember { mutableStateOf("") }
+    var search by rememberSaveable { mutableStateOf("") }
     var connection by remember { mutableStateOf<String?>(null) }
     ModalBottomSheet(onDismissRequest = dismiss) {
         LazyColumn(Modifier.fillMaxWidth().heightIn(max = 550.dp), contentPadding = PaddingValues(16.dp)) {
@@ -259,7 +260,7 @@ private fun ModelPicker(chat: ChatSessionState, favorites: List<String>, busy: B
             items(model?.options.orEmpty().filter { (connection == null || it.modelConfigId == connection) && (it.displayName.contains(search, true) || it.model.contains(search, true) || it.provider.orEmpty().contains(search, true)) }.sortedBy { favorites.indexOf(favoriteModelKey(it)).takeIf { i -> i >= 0 } ?: Int.MAX_VALUE }, key = { it.id }) { option ->
                 Column {
                     TextButton(onClick = { store.setModel(option.modelConfigId, option.model.takeIf { it.isNotEmpty() }, option.defaultEffort) }, enabled = !busy && option.usable && !option.needsReauth) {
-                        Text("${option.provider.orEmpty()} · ${option.displayName} ${option.formattedContextWindow.orEmpty()}${if (model?.activeOption?.id == option.id) " ✓" else ""}")
+                        Text("${option.provider.orEmpty()} · ${localizedModelLabel(option.displayName)} ${option.formattedContextWindow.orEmpty()}${if (model?.activeOption?.id == option.id) " ✓" else ""}")
                     }
                     TextButton(onClick = { store.toggleFavorite(option) }) { Text(stringResource(if (favoriteModelKey(option) in favorites) R.string.unfavorite_model else R.string.favorite_model)) }
                     if (option.needsReauth || !option.usable) Text(stringResource(R.string.model_unavailable))
@@ -278,16 +279,16 @@ private fun Autocomplete(text: String, state: AppState, apply: (String) -> Unit)
     val options = if (trigger.slash) (listOf("/clear" to "/clear", "/fresh" to "/fresh ") + state.workflow.skills.filter { it.enabled }.map { "/${it.name}" to "/${it.name} " }).filter { it.first.contains(trigger.query, true) }
     else state.workflow.files[state.data.selectedWorkspaceJid].orEmpty().filter { !it.isDirectory && (it.name.contains(trigger.query, true) || it.path.contains(trigger.query, true)) }.map { it.name to "@\"${it.path}\" " }
     if (options.isNotEmpty()) LazyColumn(Modifier.heightIn(max = 130.dp).fillMaxWidth()) {
-        items(options.take(8)) { (label, replacement) -> TextButton(onClick = { apply(text.take(trigger.start) + replacement) }) { Text(label) } }
+        items(options.distinctBy { it.second }.take(8), key = { it.second }) { (label, replacement) -> TextButton(onClick = { apply(text.take(trigger.start) + replacement) }) { Text(label) } }
     }
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun WorkspacesScreen(state: AppState, store: WorkflowStore, select: (String, String) -> Unit) {
-    var search by remember { mutableStateOf("") }
-    var creating by remember { mutableStateOf<String?>(null) }
-    var name by remember { mutableStateOf("") }
+    var search by rememberSaveable { mutableStateOf("") }
+    var creating by rememberSaveable { mutableStateOf<String?>(null) }
+    var name by rememberSaveable { mutableStateOf("") }
     var files by remember { mutableStateOf<Pair<String, String>?>(null) }
     OutlinedTextField(search, { search = it }, Modifier.fillMaxWidth(), label = { Text(stringResource(R.string.search_workspaces)) })
     LazyColumn(verticalArrangement = Arrangement.spacedBy(10.dp), contentPadding = PaddingValues(vertical = 12.dp)) {
@@ -354,7 +355,7 @@ private fun FilesBrowser(ws: String, sid: String, state: AppState, store: Workfl
 
 @Composable
 private fun AgentsScreen(state: AppState) {
-    var search by remember { mutableStateOf("") }
+    var search by rememberSaveable { mutableStateOf("") }
     var selected by remember { mutableStateOf<AgentProfile?>(null) }
     val profile = selected
     if (profile != null) {
@@ -381,10 +382,11 @@ private fun AgentsScreen(state: AppState) {
 
 @Composable
 private fun AutomationsScreen(state: AppState, store: WorkflowStore) {
-    var search by remember { mutableStateOf("") }
-    var workItems by remember { mutableStateOf(false) }
-    var editing by remember { mutableStateOf<AutomationItem?>(null) }
-    var create by remember { mutableStateOf(false) }
+    var search by rememberSaveable { mutableStateOf("") }
+    var workItems by rememberSaveable { mutableStateOf(false) }
+    var editingId by rememberSaveable { mutableStateOf<String?>(null) }
+    val editing = state.data.automations.firstOrNull { it.id == editingId }
+    var create by rememberSaveable { mutableStateOf(false) }
     var deleting by remember { mutableStateOf<AutomationItem?>(null) }
     Row {
         FilterChip(!workItems, { workItems = false }, label = { Text(stringResource(R.string.scheduled)) })
@@ -400,30 +402,30 @@ private fun AutomationsScreen(state: AppState, store: WorkflowStore) {
         } else {
             items(state.data.automations.filter { it.name.contains(search, true) || it.prompt.orEmpty().contains(search, true) }, key = { it.id }) { item -> Card(Modifier.fillMaxWidth()) { Column(Modifier.padding(12.dp)) {
                 Row { Text(item.name, Modifier.weight(1f), style = MaterialTheme.typography.titleMedium); Switch(item.isActive, { store.toggle(item) }, enabled = "automation:${item.id}" !in state.workflow.busy) }
-                Text(item.prompt.orEmpty(), maxLines = 3); Text(item.schedule?.displaySummary.orEmpty()); Text(item.nextRunAt.orEmpty())
+                Text(item.prompt.orEmpty(), maxLines = 3); Text(scheduleSummary(item.schedule)); Text(item.nextRunAt.orEmpty())
                 if (item.silentWhenIdle) Text(stringResource(R.string.silent_mode))
                 Row {
                     TextButton(onClick = { store.run(item) }, enabled = "automation:${item.id}" !in state.workflow.busy) { Text(stringResource(R.string.run_now)) }
-                    TextButton(onClick = { editing = item }) { Text(stringResource(R.string.edit)) }
+                    TextButton(onClick = { editingId = item.id }) { Text(stringResource(R.string.edit)) }
                     TextButton(onClick = { deleting = item }) { Text(stringResource(R.string.delete)) }
                 }
             } } }
         }
     }
-    if (create || editing != null) AutomationEditor(editing, state, store) { create = false; editing = null }
+    if (create || editing != null) AutomationEditor(editing, state, store) { create = false; editingId = null }
     deleting?.let { item -> AlertDialog(onDismissRequest = { deleting = null }, title = { Text(stringResource(R.string.delete_automation)) }, text = { Text(item.name) }, confirmButton = { TextButton(onClick = { store.delete(item); deleting = null }) { Text(stringResource(R.string.delete)) } }, dismissButton = { TextButton(onClick = { deleting = null }) { Text(stringResource(R.string.cancel)) } }) }
 }
 
 @Composable
 private fun AutomationEditor(item: AutomationItem?, state: AppState, store: WorkflowStore, dismiss: () -> Unit) {
-    var name by remember { mutableStateOf(item?.name.orEmpty()) }
-    var prompt by remember { mutableStateOf(item?.prompt.orEmpty()) }
-    var kind by remember { mutableStateOf(item?.schedule?.kind ?: "cron") }
-    var value by remember { mutableStateOf(item?.schedule?.let { it.cronExpr ?: it.intervalMs?.div(60000)?.toString() ?: it.runAt }.orEmpty()) }
-    var timezone by remember { mutableStateOf(item?.schedule?.timezone ?: java.util.TimeZone.getDefault().id) }
-    var ws by remember { mutableStateOf(item?.workspaceJid ?: state.data.selectedWorkspaceJid ?: state.data.workspaces.firstOrNull()?.jid.orEmpty()) }
-    var silent by remember { mutableStateOf(item?.silentWhenIdle ?: false) }
-    var submitted by remember { mutableStateOf(false) }
+    var name by rememberSaveable { mutableStateOf(item?.name.orEmpty()) }
+    var prompt by rememberSaveable { mutableStateOf(item?.prompt.orEmpty()) }
+    var kind by rememberSaveable { mutableStateOf(item?.schedule?.kind ?: "cron") }
+    var value by rememberSaveable { mutableStateOf(item?.schedule?.let { it.cronExpr ?: it.intervalMs?.div(60000)?.toString() ?: it.runAt }.orEmpty()) }
+    var timezone by rememberSaveable { mutableStateOf(item?.schedule?.timezone ?: java.util.TimeZone.getDefault().id) }
+    var ws by rememberSaveable { mutableStateOf(item?.workspaceJid ?: state.data.selectedWorkspaceJid ?: state.data.workspaces.firstOrNull()?.jid.orEmpty()) }
+    var silent by rememberSaveable { mutableStateOf(item?.silentWhenIdle ?: false) }
+    var submitted by rememberSaveable { mutableStateOf(false) }
     val busy = "automation:save" in state.workflow.busy
     LaunchedEffect(busy, submitted) { if (submitted && !busy && state.workflow.error == null) dismiss() }
     val validValue = when (kind) { "interval" -> value.toLongOrNull()?.let { it in 1..Int.MAX_VALUE / 60000 } == true; "once" -> runCatching { java.time.Instant.parse(value) }.isSuccess; else -> value.trim().split(Regex("\\s+")).size in 5..6 }
@@ -433,7 +435,7 @@ private fun AutomationEditor(item: AutomationItem?, state: AppState, store: Work
             OutlinedTextField(name, { name = it }, label = { Text(stringResource(R.string.name)) })
             OutlinedTextField(prompt, { prompt = it }, label = { Text(stringResource(R.string.prompt)) }, maxLines = 4)
             if (item == null) state.data.workspaces.forEach { workspace -> FilterChip(ws == workspace.jid, { ws = workspace.jid }, label = { Text(workspace.name) }) }
-            Row { listOf("cron", "interval", "once").forEach { option -> FilterChip(kind == option, { kind = option; value = "" }, label = { Text(option) }) } }
+            Row { listOf("cron", "interval", "once").forEach { option -> FilterChip(kind == option, { kind = option; value = "" }, label = { Text(stringResource(when (option) { "cron" -> R.string.schedule_cron; "interval" -> R.string.schedule_interval_default; else -> R.string.schedule_once })) }) } }
             OutlinedTextField(value, { value = it }, label = { Text(stringResource(when (kind) { "interval" -> R.string.interval_minutes; "once" -> R.string.run_at; else -> R.string.cron_expression })) })
             if (kind == "cron") OutlinedTextField(timezone, { timezone = it }, label = { Text(stringResource(R.string.timezone)) })
             Row { Checkbox(silent, { silent = it }); Text(stringResource(R.string.silent_mode)) }
@@ -456,4 +458,38 @@ private fun workflowStatus(status: String): String = when (status) {
     "failed" -> stringResource(R.string.status_failed)
     "open", "pending" -> stringResource(R.string.status_pending)
     else -> status
+}
+
+@Composable
+private fun localizedPhase(value: String): String = when {
+    value == "压缩上下文中" -> stringResource(R.string.phase_compacting)
+    value == "思考中" -> stringResource(R.string.phase_thinking)
+    value == "回复中" -> stringResource(R.string.phase_reply)
+    value == "等待模型响应" -> stringResource(R.string.phase_awaiting)
+    value == "调用工具中" -> stringResource(R.string.phase_tool)
+    value.startsWith("使用技能 ") -> stringResource(R.string.phase_skill, value.removePrefix("使用技能 "))
+    value.startsWith("调用 ") -> stringResource(R.string.phase_call, value.removePrefix("调用 "))
+    else -> value
+}
+@Composable
+private fun scheduleSummary(schedule: AutomationSchedule?): String = when (schedule?.kind) {
+    "cron" -> schedule.cronExpr ?: stringResource(R.string.schedule_cron)
+    "interval" -> schedule.intervalMs?.let { stringResource(R.string.schedule_interval, maxOf(1, it / 60000)) } ?: stringResource(R.string.schedule_interval_default)
+    "once" -> schedule.runAt ?: stringResource(R.string.schedule_once)
+    else -> stringResource(R.string.schedule_manual)
+}
+
+@Composable
+private fun localizedModelLabel(value: String): String = when (value) {
+    "中转站默认" -> stringResource(R.string.model_relay_default)
+    "自定义模型" -> stringResource(R.string.model_custom)
+    "默认连接失效" -> stringResource(R.string.model_default_missing)
+    "智能体默认" -> stringResource(R.string.model_agent_default)
+    "跟随主智能体" -> stringResource(R.string.model_owner_default)
+    "跟随主 HappyClaw" -> stringResource(R.string.model_system_default)
+    "工作区环境变量" -> stringResource(R.string.model_workspace_env)
+    "未选择模型" -> stringResource(R.string.model_none)
+    "由中转站决定" -> stringResource(R.string.model_provider_default)
+    "默认连接" -> stringResource(R.string.model_default_connection)
+    else -> value
 }

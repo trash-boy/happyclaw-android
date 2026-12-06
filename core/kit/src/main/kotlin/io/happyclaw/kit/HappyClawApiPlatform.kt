@@ -166,16 +166,7 @@ suspend fun HappyClawApiClient.fetchAutomationRuns(id: String): List<AutomationR
 
 suspend fun HappyClawApiClient.fetchWorkItems(): List<WorkItem> {
     val env = request("GET", "/api/work-items", mapOf("needs" to "me"))
-    return rawList(env, "items", "workItems").map {
-        WorkItem(
-            id = it.required("id"),
-            title = it.str("title") ?: it.str("subject") ?: "未命名工作项",
-            status = it.str("status") ?: "open",
-            workspaceName = it.str("workspaceName"),
-            summary = it.str("summary"),
-            updatedAt = it.str("updatedAt"),
-        )
-    }
+    return rawList(env, "items", "workItems").map(::decodeWorkItem)
 }
 
 suspend fun HappyClawApiClient.fetchMemoryItems(
@@ -527,3 +518,45 @@ suspend fun HappyClawApiClient.probeServer(): ServerProbeResult =
     } catch (e: Exception) {
         ServerProbeResult(false, false, false, e.message)
     }
+
+internal fun decodeWorkItem(raw: JsonObject): WorkItem = HappyClawJson.decodeFromJsonElement(JsonObject(raw + mapOf(
+    "title" to JsonPrimitive(raw.str("title") ?: raw.str("subject") ?: raw.required("id")),
+    "status" to JsonPrimitive(raw.str("status") ?: "open"),
+    "summary" to (raw["lastSummary"]?.takeUnless { it == JsonNull } ?: raw["summary"] ?: JsonNull),
+)))
+
+suspend fun HappyClawApiClient.fetchWorkItem(id: String): WorkItem =
+    decodeWorkItem(request("GET", "/api/work-items/${enc(id)}").getValue("item").jsonObject)
+
+suspend fun HappyClawApiClient.actOnWorkItem(id: String, approve: Boolean): WorkItem =
+    decodeWorkItem(request("POST", "/api/work-items/${enc(id)}/${if (approve) "approve" else "stop"}").getValue("item").jsonObject)
+
+suspend fun HappyClawApiClient.fetchMemoryItem(workspaceJid: String, itemId: String): WorkspaceMemoryItem =
+    decode(request("GET", "/api/memory/workspaces/${enc(workspaceJid)}/items/${enc(itemId)}").getValue("item"))
+
+suspend fun HappyClawApiClient.fetchMemoryVersions(workspaceJid: String, itemId: String, cursor: String? = null): MemoryVersionPage =
+    decode(request("GET", "/api/memory/workspaces/${enc(workspaceJid)}/items/${enc(itemId)}/versions", cursor?.let { mapOf("cursor" to it) } ?: emptyMap()))
+
+suspend fun HappyClawApiClient.togglePlugin(id: String, enabled: Boolean) {
+    request("PATCH", "/api/plugins/enabled/${enc(id)}", body = obj("enabled" to enabled))
+}
+
+/** The server owns monetary formatting; keep the wallet value in USD. */
+suspend fun HappyClawApiClient.fetchBillingBalance(): BillingBalance {
+    val balance = request("GET", "/api/billing/my/balance")
+    val subscription = request("GET", "/api/billing/my/subscription")
+    val quota = request("GET", "/api/billing/my/quota")
+    return BillingBalance(
+        planName = (subscription["plan"] as? JsonObject)?.str("name").orEmpty(),
+        balanceDisplay = java.lang.String.format(java.util.Locale.US, "$%.2f", balance.double("balance_usd") ?: 0.0),
+        quotaUsedRatio = (quota.double("warningPercent") ?: 0.0) / 100.0,
+        autoRenew = (subscription["subscription"] as? JsonObject)?.bool("auto_renew") ?: false,
+    )
+}
+
+suspend fun HappyClawApiClient.cancelAutomationRun(id: String, runId: String) {
+    request("POST", "/api/automations/${enc(id)}/runs/${enc(runId)}/cancel")
+}
+suspend fun HappyClawApiClient.markAutomationRunsRead(id: String, runIds: List<String>) {
+    request("POST", "/api/automations/${enc(id)}/runs/read", body = buildJsonObject { put("runIds", JsonArray(runIds.map(::JsonPrimitive))) })
+}

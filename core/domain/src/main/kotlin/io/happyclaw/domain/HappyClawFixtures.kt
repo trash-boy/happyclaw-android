@@ -552,4 +552,12 @@ object HappyClawFixtures {
             connections = modelConnections,
             options = modelOptions,
         )
+    val automationRuns = listOf(
+        AutomationRunRecord("demo-failure", "failed", startedAt = "2026-12-06T02:00:00Z", summary = "演示：外部服务暂不可用，请检查连接后重试"),
+        AutomationRunRecord("demo-success", "success", startedAt = "2026-12-05T02:00:00Z", summary = "检查完成，已整理本周进展。"),
+    )
+    fun memoryVersionPage(item: WorkspaceMemoryItem) = MemoryVersionPage(
+        listOf(item, item.copy(content = "演示历史版本：" + item.content, revision = maxOf(1, item.revision - 1))).distinctBy { it.revision }
+    )
+
 }
