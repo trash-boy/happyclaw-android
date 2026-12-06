@@ -1,0 +1,439 @@
+package io.happyclaw.android
+
+import io.happyclaw.domain.HappyClawFixtures
+import io.happyclaw.kit.*
+import java.time.Instant
+import java.util.UUID
+import kotlinx.coroutines.*
+
+data class ChatSessionState(
+    val messages: List<ChatMessage> = emptyList(),
+    val hasMore: Boolean = false,
+    val loading: Boolean = false,
+    val sending: Boolean = false,
+    val draft: String = "",
+    val images: List<OutgoingImageAttachment> = emptyList(),
+    val mode: FollowUpMode = FollowUpMode.queue,
+    val partial: String = "",
+    val steps: List<StreamingStep> = emptyList(),
+    val streaming: Boolean = false,
+    val phase: String = "",
+    val runId: String? = null,
+    val followUps: List<QueuedFollowUp> = emptyList(),
+    val context: ContextUsage? = null,
+    val model: SessionModelSelectionState? = null,
+    val error: String? = null,
+)
+
+data class WorkflowState(
+    val chats: Map<String, ChatSessionState> = emptyMap(),
+    val files: Map<String, List<WorkspaceFileEntry>> = emptyMap(),
+    val filePaths: Map<String, String> = emptyMap(),
+    val traces: Map<String, TurnTraceData> = emptyMap(),
+    val traceErrors: Set<String> = emptySet(),
+    val loadingTraces: Set<String> = emptySet(),
+    val workItems: List<WorkItem> = emptyList(),
+    val skills: List<SkillItem> = emptyList(),
+    val busy: Set<String> = emptySet(),
+    val error: String? = null,
+    val original: ByteArray? = null,
+)
+
+internal fun AppState.activeKey(): String? = data.selectedWorkspaceJid?.let { ws -> data.selectedSessionId?.let { SessionAddress.runtimeJid(ws, it) } }
+internal fun AppState.composerKey(): String? = activeKey() ?: data.selectedWorkspaceJid?.let { "$it#draft" }
+internal fun AppState.activeChat() = workflow.chats[composerKey()] ?: ChatSessionState()
+
+/** Faithful Apple message reconciliation; tail refreshes preserve paginated history and racing WS arrivals. */
+internal fun mergeMessage(incoming: ChatMessage, existing: ChatMessage) = incoming.copy(
+    content = incoming.content.ifEmpty { existing.content }, turnId = incoming.turnId ?: existing.turnId,
+    steps = incoming.steps?.takeIf { it.isNotEmpty() } ?: existing.steps,
+    attachments = incoming.attachments?.takeIf { it.isNotEmpty() } ?: existing.attachments,
+    hasTrace = incoming.hasTrace ?: existing.hasTrace,
+    deliveryStatus = incoming.deliveryStatus ?: existing.deliveryStatus,
+    deliveryMode = incoming.deliveryMode ?: existing.deliveryMode,
+    deliveryUpdatedAt = incoming.deliveryUpdatedAt ?: existing.deliveryUpdatedAt,
+    deliveryRunId = incoming.deliveryRunId ?: existing.deliveryRunId,
+    sourceKind = incoming.sourceKind ?: existing.sourceKind,
+    workflowRuns = incoming.workflowRuns ?: existing.workflowRuns,
+)
+internal fun favoriteModelKey(option: ModelOptionItem) = "${option.modelConfigId ?: "default"}::${option.model}"
+
+internal fun sameReply(a: ChatMessage, b: ChatMessage) = a.isFromMe && b.isFromMe &&
+    ((!a.turnId.isNullOrEmpty() && a.turnId == b.turnId) || (a.content.isNotBlank() && a.content.trim() == b.content.trim()))
+
+internal fun mergeMessageLists(fresh: List<ChatMessage>, existing: List<ChatMessage>): List<ChatMessage> {
+    if (fresh.isEmpty()) return existing
+    val oldest = fresh.minOf { it.displayTimestamp }
+    val newest = fresh.maxOf { it.displayTimestamp }
+    val merged = fresh.map { msg ->
+        val old = existing.find { it.id == msg.id }
+            ?: existing.find { msg.isFromMe && it.isFromMe && !msg.turnId.isNullOrEmpty() && it.turnId == msg.turnId }
+            ?: existing.find { msg.isFromMe && it.isFromMe && it.id.startsWith("reply-") && msg.content.isNotBlank() && it.content.trim() == msg.content.trim() }
+        if (old == null) msg else mergeMessage(msg, old)
+    }.distinctBy { it.id }.toMutableList()
+    existing.forEach { old ->
+        if (merged.none { it.id == old.id || (old.id.startsWith("reply-") && sameReply(it, old)) } &&
+            (old.id.startsWith("reply-") || old.displayTimestamp < oldest || old.displayTimestamp > newest)) merged += old
+    }
+    return merged.sortedWith(compareBy<ChatMessage> { it.displayTimestamp }.thenBy { it.id })
+}
+
+class WorkflowStore(
+    private val service: () -> AppService?,
+    private val scope: () -> CoroutineScope,
+    private val state: () -> AppState,
+    private val update: (((AppState) -> AppState) -> Unit),
+    private val unauthorized: suspend () -> Unit,
+    private val onMutation: () -> Unit = {},
+    private val clockMs: () -> Long = System::currentTimeMillis,
+) {
+    private val pendingDeltas = mutableMapOf<String, MutableList<StreamEventPayload>>()
+    private var flushJob: Job? = null
+    private var lastFlushAt = Long.MIN_VALUE / 2
+    private val reducers = mutableMapOf<String, StreamTurnReducer>()
+    private val synthetic = mutableMapOf<String, String>()
+    private val unmatched = mutableMapOf<String, String>()
+    private val started = mutableMapOf<String, MutableList<String>>()
+    private val demoJobs = mutableMapOf<String, Job>()
+    var generation: Long = 0
+        private set
+    fun reset() { flushJob?.cancel(); flushJob = null; pendingDeltas.clear(); lastFlushAt = Long.MIN_VALUE / 2; generation++; reducers.clear(); started.clear(); synthetic.clear(); unmatched.clear(); demoJobs.clear() }
+    private fun chat(key: String) = state().workflow.chats[key] ?: ChatSessionState()
+    private fun edit(key: String, block: (ChatSessionState) -> ChatSessionState) = update { it.copy(workflow = it.workflow.copy(chats = it.workflow.chats + (key to block(it.workflow.chats[key] ?: ChatSessionState())))) }
+    private fun work(block: (WorkflowState) -> WorkflowState) = update { it.copy(workflow = block(it.workflow)) }
+    private fun reducer(key: String) = reducers.getOrPut(key) { StreamTurnReducer() }
+    private fun publish(key: String) { val r = reducer(key); edit(key) { it.copy(partial = r.partialText, steps = r.steps, streaming = r.isStreaming, phase = r.phaseLabel) } }
+    private fun command(id: String, block: suspend () -> Unit): Job? {
+        if (id in state().workflow.busy) return null
+        work { it.copy(busy = it.busy + id, error = null) }
+        return scope().launch {
+            try { block(); ensureActive(); onMutation() }
+            catch (e: CancellationException) { throw e }
+            catch (e: Exception) { ensureActive(); if (e is HappyClawApiError.Unauthorized) unauthorized() else work { it.copy(error = e.message ?: "") } }
+            finally { if (isActive) work { it.copy(busy = it.busy - id) } }
+        }
+    }
+    private suspend fun <T> guarded(block: suspend () -> T): T { val result = block(); currentCoroutineContext().ensureActive(); return result }
+    private fun now(key: String): String {
+        val last = chat(key).messages.maxOfOrNull { it.displayTimestamp }?.let { runCatching { Instant.parse(it) }.getOrNull() }
+        return maxOf(Instant.now(), last?.plusMillis(1) ?: Instant.EPOCH).toString()
+    }
+    private fun insert(key: String, incoming: ChatMessage) {
+        val message = incoming.copy(chatJid = key)
+        edit(key) { current ->
+            val list = current.messages.toMutableList()
+            val isSynthetic = message.id.startsWith("reply-")
+            var idx = list.indexOfFirst { it.id == message.id }
+            if (idx < 0 && message.isFromMe) {
+                val candidate = if (isSynthetic) unmatched[key] else synthetic[key]
+                idx = list.indexOfLast { it.id == candidate && sameReply(it, message) }
+            }
+            if (idx < 0) {
+                list += message
+                if (message.isFromMe) {
+                    if (isSynthetic) synthetic[key] = message.id else unmatched[key] = message.id
+                }
+            } else {
+                list[idx] = if (isSynthetic && !list[idx].id.startsWith("reply-")) mergeMessage(list[idx], message) else mergeMessage(message, list[idx])
+                if (message.isFromMe) {
+                    if (isSynthetic) unmatched.remove(key) else synthetic.remove(key)
+                }
+            }
+            if (!message.isFromMe) { synthetic.remove(key); unmatched.remove(key) }
+            current.copy(messages = list.sortedWith(compareBy<ChatMessage> { it.displayTimestamp }.thenBy { it.id }))
+        }
+    }
+    private fun start(key: String, run: String?) {
+        val recent = started.getOrPut(key) { mutableListOf() }
+        if (!run.isNullOrEmpty() && run in recent) return
+        val r = reducer(key)
+        if (!run.isNullOrEmpty()) { if (chat(key).runId != null && chat(key).runId != run) r.reset(); recent += run; while (recent.size > 8) recent.removeAt(0) }
+        if (!r.isStreaming) { r.reset(); r.start() }
+        edit(key) { it.copy(runId = run ?: it.runId, error = null) }; publish(key)
+    }
+    private fun commitReply(key: String, text: String, run: String?) {
+        val r = reducer(key); r.finish()
+        if (text.isNotEmpty() || r.steps.isNotEmpty()) insert(key, ChatMessage("reply-${run ?: UUID.randomUUID()}", key, "assistant", "HappyClaw", text, now(key), true, turnId = run, steps = r.steps))
+        r.reset(); publish(key)
+    }
+    /** Like Apple, limit high-frequency text/thinking publishes to one per 50ms. */
+    private fun flushDeltas() {
+        flushJob?.cancel()
+        flushJob = null
+        val pending = pendingDeltas.toMap()
+        pendingDeltas.clear()
+        pending.forEach { (key, events) -> events.forEach { reducer(key).apply(it) }; publish(key) }
+        if (pending.isNotEmpty()) lastFlushAt = clockMs()
+    }
+
+    fun handle(event: HappyClawSocketEvent) {
+        if (event is HappyClawSocketEvent.StreamEvent && event.payload.eventType in listOf("text_delta", "thinking_delta") && clockMs() - lastFlushAt < 50) {
+            pendingDeltas.getOrPut(event.chatJid) { mutableListOf() }.add(event.payload)
+            if (flushJob?.isActive != true) flushJob = scope().launch { delay(50); flushJob = null; flushDeltas() }
+            return
+        }
+        // Terminal events and snapshots must see every buffered delta before reconciliation.
+        flushDeltas()
+        when (event) {
+            HappyClawSocketEvent.Connected -> { update { it.copy(wsConnected = true) }; loadSession() }
+            is HappyClawSocketEvent.Disconnected -> update { it.copy(wsConnected = false) }
+            is HappyClawSocketEvent.Resumed -> if (event.gap) loadSession()
+            is HappyClawSocketEvent.StreamEvent -> { reducer(event.chatJid).apply(event.payload); publish(event.chatJid); lastFlushAt = clockMs() }
+            is HappyClawSocketEvent.RunStarted -> start(event.chatJid, event.runId)
+            is HappyClawSocketEvent.StreamSnapshot -> { start(event.chatJid, event.runId); reducer(event.chatJid).applySnapshot(event.snapshot); publish(event.chatJid) }
+            is HappyClawSocketEvent.ActiveRunSnapshot -> {
+                event.runs.forEach { start(it.chatJid, it.runId) }
+                val active = event.runs.map { it.chatJid }.toSet() + event.queuedChatJids
+                reducers.keys.toList().filter { it !in active }.forEach { reducer(it).finish(); edit(it) { c -> c.copy(runId = null) }; publish(it) }
+            }
+            is HappyClawSocketEvent.NewMessage -> {
+                val m = event.message
+                val terminal = m.isFromMe && m.sourceKind in listOf(null, "sdk_final", "interrupt_partial", "legacy")
+                insert(event.chatJid, if (terminal && m.steps.isNullOrEmpty()) m.copy(steps = reducer(event.chatJid).steps) else m)
+                if (terminal) { reducer(event.chatJid).reset(); publish(event.chatJid) }
+            }
+            is HappyClawSocketEvent.MessageDeleted -> edit(event.chatJid) { it.copy(messages = it.messages.filterNot { m -> m.id == event.messageId }, followUps = it.followUps.filterNot { m -> m.id == event.messageId }) }
+            is HappyClawSocketEvent.MessageTrace -> edit(event.chatJid) { it.copy(messages = it.messages.map { m -> if (m.id == event.messageId) m.copy(turnId = m.turnId ?: event.turnId, hasTrace = true) else m }) }
+            is HappyClawSocketEvent.FollowUpUpdate -> {
+                edit(event.chatJid) { it.copy(followUps = event.items, messages = it.messages.map { m ->
+                    val item = event.items.find { q -> q.id == m.id }
+                    val t = event.transition?.takeIf { t -> t.id == m.id }
+                    m.copy(content = item?.content ?: m.content, attachments = item?.attachments ?: m.attachments,
+                        deliveryStatus = t?.deliveryStatus ?: item?.deliveryStatus ?: m.deliveryStatus,
+                        deliveryUpdatedAt = t?.deliveryUpdatedAt ?: item?.deliveryUpdatedAt ?: m.deliveryUpdatedAt,
+                        deliveryRunId = t?.deliveryRunId ?: m.deliveryRunId)
+                }) }
+                if (event.transition?.deliveryStatus == "released" && chat(event.chatJid).messages.none { it.id == event.transition?.id }) loadSession(event.chatJid)
+            }
+            is HappyClawSocketEvent.AgentReply -> if (event.runId == null || chat(event.chatJid).runId == null || event.runId == chat(event.chatJid).runId) commitReply(event.chatJid, event.text.ifEmpty { reducer(event.chatJid).partialText }, event.runId)
+            is HappyClawSocketEvent.RunFinished -> {
+                if (event.runId != null && chat(event.chatJid).runId != null && event.runId != chat(event.chatJid).runId) return
+                val r = reducer(event.chatJid)
+                if (r.partialText.isNotBlank()) commitReply(event.chatJid, r.partialText, event.runId) else { r.finish(); publish(event.chatJid) }
+                edit(event.chatJid) { it.copy(runId = null) }
+                loadSession(event.chatJid)
+                if (!state().isDemo) scope().launch { delay(700); loadSession(event.chatJid) }
+            }
+            is HappyClawSocketEvent.AgentError -> {
+                val r = reducer(event.chatJid); commitReply(event.chatJid, r.partialText, chat(event.chatJid).runId)
+                edit(event.chatJid) { it.copy(error = event.message, runId = null) }
+            }
+        }
+    }
+
+    fun loadSession(key: String? = state().activeKey(), older: Boolean = false): Job? {
+        key ?: return null
+        if (state().isDemo && chat(key).model == null) edit(key) { it.copy(model = HappyClawFixtures.demoModelSelectionState) }
+        if (state().isDemo || state().offline || chat(key).loading || (older && !chat(key).hasMore)) return null
+        val api = service() ?: return null
+        val (ws, sid) = SessionAddress.split(key); sid ?: return null
+        edit(key) { it.copy(loading = true, error = null) }
+        return scope().launch {
+            try {
+                val before = if (older) chat(key).messages.firstOrNull()?.timestamp else null
+                val page = guarded { api.messages(ws, sid, before) }
+                edit(key) { c ->
+                    val new = page.messages.map { it.copy(chatJid = key) }.filter { m -> c.messages.none { it.id == m.id } }
+                    c.copy(messages = if (older) (new + c.messages).sortedBy { it.displayTimestamp } else mergeMessageLists(page.messages.map { it.copy(chatJid = key) }, c.messages),
+                        hasMore = if (older) page.hasMore && new.isNotEmpty() else page.hasMore || c.hasMore)
+                }
+                if (!older) {
+                    // Older servers may lack one metadata endpoint; retain the healthy parts.
+                    suspend fun part(block: suspend () -> Unit) {
+                        try { block() }
+                        catch (e: CancellationException) { throw e }
+                        catch (e: HappyClawApiError.Unauthorized) { throw e }
+                        catch (e: Exception) { currentCoroutineContext().ensureActive(); edit(key) { it.copy(error = e.message) } }
+                    }
+                    part { val queue = guarded { api.followUps(key) }; handle(HappyClawSocketEvent.FollowUpUpdate(key, queue, null)) }
+                    part { val context = guarded { api.context(ws, sid) }; edit(key) { it.copy(context = context) } }
+                    part { val model = guarded { api.model(ws, sid) }; edit(key) { it.copy(model = model) } }
+                    part { val files = guarded { api.files(ws, sid, "") }; work { it.copy(files = it.files + (ws to files), filePaths = it.filePaths + (ws to "")) } }
+                    part { val skills = guarded { api.skills() }; work { it.copy(skills = skills) } }
+                }
+            } catch (e: CancellationException) { throw e }
+            catch (e: Exception) { ensureActive(); if (e is HappyClawApiError.Unauthorized) unauthorized() else edit(key) { it.copy(error = e.message) } }
+            finally { if (isActive) edit(key) { it.copy(loading = false) } }
+        }
+    }
+    fun draft(text: String) { state().composerKey()?.let { key -> edit(key) { it.copy(draft = text) } } }
+    fun mode(mode: FollowUpMode) { state().composerKey()?.let { key -> edit(key) { it.copy(mode = mode) } } }
+    fun addImage(image: OutgoingImageAttachment, key: String? = state().composerKey()) { key?.let { edit(it) { c -> c.copy(images = (c.images + image).take(10)) } } }
+    fun removeImage(id: String) { state().composerKey()?.let { key -> edit(key) { it.copy(images = it.images.filterNot { a -> a.id == id }) } } }
+    fun send(override: String? = null): Job? {
+        val ws = state().data.selectedWorkspaceJid ?: state().data.workspaces.firstOrNull()?.jid ?: return null
+        val sid = state().data.selectedSessionId ?: state().data.sessionsByWorkspace[ws]?.firstOrNull()?.id
+        if (sid == null) {
+            val pending = chat("$ws#draft")
+            return command("send-create") {
+                val created = createSessionNow(ws, "")
+                edit(SessionAddress.runtimeJid(ws, created.id)) { it.copy(draft = pending.draft, images = pending.images, mode = pending.mode) }
+                edit("$ws#draft") { it.copy(draft = "", images = emptyList()) }
+                send(override)
+            }
+        }
+        val key = SessionAddress.runtimeJid(ws, sid)
+        val c = chat(key); val text = (override ?: c.draft).trim(); val images = if (override == null) c.images else emptyList()
+        if ((text.isEmpty() && images.isEmpty()) || c.sending && !state().isDemo) return null
+        edit(key) { it.copy(sending = true, error = null, mode = FollowUpMode.queue) }
+        return scope().launch {
+            try {
+                if (state().isDemo) {
+                    edit(key) { it.copy(draft = if (override == null) "" else it.draft, images = if (override == null) emptyList() else it.images) }
+                    if (c.streaming) {
+                        val id = "demo-q-${UUID.randomUUID()}"
+                        edit(key) { it.copy(followUps = it.followUps + QueuedFollowUp(id, key, "demo", "我", text, now(key), "queued", c.mode.rawValue, attachments = images.map { a -> a.asMessageAttachment() })) }
+                    } else simulate(key, text, images)
+                } else {
+                    val response = guarded { requireNotNull(service()).send(ws, sid, text, images, c.mode, UUID.randomUUID().toString()) }
+                    edit(key) { it.copy(draft = if (override == null && it.draft == c.draft) "" else it.draft, images = if (override == null) it.images.filterNot { a -> a.id in images.map { i -> i.id } } else it.images) }
+                    if (response.cleared == true) { reducer(key).reset(); edit(key) { it.copy(messages = emptyList(), followUps = emptyList()) }; publish(key) }
+                    else {
+                        val msg = ChatMessage(response.messageId ?: UUID.randomUUID().toString(), key, state().currentUser?.id ?: "me", state().currentUser?.displayName ?: "我", text, response.timestamp ?: now(key), attachments = images.map { it.asMessageAttachment() }, deliveryStatus = if (response.disposition == "queued") "queued" else null, deliveryMode = c.mode.rawValue)
+                        insert(key, msg)
+                        if (response.disposition == "started") start(key, response.runId)
+                        if (response.disposition == "queued" && chat(key).followUps.none { it.id == msg.id }) edit(key) { it.copy(followUps = it.followUps + QueuedFollowUp(msg.id, key, msg.sender, msg.senderName, text, msg.timestamp, "queued", c.mode.rawValue, attachments = msg.attachments)) }
+                    }
+                }
+            } catch (e: CancellationException) { throw e }
+            catch (e: Exception) { ensureActive(); if (e is HappyClawApiError.Unauthorized) unauthorized() else edit(key) { it.copy(error = e.message) } }
+            finally { if (isActive) edit(key) { it.copy(sending = false) } }
+        }
+    }
+    private suspend fun simulate(key: String, prompt: String, images: List<OutgoingImageAttachment>) {
+        insert(key, ChatMessage("demo-u-${UUID.randomUUID()}", key, "demo", "我", prompt, now(key), attachments = images.map { it.asMessageAttachment() }))
+        val r = reducer(key); r.reset(); r.start(); r.apply(StreamEventPayload("thinking_delta", text = "正在理解你的意图并检索工作区上下文与持久记忆…")); publish(key)
+        val job = currentCoroutineContext()[Job]!!; demoJobs[key] = job
+        delay(380); r.apply(StreamEventPayload("tool_use_start", toolUseId = "demo-tool-1", toolName = "workspace_memory_search")); publish(key)
+        delay(420); r.apply(StreamEventPayload("tool_use_end", toolUseId = "demo-tool-1"))
+        val chunks = listOf("已收到你的请求：**「$prompt」**。\n\n", "在当前 Demo 模式下，你可以继续体验：\n", "- 切换底部导航栏查看 **对话 / 工作区 / 智能体 / 自动化 / 平台**\n", "- 进入「平台 → 外观与主题」实时切换 **Claude 暖陶土 / HappyClaw 翡翠青 / 极简石墨** 色板与衬线字体\n", "- 点击右上角信息按钮打开 **会话检查器** 查看上下文用量与模型切换。")
+        chunks.forEach { r.apply(StreamEventPayload("text_delta", text = it)); publish(key); delay(220) }
+        commitReply(key, r.partialText, "demo-${UUID.randomUUID()}"); demoJobs.remove(key)
+    }
+    fun stop(): Job? { val key = state().activeKey() ?: return null; return command("stop:$key") {
+        if (state().isDemo) { demoJobs.remove(key)?.cancel(); edit(key) { it.copy(sending = false) } } else {
+            val (ws, sid) = SessionAddress.split(key); guarded { service()!!.stop(ws, sid!!) }
+        }
+        commitReply(key, reducer(key).partialText, chat(key).runId)
+    } }
+    fun followUp(id: String, action: FollowUpQueueAction, content: String? = null): Job? {
+        val key = state().activeKey() ?: return null
+        return command("follow:$id") {
+            if (state().isDemo) {
+                val items = chat(key).followUps.toMutableList(); val i = items.indexOfFirst { it.id == id }; if (i < 0) return@command
+                when (action) {
+                    FollowUpQueueAction.edit -> { require(!content.isNullOrBlank()); items[i] = items[i].copy(content = content.trim()) }
+                    FollowUpQueueAction.moveUp -> if (i > 0) java.util.Collections.swap(items, i, i - 1)
+                    FollowUpQueueAction.moveDown -> if (i < items.lastIndex) java.util.Collections.swap(items, i, i + 1)
+                    else -> { val item = items.removeAt(i); if (action != FollowUpQueueAction.cancel) insert(key, ChatMessage(item.id, key, item.sender, item.senderName, item.content, now(key), deliveryStatus = "released", attachments = item.attachments)) }
+                }
+                handle(HappyClawSocketEvent.FollowUpUpdate(key, items, null))
+            } else {
+                val api = service()!!
+                var response: FollowUpActionResponse? = null
+                var failure: Exception? = null
+                try {
+                    response = guarded { api.followUp(key, id, action, if (action in listOf(FollowUpQueueAction.steer, FollowUpQueueAction.interruptAndRun)) chat(key).runId else null, content) }
+                } catch (e: CancellationException) { throw e }
+                catch (e: HappyClawApiError.Unauthorized) { throw e }
+                catch (e: Exception) { failure = e }
+                try {
+                    val items = guarded { api.followUps(key) }; handle(HappyClawSocketEvent.FollowUpUpdate(key, items, null))
+                } catch (e: CancellationException) { throw e }
+                catch (e: HappyClawApiError.Unauthorized) { throw e }
+                catch (e: Exception) { if (failure == null) failure = e }
+                failure?.let { throw it }
+                check(response?.ok == true) { response?.message ?: response?.error.orEmpty() }
+            }
+        }
+    }
+    fun trace(message: ChatMessage, force: Boolean = false): Job? {
+        val turn = message.turnId ?: return null; val key = "${message.chatJid}:$turn"
+        if (!force && key in state().workflow.traces || key in state().workflow.loadingTraces) return null
+        return command("trace:$key") {
+            work { it.copy(loadingTraces = it.loadingTraces + key, traceErrors = it.traceErrors - key) }
+            try {
+                val result = if (state().isDemo) TurnTraceData(turn, steps = message.steps) else guarded { service()!!.trace(message.chatJid, turn) }
+                work { it.copy(traces = it.traces + (key to result)) }
+            } catch (e: CancellationException) { throw e }
+            catch (e: Exception) { currentCoroutineContext().ensureActive(); work { it.copy(traceErrors = it.traceErrors + key) }; throw e }
+            finally { if (currentCoroutineContext().isActive) work { it.copy(loadingTraces = it.loadingTraces - key) } }
+        }
+    }
+    fun toggleFavorite(option: ModelOptionItem) {
+        val key = favoriteModelKey(option)
+        update { current ->
+            val favorites = current.data.favoriteModelKeys
+            current.copy(data = current.data.copy(favoriteModelKeys = if (key in favorites) favorites - key else listOf(key) + favorites))
+        }
+        onMutation()
+    }
+
+    fun setModel(config: String?, model: String?, effort: String?): Job? { val key = state().activeKey() ?: return null
+        return command("model:$key") {
+            val (ws, sid) = SessionAddress.split(key)
+            val result = if (state().isDemo) (chat(key).model ?: HappyClawFixtures.demoModelSelectionState).copy(selectedModelConfigId = config, selectedModel = model, selectedEffort = effort)
+            else guarded { service()!!.setModel(ws, sid!!, config, model, effort) }
+            edit(key) { it.copy(model = result) }
+        }
+    }
+    fun files(ws: String, sid: String, path: String = "") = command("files:$ws") {
+        val entries = if (state().isDemo) HappyClawFixtures.files.filter { path.isEmpty() || it.path.startsWith(path) } else guarded { service()!!.files(ws, sid, path) }
+        work { it.copy(files = it.files + (ws to entries), filePaths = it.filePaths + (ws to path)) }
+    }
+    fun upload(ws: String, sid: String, name: String, bytes: ByteArray, mime: String) = command("upload:$ws") {
+        val path = state().workflow.filePaths[ws].orEmpty()
+        val results = if (state().isDemo) listOf(UploadedFileResult(name, listOf(path, name).filter { it.isNotEmpty() }.joinToString("/"), bytes.size)) else guarded { service()!!.upload(ws, name, bytes, mime, path) }
+        if (state().isDemo) work { it.copy(files = it.files + (ws to (it.files[ws].orEmpty() + results.map { f -> WorkspaceFileEntry(f.name, f.path, "file", f.size) }))) }
+        else { val entries = guarded { service()!!.files(ws, sid, path) }; work { it.copy(files = it.files + (ws to entries)) } }
+    }
+    fun original(message: ChatMessage, index: Int) = command("original") {
+        val image = message.attachments?.getOrNull(index) ?: return@command
+        val bytes = if (image.hasOriginal == true && !state().isDemo) guarded { service()!!.original(message.chatJid, message.id, index) } else image.decodedData
+        work { it.copy(original = bytes) }
+    }
+    fun dismissOriginal() = work { it.copy(original = null) }
+    fun pin(ws: WorkspaceGroup) = command("pin:${ws.jid}") {
+        val at = if (state().isDemo) if (ws.isPinned) null else Instant.now().toString() else guarded { service()!!.pinWorkspace(ws.jid, !ws.isPinned) }
+        update { it.copy(data = it.data.copy(workspaces = it.data.workspaces.map { w -> if (w.jid == ws.jid) w.copy(pinnedAt = at) else w }.sortedWith(compareByDescending<WorkspaceGroup> { w -> w.isMyHome == true }.thenByDescending { w -> w.isPinned }.thenByDescending { w -> w.pinnedAt.orEmpty() }.thenByDescending { w -> w.lastMessageTime.orEmpty() }))) }
+    }
+    fun pin(ws: String, session: SessionInfo) = command("pin:$ws:${session.id}") {
+        val at = if (state().isDemo) if (session.isPinned) null else Instant.now().toString() else guarded { service()!!.pinSession(ws, session.id, !session.isPinned) }
+        update { it.copy(data = it.data.copy(sessionsByWorkspace = it.data.sessionsByWorkspace + (ws to SessionOrdering.sort(it.data.sessionsByWorkspace[ws].orEmpty().map { s -> if (s.id == session.id) s.copy(pinnedAt = at) else s })))) }
+    }
+    private suspend fun createSessionNow(ws: String, name: String): SessionInfo {
+        val session = if (state().isDemo) SessionInfo(UUID.randomUUID().toString(), name.trim(), createdAt = Instant.now().toString()) else guarded { service()!!.createSession(ws, name) }
+        update { it.copy(data = it.data.copy(sessionsByWorkspace = it.data.sessionsByWorkspace + (ws to SessionOrdering.sort(listOf(session) + it.data.sessionsByWorkspace[ws].orEmpty())), selectedWorkspaceJid = ws, selectedSessionId = session.id)) }
+        loadSession(); return session
+    }
+    fun createSession(ws: String, name: String) = command("create:$ws") { createSessionNow(ws, name) }
+    fun toggle(item: AutomationItem) = command("automation:${item.id}") {
+        val updated = if (state().isDemo) item.copy(status = if (item.isActive) "paused" else "active")
+            else guarded { service()!!.toggleAutomation(item.id, !item.isActive) } ?: item
+        update { it.copy(data = it.data.copy(automations = it.data.automations.map { a -> if (a.id == item.id) updated else a })) }
+    }
+    fun run(item: AutomationItem) = command("automation:${item.id}") {
+        if (!state().isDemo) {
+            val api = service()!!
+            guarded { api.runAutomation(item.id) }
+            val automations = guarded { api.automations() }
+            update { it.copy(data = it.data.copy(automations = automations)) }
+            val items = guarded { api.workItems() }
+            work { it.copy(workItems = items) }
+        } else work { it.copy(workItems = it.workItems + WorkItem(UUID.randomUUID().toString(), item.name, "running", summary = item.prompt)) }
+    }
+    fun save(item: AutomationItem, create: Boolean) = command("automation:save") {
+        require(item.name.isNotBlank()); require(item.schedule != null)
+        val result = if (state().isDemo) item.copy(id = if (create) UUID.randomUUID().toString() else item.id) else guarded { service()!!.saveAutomation(item, create) }
+        update { it.copy(data = it.data.copy(automations = it.data.automations.filterNot { a -> a.id == result.id } + result)) }
+    }
+    fun delete(item: AutomationItem) = command("automation:${item.id}") {
+        if (!state().isDemo) guarded { service()!!.deleteAutomation(item.id) }
+        update { it.copy(data = it.data.copy(automations = it.data.automations.filterNot { a -> a.id == item.id })) }
+    }
+    fun seedDemo() {
+        val key = state().activeKey() ?: return
+        edit(key) { it.copy(messages = HappyClawFixtures.initialMessages, context = ContextUsage(48200, 200000, 24.1), model = HappyClawFixtures.demoModelSelectionState) }
+        work { it.copy(files = state().data.workspaces.associate { w -> w.jid to HappyClawFixtures.files }, skills = HappyClawFixtures.skills, workItems = HappyClawFixtures.workItems) }
+    }
+}

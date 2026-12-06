@@ -29,7 +29,7 @@ class AppStoreTest {
     private fun TestScope.store(autoRestore: Boolean = false, factory: ((String, String?) -> AppService)? = null) = AppStore(
         credentials, appearance, factory ?: { _, _ -> creates++; service }, snapshots,
         socketFactory = { sockets++; object : AppSocket {
-            override val connected = flow { socketError?.let { throw it }; emitAll(socketEvents) }
+            override val events = flow { socketError?.let { throw it }; emitAll(socketEvents.map { if (it) HappyClawSocketEvent.Connected else HappyClawSocketEvent.Disconnected(null) }) }
             override fun close() { socketCloses++ }
         } },
         scope = CoroutineScope(SupervisorJob() + StandardTestDispatcher(testScheduler)), autoRestore = autoRestore,
@@ -135,7 +135,8 @@ class AppStoreTest {
             store.restoreSavedSession(); advanceUntilIdle()
             assertEquals(saved, credentials.value)
             assertEquals(0, credentials.clears)
-            assertEquals(ConnectionState.signedOut, store.state.value.connection)
+            assertEquals(ConnectionState.connected, store.state.value.connection)
+            assertTrue(store.state.value.offline)
         }
         service.meError = HappyClawApiError.Unauthorized()
         store.restoreSavedSession(); advanceUntilIdle()

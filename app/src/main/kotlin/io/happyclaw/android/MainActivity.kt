@@ -20,6 +20,7 @@ import io.happyclaw.design.HappyClawTheme
 import io.happyclaw.domain.*
 
 class AppViewModel(private val store: AppStore) : ViewModel() {
+    val workflows = store.workflows
     val state = store.state
     val appearance = store.appearance
     fun signIn(server: String, username: String, password: String) { store.signIn(server, username, password) }
@@ -56,28 +57,30 @@ class MainActivity : ComponentActivity() {
             val state by model.state.collectAsState()
             val appearance by model.appearance.collectAsState()
             HappyClawTheme(appearance) {
-                Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
-                    Column(Modifier.fillMaxSize().safeDrawingPadding()) {
-                        state.banner?.let { message ->
-                            Card(Modifier.fillMaxWidth()) {
-                                Text(message.text(), Modifier.padding(horizontal = 16.dp))
-                                TextButton(onClick = model::dismissBanner) { Text(androidx.compose.ui.res.stringResource(R.string.dismiss)) }
+                CompositionLocalProvider(LocalChatAppearance provides appearance) {
+                    Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
+                        Column(Modifier.fillMaxSize().safeDrawingPadding()) {
+                            state.banner?.let { message ->
+                                Card(Modifier.fillMaxWidth()) {
+                                    Text(message.text(), Modifier.padding(horizontal = 16.dp))
+                                    TextButton(onClick = model::dismissBanner) { Text(androidx.compose.ui.res.stringResource(R.string.dismiss)) }
+                                }
+                            }
+                            Box(Modifier.weight(1f)) {
+                                val connected = state.connection == ConnectionState.connected
+                                key(connected) {
+                                    if (connected) MainShell(model, state, appearance, ::scanPairing)
+                                    else LoginNavigation(model, state, appearance, ::scanPairing)
+                                }
                             }
                         }
-                        Box(Modifier.weight(1f)) {
-                            val connected = state.connection == ConnectionState.connected
-                            key(connected) {
-                                if (connected) MainShell(model, state, appearance, ::scanPairing)
-                                else LoginNavigation(model, state, appearance, ::scanPairing)
-                            }
+                        state.pendingPairing?.let { link ->
+                            AlertDialog(onDismissRequest = model::dismissPairing,
+                                title = { Text(androidx.compose.ui.res.stringResource(R.string.pair_title)) },
+                                text = { Text(androidx.compose.ui.res.stringResource(R.string.pair_message, link.serverURL)) },
+                                confirmButton = { TextButton(onClick = model::confirmPairing) { Text(androidx.compose.ui.res.stringResource(R.string.pair_confirm)) } },
+                                dismissButton = { TextButton(onClick = model::dismissPairing) { Text(androidx.compose.ui.res.stringResource(R.string.cancel)) } })
                         }
-                    }
-                    state.pendingPairing?.let { link ->
-                        AlertDialog(onDismissRequest = model::dismissPairing,
-                            title = { Text(androidx.compose.ui.res.stringResource(R.string.pair_title)) },
-                            text = { Text(androidx.compose.ui.res.stringResource(R.string.pair_message, link.serverURL)) },
-                            confirmButton = { TextButton(onClick = model::confirmPairing) { Text(androidx.compose.ui.res.stringResource(R.string.pair_confirm)) } },
-                            dismissButton = { TextButton(onClick = model::dismissPairing) { Text(androidx.compose.ui.res.stringResource(R.string.cancel)) } })
                     }
                 }
             }

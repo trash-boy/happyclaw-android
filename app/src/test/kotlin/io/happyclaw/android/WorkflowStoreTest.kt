@@ -1,0 +1,345 @@
+package io.happyclaw.android
+
+import io.happyclaw.domain.*
+import io.happyclaw.kit.*
+import java.io.IOException
+import kotlinx.coroutines.*
+import kotlinx.coroutines.flow.*
+import kotlinx.coroutines.test.*
+import org.junit.After
+import org.junit.Assert.*
+import org.junit.Test
+
+/** Ports the Apple AppStore chat/follow-up/pagination race cases through the real Android store. */
+@OptIn(ExperimentalCoroutinesApi::class)
+class WorkflowStoreTest {
+    private val stores = mutableListOf<AppStore>()
+    private val api by lazy { WorkflowFake() }
+    private val events = MutableSharedFlow<HappyClawSocketEvent>()
+    private val credentials = MemoryCredentials()
+    private val snapshots = MemorySnapshots()
+    private val network = MutableStateFlow(false)
+    private val ws = "web:main"
+    private val key = "$ws#agent:s1"
+    private fun TestScope.store(): AppStore = AppStore(credentials, MemoryAppearance(), { _, _ -> api }, snapshots,
+        socketFactory = { object : AppSocket { override val events = this@WorkflowStoreTest.events; override fun close() {} } },
+        scope = CoroutineScope(SupervisorJob() + StandardTestDispatcher(testScheduler)), autoRestore = false,
+        networkMonitor = object : NetworkMonitor { override val available = network }, streamClock = { testScheduler.currentTime },
+    ).also { stores += it }
+    private suspend fun TestScope.live(): AppStore { val s = store(); s.signIn("https://claw.example", "alice", "pw"); advanceUntilIdle(); return s }
+    private fun AppStore.chat(k: String = key) = state.value.workflow.chats[k] ?: ChatSessionState()
+    private fun msg(id: String, minute: Int, content: String = id, assistant: Boolean = false, turn: String? = null, source: String? = null) = ChatMessage(id, key, if (assistant) "assistant" else "u", "name", content, "2026-12-06T00:${minute.toString().padStart(2, '0')}:00Z", assistant, turnId = turn, sourceKind = source)
+    private fun AppStore.event(event: HappyClawSocketEvent) = workflows.handle(event)
+    private fun AppStore.delta(type: String, text: String? = null, k: String = key) = event(HappyClawSocketEvent.StreamEvent(k, StreamEventPayload(type, text = text)))
+    @After fun close() { stores.forEach { it.close() } }
+
+    @Test fun socketEventsActuallyReachReducerAndConnectionState() = runTest {
+        val s = live()
+        events.emit(HappyClawSocketEvent.Connected); runCurrent()
+        events.emit(HappyClawSocketEvent.RunStarted(key, "r1"))
+        events.emit(HappyClawSocketEvent.StreamEvent(key, StreamEventPayload("text_delta", "hello"))); runCurrent()
+        assertTrue(s.state.value.wsConnected); assertTrue(s.chat().streaming); assertEquals("hello", s.chat().partial)
+        events.emit(HappyClawSocketEvent.Disconnected("network")); runCurrent(); assertFalse(s.state.value.wsConnected)
+    }
+    @Test fun agentReplyThenDatabaseMessageReconcilesWithSteps() = runTest {
+        val s = live()
+        s.event(HappyClawSocketEvent.RunStarted(key, "r1")); s.delta("thinking_delta", "分析中")
+        s.event(HappyClawSocketEvent.AgentReply(key, "已完成修复", "r1"))
+        s.event(HappyClawSocketEvent.NewMessage(key, msg("db1", 1, "已完成修复", true)))
+        assertEquals(listOf("db1"), s.chat().messages.map { it.id }); assertEquals(1, s.chat().messages.single().steps!!.size)
+    }
+    @Test fun databaseThenReplyAndRepeatedTextAcrossTurnsStayDistinct() = runTest {
+        val s = live()
+        for (i in 1..2) {
+            s.event(HappyClawSocketEvent.NewMessage(key, msg("u$i", i * 2)))
+            s.event(HappyClawSocketEvent.RunStarted(key, "r$i")); s.delta("thinking_delta", "分析$i")
+            s.event(HappyClawSocketEvent.NewMessage(key, msg("db$i", i * 2 + 1, "同样的回复", true)))
+            s.event(HappyClawSocketEvent.AgentReply(key, "同样的回复", "r$i"))
+        }
+        assertEquals(listOf("u1", "db1", "u2", "db2"), s.chat().messages.map { it.id })
+        assertEquals("分析2", s.chat().messages.last().steps!!.single().text)
+        val older = msg("old", 1, "same", true, "old-turn").copy(steps = listOf(StreamingStep("step", StepKind.thinking, text = "old reasoning")))
+        val newer = msg("new", 2, "same", true, "new-turn")
+        assertNull(mergeMessageLists(listOf(newer), listOf(older)).last().steps)
+    }
+    @Test fun runFinishedBeforePersistedReplyNeverBlanksAndProgressDoesNotReset() = runTest {
+        val s = live()
+        s.event(HappyClawSocketEvent.RunStarted(key, "r99")); s.delta("thinking_delta", "检查中"); s.delta("text_delta", "完整回复")
+        s.event(HappyClawSocketEvent.NewMessage(key, msg("progress", 1, "阶段进展", true, source = "proactive_progress")))
+        assertTrue(s.chat().streaming); assertEquals("完整回复", s.chat().partial)
+        s.event(HappyClawSocketEvent.RunFinished(key, "r99"))
+        assertEquals("完整回复", s.chat().messages.last().content)
+        s.event(HappyClawSocketEvent.NewMessage(key, msg("db", 2, "完整回复", true, "turn99", "sdk_final")))
+        assertEquals(listOf("progress", "db"), s.chat().messages.map { it.id }); assertEquals(1, s.chat().messages.last().steps!!.size)
+        s.event(HappyClawSocketEvent.MessageTrace(key, "progress", "trace")); assertTrue(s.chat().messages.first().hasTrace!!)
+        s.event(HappyClawSocketEvent.MessageDeleted(key, "progress")); assertEquals(listOf("db"), s.chat().messages.map { it.id })
+    }
+    @Test fun duplicateRunStartAndRestAcknowledgementDoNotResetStreaming() = runTest {
+        val s = live()
+        api.beforeSend = { s.event(HappyClawSocketEvent.RunStarted(key, "r1")); s.delta("text_delta", "still here") }
+        s.workflows.draft("question"); s.workflows.send(); advanceUntilIdle()
+        s.event(HappyClawSocketEvent.RunStarted(key, "r1")); assertEquals("still here", s.chat().partial)
+    }
+    @Test fun staleTerminalEventsCannotFinishNewRun() = runTest {
+        val s = live()
+        s.event(HappyClawSocketEvent.RunStarted(key, "new")); s.delta("text_delta", "new text")
+        s.event(HappyClawSocketEvent.AgentReply(key, "old text", "old")); s.event(HappyClawSocketEvent.RunFinished(key, "old"))
+        assertTrue(s.chat().streaming); assertEquals("new text", s.chat().partial); assertTrue(s.chat().messages.isEmpty())
+    }
+    @Test fun reconnectSnapshotRestoresTextThinkingToolsAndActiveRuns() = runTest {
+        val s = live()
+        s.delta("text_delta", "stale")
+        s.event(HappyClawSocketEvent.ActiveRunSnapshot(listOf(ActiveRunEntry(key, "run")), emptyList()))
+        s.event(HappyClawSocketEvent.StreamSnapshot(key, "run", StreamSnapshotPayload(partialText = "snapshot", thinkingText = "thinking", isThinking = true, activeTools = listOf(StreamSnapshotActiveTool("tool", "Read")))))
+        assertEquals("snapshot", s.chat().partial); assertTrue(s.chat().streaming); assertTrue(s.chat().steps.any { it.toolName == "Read" })
+        s.event(HappyClawSocketEvent.ActiveRunSnapshot(emptyList(), emptyList())); assertFalse(s.chat().streaming)
+    }
+    @Test fun streamingTasksQuestionsAndErrorsAreRetained() = runTest {
+        val s = live()
+        s.event(HappyClawSocketEvent.RunStarted(key, "run"))
+        s.delta("text_delta", "partial")
+        s.event(HappyClawSocketEvent.StreamEvent(key, StreamEventPayload("tool_use_start", toolUseId = "ask", toolName = "AskUserQuestion", questions = listOf(StepQuestion("选择？", true, listOf("A", "B"))))))
+        s.event(HappyClawSocketEvent.StreamEvent(key, StreamEventPayload("task_start", taskId = "task", taskDescription = "work")))
+        assertEquals("选择？", s.chat().steps.first { it.toolName == "AskUserQuestion" }.questions!!.single().question)
+        s.event(HappyClawSocketEvent.AgentError(key, "Upstream reset"))
+        assertFalse(s.chat().streaming); assertEquals("Upstream reset", s.chat().error); assertEquals("partial", s.chat().messages.single().content)
+        assertTrue(s.chat().messages.single().steps!!.isNotEmpty())
+    }
+    @Test fun paginationUsesOldestTimestampAndStopsOnEmptyPage() = runTest {
+        api.page = HappyClawApiClient.MessagesPage(listOf(msg("m3", 3), msg("m4", 4)), true)
+        api.older = HappyClawApiClient.MessagesPage(listOf(msg("m1", 1), msg("m2", 2), msg("m3", 3)), true)
+        val s = live(); s.workflows.loadSession(older = true); advanceUntilIdle()
+        assertEquals(msg("m3", 3).timestamp, api.before); assertEquals(listOf("m1", "m2", "m3", "m4"), s.chat().messages.map { it.id })
+        api.older = HappyClawApiClient.MessagesPage(emptyList(), true)
+        s.workflows.loadSession(older = true); advanceUntilIdle(); assertFalse(s.chat().hasMore)
+        assertNull(s.chat().model)
+    }
+    @Test fun reconnectTailPreservesPaginatedHistoryAndRacingWebsocketMessages() = runTest {
+        api.page = HappyClawApiClient.MessagesPage(listOf(msg("m2", 2), msg("m3", 3)), true)
+        api.older = HappyClawApiClient.MessagesPage(listOf(msg("m1", 1)), false)
+        val s = live(); s.workflows.loadSession(older = true); advanceUntilIdle()
+        val gate = CompletableDeferred<Unit>(); api.beforeMessages = { gate.await() }
+        s.event(HappyClawSocketEvent.Resumed(12, true)); runCurrent()
+        s.event(HappyClawSocketEvent.NewMessage(key, msg("m4", 4)))
+        gate.complete(Unit); advanceUntilIdle()
+        assertEquals(listOf("m1", "m2", "m3", "m4"), s.chat().messages.map { it.id })
+    }
+    @Test fun sendFailureKeepsDraftAndImagesAndAllowsRetry() = runTest {
+        val s = live(); val image = OutgoingImageAttachment(data = "YWJj")
+        s.workflows.draft("不要丢失"); s.workflows.addImage(image); api.sendError = IOException("offline")
+        s.workflows.send(); advanceUntilIdle(); assertEquals("不要丢失", s.chat().draft); assertEquals(listOf(image), s.chat().images); assertFalse(s.chat().sending)
+        api.sendError = null; s.workflows.send(); advanceUntilIdle(); assertEquals("", s.chat().draft); assertTrue(s.chat().images.isEmpty()); assertEquals("不要丢失", s.chat().messages.single().content)
+    }
+    @Test fun imageOnlySendAndSendingWhileStreamingUseSteerOnce() = runTest {
+        val s = live(); s.event(HappyClawSocketEvent.RunStarted(key, "r1"))
+        s.workflows.addImage(OutgoingImageAttachment(data = "YWJj")); s.workflows.mode(FollowUpMode.steer)
+        s.workflows.send(); advanceUntilIdle()
+        assertEquals(FollowUpMode.steer, api.sentMode); assertEquals("", api.sentText); assertEquals(1, api.sentImages.size); assertEquals(FollowUpMode.queue, s.chat().mode)
+    }
+    @Test fun switchingSessionsPreservesDraftAndImagesInEachSession() = runTest {
+        val s = live(); s.workflows.draft("first"); s.workflows.addImage(OutgoingImageAttachment(data = "a"))
+        s.selectSession(ws, "s2"); s.workflows.draft("second"); advanceUntilIdle()
+        s.selectSession(ws, "s1"); advanceUntilIdle()
+        assertEquals("first", s.chat().draft); assertEquals(1, s.chat().images.size)
+        assertEquals("second", s.chat("$ws#agent:s2").draft)
+    }
+    @Test fun sendingWithoutSessionCreatesSessionAndPreservesDraft() = runTest {
+        api.sessionList = emptyList(); val s = live(); s.workflows.draft("create and send")
+        s.workflows.send(); advanceUntilIdle()
+        assertEquals("created", s.state.value.data.selectedSessionId); assertEquals("create and send", api.sentText); assertEquals("created", api.sentSid)
+    }
+    @Test fun workspacesFallbackLoadPinAndCreateMutations() = runTest {
+        api.bundled = false; val s = live(); assertTrue(api.sessionFetches > 0)
+        s.workflows.pin(s.state.value.data.workspaces.first()); advanceUntilIdle(); assertTrue(s.state.value.data.workspaces.first().isPinned)
+        s.workflows.pin(ws, s.state.value.data.sessionsByWorkspace[ws]!!.last()); advanceUntilIdle(); assertEquals("s2", s.state.value.data.sessionsByWorkspace[ws]!!.first().id)
+        s.workflows.createSession(ws, "new"); advanceUntilIdle(); assertEquals("created", s.state.value.data.selectedSessionId)
+    }
+    @Test fun filesBrowseAndUploadRefreshAuthoritativeFiles() = runTest {
+        val s = live(); s.workflows.files(ws, "s1", "src"); advanceUntilIdle(); assertEquals("src", s.state.value.workflow.filePaths[ws])
+        s.workflows.upload(ws, "s1", "new.kt", byteArrayOf(1, 2), "text/plain"); advanceUntilIdle()
+        assertEquals("src", api.uploadPath); assertTrue(s.state.value.workflow.files[ws]!!.any { it.name == "new.kt" })
+    }
+    @Test fun agentsLoadAllFourPromptSectionsAndFailureCanRetry() = runTest {
+        val s = live(); api.agentError = IOException("offline"); s.selectTab(AppTab.agents); advanceUntilIdle(); assertNotNull(s.state.value.banner)
+        api.agentError = null; s.refresh(AppTab.agents); advanceUntilIdle()
+        val p = s.state.value.data.agents.single(); assertEquals(listOf("identity", "soul", "agents", "tools"), listOf(p.identityPrompt, p.soulPrompt, p.agentsPrompt, p.toolsPrompt))
+    }
+    @Test fun automationsLoadWorkItemsAndCreateEditToggleRunDelete() = runTest {
+        val s = live(); s.selectTab(AppTab.automations); advanceUntilIdle(); assertEquals("work", s.state.value.workflow.workItems.single().id)
+        val item = s.state.value.data.automations.single()
+        s.workflows.toggle(item); advanceUntilIdle(); assertFalse(s.state.value.data.automations.single().isActive)
+        for (kind in listOf("cron", "interval", "once")) {
+            s.workflows.save(item.copy(id = kind, schedule = AutomationSchedule(kind)), true); advanceUntilIdle()
+        }
+        s.workflows.save(item.copy(name = "edited"), false); advanceUntilIdle(); assertEquals("edited", s.state.value.data.automations.find { it.id == item.id }!!.name)
+        s.workflows.run(item); advanceUntilIdle(); assertEquals(item.id, api.ran)
+        s.workflows.delete(item); advanceUntilIdle(); assertFalse(s.state.value.data.automations.any { it.id == item.id })
+    }
+    @Test fun mutationFailureIsVisibleAndDoesNotChangeAutomation() = runTest {
+        val s = live(); s.selectTab(AppTab.automations); advanceUntilIdle(); api.mutationError = IOException("offline")
+        s.workflows.toggle(s.state.value.data.automations.single()); advanceUntilIdle()
+        assertTrue(s.state.value.data.automations.single().isActive); assertEquals("offline", s.state.value.workflow.error); assertTrue(s.state.value.workflow.busy.isEmpty())
+    }
+    @Test fun followUpSteerUsesExpectedRunAndFailureReloadsQueue() = runTest {
+        val s = live(); s.event(HappyClawSocketEvent.RunStarted(key, "live-77")); api.followResponse = FollowUpActionResponse(false, message = "当前轮次已结束")
+        s.workflows.followUp("q1", FollowUpQueueAction.steer); advanceUntilIdle()
+        assertEquals("live-77", api.expectedRun); assertEquals("当前轮次已结束", s.state.value.workflow.error); assertEquals(api.queue, s.chat().followUps)
+        api.followError = IOException("offline"); api.queue = emptyList(); s.workflows.followUp("q1", FollowUpQueueAction.cancel); advanceUntilIdle(); assertTrue(s.chat().followUps.isEmpty())
+    }
+    @Test fun followUpUpdatesContentDeliveryAndDeletionInTimeline() = runTest {
+        val s = live(); s.event(HappyClawSocketEvent.NewMessage(key, msg("q1", 1)))
+        s.event(HappyClawSocketEvent.FollowUpUpdate(key, listOf(api.queue.single().copy(content = "edited")), FollowUpTransition("q1", "released", "2026-12-06T01:00:00Z", "run")))
+        assertEquals("edited", s.chat().messages.single().content); assertEquals("released", s.chat().messages.single().deliveryStatus)
+        s.event(HappyClawSocketEvent.MessageDeleted(key, "q1")); assertTrue(s.chat().messages.isEmpty()); assertTrue(s.chat().followUps.isEmpty())
+    }
+    @Test fun traceCachesSuccessFailsAndRecoversOnForceRetry() = runTest {
+        val s = live(); val message = msg("m", 1, assistant = true, turn = "turn")
+        api.traceError = IOException("failed"); s.workflows.trace(message); advanceUntilIdle(); assertTrue("$key:turn" in s.state.value.workflow.traceErrors)
+        api.traceError = null; s.workflows.trace(message, true); advanceUntilIdle(); assertEquals("thinking", s.state.value.workflow.traces["$key:turn"]!!.thinking)
+        val calls = api.traceCalls; s.workflows.trace(message); advanceUntilIdle(); assertEquals(calls, api.traceCalls)
+    }
+    @Test fun modelUpdateResetAndOriginalImageUseCapturedSession() = runTest {
+        val s = live(); api.modelValue = HappyClawFixtures.demoModelSelectionState; s.workflows.loadSession(); advanceUntilIdle()
+        s.workflows.setModel("config", "model", "high"); advanceUntilIdle(); assertEquals("model", s.chat().model!!.selectedModel)
+        s.workflows.setModel(null, null, null); advanceUntilIdle(); assertNull(s.chat().model!!.selectedModelConfigId)
+        s.workflows.original(msg("m", 1).copy(attachments = listOf(MessageAttachment(data = "YQ==", hasOriginal = true))), 0); advanceUntilIdle(); assertArrayEquals(byteArrayOf(9), s.state.value.workflow.original)
+    }
+    @Test fun offlineRestoreWithoutCacheKeepsShellAndRetriesWhenNetworkReturns() = runTest {
+        credentials.value = ServerCredentials("https://claw.example", "alice", "token"); api.meError = IOException("offline")
+        val s = store(); s.restoreSavedSession(); advanceUntilIdle(); assertTrue(s.state.value.offline); assertEquals(ConnectionState.connected, s.state.value.connection); assertNotNull(credentials.value)
+        api.meError = null; network.value = true; advanceUntilIdle(); assertFalse(s.state.value.offline); assertEquals("alice", s.state.value.currentUser!!.username)
+        api.meError = HappyClawApiError.Unauthorized(); s.restoreSavedSession(); advanceUntilIdle(); assertEquals(ConnectionState.signedOut, s.state.value.connection); assertNull(credentials.value)
+    }
+    @Test fun logoutCancelsNonCooperativeLoadsAndCannotLeakIntoDemo() = runTest {
+        val s = live(); val gate = CompletableDeferred<Unit>(); api.beforeMessages = { withContext(NonCancellable) { gate.await() } }
+        s.workflows.loadSession(); runCurrent(); s.enterDemoMode(); gate.complete(Unit); advanceUntilIdle()
+        assertTrue(s.state.value.isDemo); assertEquals(HappyClawFixtures.initialMessages, s.state.value.activeChat().messages)
+    }
+    @Test fun demoStreamingIsOfflineIncrementalAndStopOrLogoutCancelsIt() = runTest {
+        val s = store(); s.enterDemoMode(); s.workflows.draft("测试"); s.workflows.send(); runCurrent()
+        assertTrue(s.state.value.activeChat().streaming); assertTrue(s.state.value.activeChat().steps.any { it.kind == StepKind.thinking })
+        advanceTimeBy(801); runCurrent(); assertTrue(s.state.value.activeChat().partial.contains("测试"))
+        advanceUntilIdle(); assertFalse(s.state.value.activeChat().streaming); assertTrue(s.state.value.activeChat().messages.last().content.contains("Demo")); assertEquals(0, api.messageCalls)
+        s.workflows.draft("stop"); s.workflows.send(); runCurrent(); s.workflows.stop(); advanceUntilIdle(); assertFalse(s.state.value.activeChat().streaming)
+        s.workflows.draft("logout"); s.workflows.send(); runCurrent(); s.signOut(); advanceUntilIdle(); assertTrue(s.state.value.workflow.chats.isEmpty())
+    }
+    @Test fun demoFollowUpActionMatrix() = runTest {
+        val s = store(); s.enterDemoMode(); val k = s.state.value.activeKey()!!
+        val q = listOf(QueuedFollowUp("d1", k, "u", "User", "first", "2026-12-06T01:00:00Z"), QueuedFollowUp("d2", k, "u", "User", "second", "2026-12-06T01:01:00Z"))
+        s.event(HappyClawSocketEvent.FollowUpUpdate(k, q, null))
+        s.workflows.followUp("d1", FollowUpQueueAction.edit, "edited"); advanceUntilIdle(); assertEquals("edited", s.state.value.activeChat().followUps.first().content)
+        s.workflows.followUp("d2", FollowUpQueueAction.moveUp); advanceUntilIdle(); assertEquals("d2", s.state.value.activeChat().followUps.first().id)
+        s.workflows.followUp("d2", FollowUpQueueAction.moveDown); advanceUntilIdle(); assertEquals("d1", s.state.value.activeChat().followUps.first().id)
+        s.workflows.followUp("d1", FollowUpQueueAction.steer); advanceUntilIdle(); assertTrue(s.state.value.activeChat().messages.any { it.id == "d1" })
+        s.workflows.followUp("d2", FollowUpQueueAction.cancel); advanceUntilIdle(); assertTrue(s.state.value.activeChat().followUps.isEmpty())
+    }
+    @Test fun composerAutocompleteMatchesAppleTrailingTokenRules() {
+        assertEquals(ComposerTrigger(true, "fr", 0), composerTrigger("/fr")); assertNull(composerTrigger("hello /fr"))
+        assertEquals(ComposerTrigger(false, "src", 6), composerTrigger("hello @src")); assertNull(composerTrigger("@\"src/file\" ")); assertNull(composerTrigger(""))
+    }
+
+    @Test fun retryKeepsShellDraftsAndCoalescesWhileMeIsPending() = runTest {
+        val saved = ServerCredentials("https://claw.example", "alice", "token")
+        credentials.value = saved
+        snapshots.values[saved] = StateSnapshot(listOf(WorkspaceGroup(ws, "Main", "main")), mapOf(ws to listOf(SessionInfo("s1", "one"))), selectedWorkspaceJid = ws, selectedSessionId = "s1")
+        api.meError = IOException("offline"); val s = store(); s.restoreSavedSession(); advanceUntilIdle(); s.workflows.draft("keep draft")
+        val gate = CompletableDeferred<Unit>(); api.beforeMe = { gate.await() }; api.meError = null
+        network.value = true; runCurrent(); val retry = s.refresh(); runCurrent()
+        assertEquals(ConnectionState.connected, s.state.value.connection); assertEquals("keep draft", s.state.value.activeChat().draft)
+        assertSame(retry, s.refresh()); gate.complete(Unit); advanceUntilIdle()
+        assertFalse(s.state.value.offline); assertEquals("keep draft", s.state.value.activeChat().draft)
+    }
+    @Test fun missingContextEndpointDoesNotBlockModelsOrFiles() = runTest {
+        api.contextError = HappyClawApiError.ServerError(404, "not supported"); api.modelValue = SessionModelSelectionState(options = emptyList())
+        val s = live(); assertNotNull(s.chat().model); assertEquals(api.fileList, s.state.value.workflow.files[ws]); assertEquals("not supported", s.chat().error)
+    }
+    @Test fun favoriteModelsAreAccountScopedAndToggleWithoutLosingOrder() = runTest {
+        val s = live(); val one = ModelOptionItem("c1", "m1", "One"); val two = ModelOptionItem("c2", "m2", "Two")
+        s.workflows.toggleFavorite(one); s.workflows.toggleFavorite(two); advanceUntilIdle()
+        assertEquals(listOf("c2::m2", "c1::m1"), s.state.value.data.favoriteModelKeys)
+        s.workflows.toggleFavorite(one); advanceUntilIdle(); assertEquals(listOf("c2::m2"), s.state.value.data.favoriteModelKeys)
+        s.enterDemoMode(); assertTrue(s.state.value.data.favoriteModelKeys.isEmpty())
+    }
+    @Test fun attachmentLimitIsTenAndIdentityGenerationRetires() = runTest {
+        val s = live(); repeat(12) { s.workflows.addImage(OutgoingImageAttachment(data = "$it")) }
+        assertEquals(10, s.chat().images.size); val generation = s.workflows.generation
+        s.enterDemoMode(); assertTrue(s.workflows.generation > generation); assertTrue(s.state.value.activeChat().images.isEmpty())
+    }
+    @Test fun approvalSingleAnswerOmitsQuestionPrefixAndSortsChoices() {
+        val q = listOf(StepQuestion("choose", true, listOf("A", "B", "C")))
+        assertEquals("A、C、custom", formatApprovalAnswers(q, mapOf(0 to setOf(2, 0)), mapOf(0 to " custom ")))
+    }
+    @Test fun approvalMultipleQuestionsAreNamedAndSkipEmptyAnswers() {
+        val q = listOf(StepQuestion("first", options = listOf("A")), StepQuestion("second", options = listOf("B")), StepQuestion("empty"))
+        assertEquals("first：A\nsecond：custom", formatApprovalAnswers(q, mapOf(0 to setOf(0, 99)), mapOf(1 to " custom ")))
+    }
+    @Test fun unauthorizedMutationRetiresIdentityAndCredentials() = runTest {
+        val s = live(); s.selectTab(AppTab.automations); advanceUntilIdle(); api.mutationError = HappyClawApiError.Unauthorized()
+        s.workflows.toggle(s.state.value.data.automations.single()); advanceUntilIdle()
+        assertEquals(ConnectionState.signedOut, s.state.value.connection); assertNull(credentials.value); assertTrue(s.state.value.workflow.chats.isEmpty())
+    }
+
+    @Test fun coalescedDeltasFlushBeforeSnapshotsRepliesAndErrors() = runTest {
+        val s = live(); s.event(HappyClawSocketEvent.RunStarted(key, "run"))
+        s.delta("thinking_delta", "thinking"); s.delta("thinking_delta", " buffered"); s.delta("text_delta", "text")
+        assertEquals("", s.chat().partial)
+        s.event(HappyClawSocketEvent.RunFinished(key, "run"))
+        assertEquals("text", s.chat().messages.single().content); assertEquals("thinking buffered", s.chat().messages.single().steps!!.single().text)
+        s.event(HappyClawSocketEvent.RunStarted(key, "run2")); s.delta("text_delta", "a"); s.delta("text_delta", "b")
+        advanceTimeBy(51); runCurrent(); assertEquals("ab", s.chat().partial)
+        s.delta("text_delta", "c"); s.event(HappyClawSocketEvent.AgentError(key, "error"))
+        assertEquals("abc", s.chat().messages.last().content); assertFalse(s.chat().streaming)
+    }
+
+    @Test fun failingWorkItemsDoNotHideHealthyAutomationsAndRetryRecovers() = runTest {
+        val s = live(); api.workItemsError = IOException("work items offline")
+        s.selectTab(AppTab.automations); advanceUntilIdle()
+        assertEquals("auto", s.state.value.data.automations.single().id); assertNotNull(s.state.value.banner)
+        api.workItemsError = null; s.refresh(AppTab.automations); advanceUntilIdle()
+        assertEquals("work", s.state.value.workflow.workItems.single().id); assertNull(s.state.value.banner)
+    }
+
+    private inner class WorkflowFake : AppService {
+        var sessionList = listOf(SessionInfo("s1", "one"), SessionInfo("s2", "two"))
+        var bundled = true; var sessionFetches = 0
+        var page = HappyClawApiClient.MessagesPage(emptyList(), false); var older = page
+        var beforeMessages: suspend () -> Unit = {}; var before: String? = null; var messageCalls = 0
+        var beforeSend: suspend () -> Unit = {}; var sendError: Exception? = null; var sentMode: FollowUpMode? = null; var sentText: String? = null; var sentSid: String? = null; var sentImages = emptyList<OutgoingImageAttachment>()
+        var beforeMe: suspend () -> Unit = {}; var contextError: Exception? = null; var sessionError: String? = null
+        var workItemsError: Exception? = null
+        var meError: Exception? = null; var agentError: Exception? = null; var mutationError: Exception? = null
+        var expectedRun: String? = null; var followResponse = FollowUpActionResponse(true); var followError: Exception? = null
+        var queue = listOf(QueuedFollowUp("q1", key, "u", "User", "authoritative", "2026-12-06T01:00:00Z"))
+        var traceError: Exception? = null; var traceCalls = 0; var modelValue: SessionModelSelectionState? = null
+        var fileList = listOf(WorkspaceFileEntry("src", "src", "directory")); var uploadPath: String? = null; var ran: String? = null
+        override suspend fun login(username: String, password: String) = LoginOutcome.Authenticated(UserPublic("u", "alice"), "token")
+        override suspend fun verifyTwoFactor(challenge: String, code: String) = LoginOutcome.Authenticated(UserPublic("u", "alice"), "token")
+        override suspend fun pair(code: String) = LoginOutcome.Authenticated(UserPublic("u", "alice"), "token")
+        override suspend fun me(): UserPublic { beforeMe(); meError?.let { throw it }; return UserPublic("u", "alice") }
+        override suspend fun logout() {}
+        override fun close() {}
+        override suspend fun workspaces() = HappyClawApiClient.WorkspacesWithSessions(listOf(WorkspaceGroup(ws, "Main", "main")), if (bundled) mapOf(ws to sessionList) else null)
+        override suspend fun sessions(ws: String): List<SessionInfo> { sessionFetches++; if (ws == sessionError) throw IOException("session failed"); return sessionList }
+        override suspend fun messages(ws: String, sid: String, before: String?): HappyClawApiClient.MessagesPage { messageCalls++; this.before = before; beforeMessages(); return if (before == null) page else older }
+        override suspend fun send(ws: String, sid: String, text: String, images: List<OutgoingImageAttachment>, mode: FollowUpMode, clientId: String): MessageCreateResponse { beforeSend(); sendError?.let { throw it }; sentMode = mode; sentText = text; sentImages = images; sentSid = sid; return MessageCreateResponse(messageId = "sent", disposition = "started", runId = "r1") }
+        override suspend fun followUps(key: String) = queue
+        override suspend fun followUp(key: String, id: String, action: FollowUpQueueAction, run: String?, content: String?): FollowUpActionResponse { expectedRun = run; followError?.let { throw it }; return followResponse }
+        override suspend fun trace(key: String, turn: String): TurnTraceData { traceCalls++; traceError?.let { throw it }; return TurnTraceData(turn, thinking = "thinking") }
+        override suspend fun context(ws: String, sid: String): ContextUsage { contextError?.let { throw it }; return ContextUsage(1, 100, 1.0) }
+        override suspend fun model(ws: String, sid: String) = modelValue
+        override suspend fun setModel(ws: String, sid: String, config: String?, model: String?, effort: String?) = (modelValue ?: SessionModelSelectionState(options = emptyList())).copy(selectedModelConfigId = config, selectedModel = model, selectedEffort = effort)
+        override suspend fun pinWorkspace(ws: String, pinned: Boolean) = if (pinned) "2026-12-06T00:00:00Z" else null
+        override suspend fun pinSession(ws: String, sid: String, pinned: Boolean) = if (pinned) "2026-12-06T00:00:00Z" else null
+        override suspend fun createSession(ws: String, name: String) = SessionInfo("created", name, createdAt = "2026-12-06T00:00:00Z")
+        override suspend fun files(ws: String, sid: String, path: String) = fileList
+        override suspend fun upload(ws: String, name: String, data: ByteArray, mime: String, path: String): List<UploadedFileResult> { uploadPath = path; fileList = fileList + WorkspaceFileEntry(name, "$path/$name", "file", data.size); return listOf(UploadedFileResult(name, "$path/$name", data.size)) }
+        override suspend fun original(key: String, id: String, index: Int) = byteArrayOf(9)
+        override suspend fun agents(): List<AgentProfile> { agentError?.let { throw it }; return listOf(AgentProfile("agent", "Agent", identityPrompt = "identity", soulPrompt = "soul", agentsPrompt = "agents", toolsPrompt = "tools")) }
+        override suspend fun automations() = listOf(AutomationItem("auto", "Auto", schedule = AutomationSchedule("cron", cronExpr = "0 9 * * *"), workspaceJid = ws))
+        override suspend fun workItems(): List<WorkItem> { workItemsError?.let { throw it }; return listOf(WorkItem("work", "Work", "waiting_human")) }
+        override suspend fun toggleAutomation(id: String, active: Boolean): AutomationItem { mutationError?.let { throw it }; return automations().first { it.id == id }.copy(status = if (active) "active" else "paused", revision = 2) }
+        override suspend fun saveAutomation(item: AutomationItem, create: Boolean): AutomationItem { mutationError?.let { throw it }; return item }
+        override suspend fun deleteAutomation(id: String) { mutationError?.let { throw it } }
+        override suspend fun runAutomation(id: String) { ran = id }
+    }
+}

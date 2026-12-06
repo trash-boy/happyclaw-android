@@ -17,6 +17,7 @@ data class StateSnapshot(
     val automations: List<AutomationItem> = emptyList(),
     val selectedWorkspaceJid: String? = null,
     val selectedSessionId: String? = null,
+    val favoriteModelKeys: List<String> = emptyList(),
 )
 
 interface StateSnapshotStore {

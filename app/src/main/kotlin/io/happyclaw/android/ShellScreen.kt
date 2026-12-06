@@ -1,8 +1,6 @@
 package io.happyclaw.android
 
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material.icons.automirrored.filled.List
@@ -85,41 +83,14 @@ internal fun MainShell(model: AppViewModel, state: AppState, appearance: Appeara
 
 @Composable
 private fun TabContent(tab: AppTab, state: AppState, model: AppViewModel, appearance: () -> Unit, settings: () -> Unit, selectSession: (String, String) -> Unit) {
-    LazyColumn(Modifier.fillMaxSize().padding(horizontal = 16.dp), verticalArrangement = Arrangement.spacedBy(12.dp), contentPadding = PaddingValues(vertical = 16.dp)) {
-        item { Text(stringResource(tab.label()), style = MaterialTheme.typography.headlineLarge) }
-        if (state.isDemo) item { Text(stringResource(R.string.demo_mode), color = MaterialTheme.colorScheme.primary) }
-        if (tab != AppTab.platform) item { Text(stringResource(R.string.feature_pending)) }
-        when (tab) {
-            AppTab.platform -> {
-                item { Button(onClick = appearance) { Text(stringResource(R.string.appearance)) } }
-                item { OutlinedButton(onClick = settings) { Text(stringResource(R.string.settings)) } }
-            }
-            AppTab.workspaces -> {
-                state.data.workspaces.forEach { workspace ->
-                    item(key = workspace.jid) { Text(workspace.name, style = MaterialTheme.typography.titleLarge) }
-                    items(state.data.sessionsByWorkspace[workspace.jid].orEmpty(), key = { "${workspace.jid}:${it.id}" }) { session ->
-                        OutlinedCard(onClick = { selectSession(workspace.jid, session.id) }, Modifier.fillMaxWidth()) {
-                            Text(session.name, Modifier.padding(16.dp))
-                        }
-                    }
-                }
-                if (state.data.workspaces.isEmpty()) item { Text(stringResource(R.string.empty_list)) }
-            }
-            AppTab.chat -> {
-                item { Text(state.data.workspaces.firstOrNull { it.jid == state.data.selectedWorkspaceJid }?.name ?: stringResource(R.string.empty_list)) }
-                if (state.isDemo) items(state.demoMessages, key = { it.id }) { message ->
-                    Card(Modifier.fillMaxWidth()) { Text(message.content, Modifier.padding(16.dp)) }
-                }
-            }
-            AppTab.agents -> {
-                items(state.data.agents, key = { it.id }) { Text(it.name, style = MaterialTheme.typography.titleMedium) }
-                if (state.data.agents.isEmpty()) item { Text(stringResource(R.string.empty_list)) }
-            }
-            AppTab.automations -> {
-                items(state.data.automations, key = { it.id }) { Text(it.name, style = MaterialTheme.typography.titleMedium) }
-                if (state.data.automations.isEmpty()) item { Text(stringResource(R.string.empty_list)) }
-            }
+    if (tab == AppTab.platform) {
+        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            Text(stringResource(tab.label()), style = MaterialTheme.typography.headlineLarge)
+            Button(onClick = appearance) { Text(stringResource(R.string.appearance)) }
+            OutlinedButton(onClick = settings) { Text(stringResource(R.string.settings)) }
         }
-        if (!state.isDemo && tab != AppTab.platform) item { TextButton(onClick = model::refresh) { Text(stringResource(R.string.retry)) } }
+    } else Column(Modifier.fillMaxSize()) {
+        Box(Modifier.weight(1f)) { WorkflowContent(tab, state, model, selectSession) }
+        if (!state.isDemo) TextButton(onClick = model::refresh) { Text(stringResource(R.string.retry)) }
     }
 }

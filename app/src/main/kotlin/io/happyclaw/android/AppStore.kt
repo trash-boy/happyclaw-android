@@ -28,6 +28,9 @@ data class AppState(
     val wsConnected: Boolean = false,
     val selectedTab: AppTab = AppTab.chat,
     val data: StateSnapshot = StateSnapshot(),
+    val offline: Boolean = false,
+    val loadingTabs: Set<AppTab> = emptySet(),
+    val workflow: WorkflowState = WorkflowState(),
     val demoMessages: List<ChatMessage> = emptyList(),
 )
 
@@ -44,6 +47,8 @@ class AppStore(
     private val socketFactory: ((ServerCredentials) -> AppSocket)? = null,
     private val scope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate),
     autoRestore: Boolean = true,
+    networkMonitor: NetworkMonitor? = null,
+    streamClock: () -> Long = System::currentTimeMillis,
 ) : Closeable {
     private val mutableState = MutableStateFlow(AppState(restoring = autoRestore))
     val state = mutableState.asStateFlow()
@@ -58,9 +63,23 @@ class AppStore(
     private var service: AppService? = null
     private var socket: AppSocket? = null
     private var activeCredentials: ServerCredentials? = null
+    private var retryJob: Job? = null
     private val refreshJobs = mutableMapOf<AppTab, Job>()
 
+    val workflows = WorkflowStore({ service }, { sessionScope }, { state.value }, { block -> mutableState.update(block) },
+        unauthorized = { expire(R.string.login_expired) }, onMutation = { persistSnapshot() }, clockMs = streamClock)
+
     init {
+        networkMonitor?.let { monitor -> scope.launch {
+            monitor.available.distinctUntilChanged().collect { available ->
+                if (available && state.value.offline && activeCredentials != null) retrySavedSession()
+                else if (available && state.value.connection == ConnectionState.connected && !state.value.isDemo) {
+                    socket?.reconnect()
+                    workflows.loadSession()
+                }
+            }
+        } }
+
         scope.launch {
             try {
                 val saved = appearanceRepository.preferences.first()
@@ -87,6 +106,8 @@ class AppStore(
         socket?.close()
         socket = null
         refreshJobs.clear()
+        retryJob = null
+        workflows.reset()
         val old = service
         service = null
         activeCredentials = null
@@ -114,7 +135,7 @@ class AppStore(
                 val cached = optional { snapshots.read(saved) }
                 ensureActive()
                 mutableState.update { it.copy(serverURL = saved.serverURL, restoring = false,
-                    connection = if (cached?.workspaces.isNullOrEmpty()) ConnectionState.authenticating else ConnectionState.connected,
+                    connection = ConnectionState.connected,
                     data = cached ?: StateSnapshot()) }
                 val user = client.me()
                 ensureActive()
@@ -132,14 +153,41 @@ class AppStore(
             catch (e: Exception) {
                 ensureActive()
                 if (e is HappyClawApiError.Unauthorized) expire(R.string.session_expired)
-                else if (state.value.data.workspaces.isNotEmpty())
-                    mutableState.update { it.copy(restoring = false, banner = AppMessage(R.string.offline_cache)) }
-                else {
-                    service?.close(); service = null
-                    mutableState.update { it.copy(restoring = false, connection = ConnectionState.signedOut, authError = errorMessage(e)) }
-                }
+                else if (activeCredentials != null) {
+                    mutableState.update { it.copy(restoring = false, connection = ConnectionState.connected,
+                        offline = true, banner = AppMessage(if (it.data.workspaces.isEmpty()) R.string.offline_retry else R.string.offline_cache)) }
+                } else mutableState.update { it.copy(restoring = false, authError = errorMessage(e)) }
             }
         }
+    }
+
+    /** Revalidate the current identity without retiring its shell, drafts, or paginated history. */
+    private fun retrySavedSession(): Job? {
+        if (retryJob?.isActive == true) return retryJob
+        val saved = activeCredentials ?: return null
+        val client = service ?: return null
+        return sessionScope.launch {
+            try {
+                val user = client.me()
+                ensureActive()
+                if (user.username != saved.username) {
+                    persistence.withLock { snapshots.clear(saved) }
+                    workflows.reset()
+                    mutableState.update { it.copy(data = StateSnapshot(), workflow = WorkflowState()) }
+                }
+                val verified = saved.copy(username = user.username)
+                persistence.withLock { credentials.save(verified) }
+                ensureActive()
+                activeCredentials = verified
+                mutableState.update { it.copy(currentUser = user, connection = ConnectionState.connected, offline = false, banner = null) }
+                bootstrap(verified)
+            } catch (e: CancellationException) { throw e }
+            catch (e: Exception) {
+                ensureActive()
+                if (e is HappyClawApiError.Unauthorized) expire(R.string.session_expired)
+                else mutableState.update { it.copy(offline = true, banner = AppMessage(if (it.data.workspaces.isEmpty()) R.string.offline_retry else R.string.offline_cache)) }
+            }
+        }.also { retryJob = it }
     }
 
     fun signIn(serverURL: String, username: String, password: String): Job {
@@ -213,7 +261,7 @@ class AppStore(
             sessionScope.launch {
                 try {
                     socket = factory(saved)
-                    socket!!.connected.collect { connected -> mutableState.update { it.copy(wsConnected = connected) } }
+                    socket!!.events.collect { event -> workflows.handle(event) }
                 } catch (e: CancellationException) { throw e }
                 catch (e: Exception) {
                     ensureActive()
@@ -234,38 +282,58 @@ class AppStore(
         if (state.value.data.sessionsByWorkspace[workspace]?.none { it.id == session } != false) return
         mutableState.update { it.copy(selectedTab = AppTab.chat, data = it.data.copy(selectedWorkspaceJid = workspace, selectedSessionId = session)) }
         persistSnapshot()
+        workflows.loadSession()
     }
 
     fun refresh(tab: AppTab = state.value.selectedTab): Job? {
+        if (state.value.offline) return retrySavedSession()
         if (state.value.isDemo || state.value.connection != ConnectionState.connected) return null
         val client = service ?: return null
         val key = if (tab == AppTab.chat) AppTab.workspaces else tab
         if (key == AppTab.platform || refreshJobs[key]?.isActive == true) return null
+        mutableState.update { it.copy(loadingTabs = it.loadingTabs + key) }
         return sessionScope.launch {
             try {
                 when (key) {
                     AppTab.workspaces -> {
                         val result = client.workspaces()
                         ensureActive()
+                        var sessionError: Exception? = null
+                        val sessions = result.sessionsByWorkspace ?: result.workspaces.associate { ws ->
+                            val list = try { client.sessions(ws.jid) }
+                            catch (e: CancellationException) { throw e }
+                            catch (e: HappyClawApiError.Unauthorized) { throw e }
+                            catch (e: Exception) { sessionError = e; state.value.data.sessionsByWorkspace[ws.jid].orEmpty() }
+                            ws.jid to list
+                        }
+                        ensureActive()
                         mutableState.update { old ->
-                            val sessions = result.sessionsByWorkspace ?: emptyMap()
                             val ws = result.workspaces.firstOrNull { it.jid == old.data.selectedWorkspaceJid } ?: result.workspaces.firstOrNull()
                             val sid = sessions[ws?.jid]?.firstOrNull { it.id == old.data.selectedSessionId } ?: sessions[ws?.jid]?.firstOrNull()
-                            old.copy(banner = null, data = old.data.copy(workspaces = result.workspaces, sessionsByWorkspace = sessions,
+                            old.copy(banner = sessionError?.let { errorMessage(it) }, data = old.data.copy(workspaces = result.workspaces, sessionsByWorkspace = sessions,
                                 selectedWorkspaceJid = ws?.jid, selectedSessionId = sid?.id))
                         }
                     }
-                    AppTab.agents -> { val items = client.agents(); ensureActive(); mutableState.update { it.copy(data = it.data.copy(agents = items)) } }
-                    AppTab.automations -> { val items = client.automations(); ensureActive(); mutableState.update { it.copy(data = it.data.copy(automations = items)) } }
+                    AppTab.agents -> { val items = client.agents(); ensureActive(); mutableState.update { it.copy(banner = null, data = it.data.copy(agents = items)) } }
+                    AppTab.automations -> {
+                        val items = client.automations()
+                        ensureActive()
+                        mutableState.update { it.copy(banner = null, data = it.data.copy(automations = items)) }
+                        persistSnapshot()
+                        val work = client.workItems()
+                        ensureActive()
+                        mutableState.update { it.copy(workflow = it.workflow.copy(workItems = work)) }
+                    }
                     else -> Unit
                 }
                 persistSnapshot()
+                if (key == AppTab.workspaces) workflows.loadSession()
             } catch (e: CancellationException) { throw e }
             catch (e: Exception) {
                 ensureActive()
                 if (e is HappyClawApiError.Unauthorized) expire(R.string.login_expired)
                 else mutableState.update { it.copy(banner = errorMessage(e)) }
-            }
+            } finally { if (isActive) mutableState.update { it.copy(loadingTabs = it.loadingTabs - key) } }
         }.also { refreshJobs[key] = it }
     }
 
@@ -283,6 +351,7 @@ class AppStore(
             data = StateSnapshot(fixtures.workspaces, fixtures.workspaces.associate { it.jid to fixtures.sessions }, fixtures.agentProfiles,
                 fixtures.automations, fixtures.workspaces.firstOrNull()?.jid, fixtures.sessions.firstOrNull()?.id),
             demoMessages = fixtures.initialMessages)
+        workflows.seedDemo()
     }
 
     fun signOut(): Job {

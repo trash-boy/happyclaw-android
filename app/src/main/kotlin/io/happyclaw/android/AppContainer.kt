@@ -38,6 +38,7 @@ class AppContainer(context: Context) {
     val appStore = AppStore(credentials, appearance,
         serviceFactory = { server, token -> ApiAppService(HappyClawApiClient(server, token, client = http, enableResponseCache = true)) },
         snapshots = DiskStateSnapshotStore(File(context.cacheDir, "state-v1")),
+        networkMonitor = AndroidNetworkMonitor(context.applicationContext),
         socketFactory = { ApiAppSocket(HappyClawWebSocketClient(it.serverURL, it.sessionToken, client = http)) })
 }
 

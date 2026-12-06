@@ -30,3 +30,5 @@ datastore-preferences = { module = "androidx.datastore:datastore-preferences", v
 
 code-scanner = { module = "com.google.android.gms:play-services-code-scanner", version = "16.1.0" }
 compose-icons = { module = "androidx.compose.material:material-icons-core" }
+
+markdown-m3 = { module = "com.mikepenz:multiplatform-markdown-renderer-m3", version = "0.30.0" }

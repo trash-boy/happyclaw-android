@@ -25,6 +25,7 @@ internal fun ServerLoginScreen(model: AppViewModel, state: AppState, appearance:
     // Secrets intentionally stay out of saved instance state and disk snapshots.
     var password by remember { mutableStateOf("") }
     var code by remember { mutableStateOf("") }
+    LaunchedEffect(state.connection) { if (state.connection == ConnectionState.connected) password = "" }
     val busy = state.restoring || state.connection == ConnectionState.authenticating
     LaunchedEffect(state.serverURL) { if (server.isBlank()) server = state.serverURL }
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).imePadding().padding(24.dp),
@@ -42,7 +43,7 @@ internal fun ServerLoginScreen(model: AppViewModel, state: AppState, appearance:
                 OutlinedTextField(password, { password = it }, Modifier.fillMaxWidth(), enabled = !busy,
                     label = { Text(stringResource(R.string.password)) }, singleLine = true,
                     visualTransformation = PasswordVisualTransformation(), keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password))
-                Button(onClick = { model.signIn(server, username, password); password = "" }, Modifier.fillMaxWidth(),
+                Button(onClick = { model.signIn(server, username, password) }, Modifier.fillMaxWidth(),
                     enabled = !busy && server.isNotBlank() && username.isNotBlank() && password.isNotEmpty()) { Text(stringResource(R.string.login)) }
                 OutlinedButton(onClick = scan, Modifier.fillMaxWidth(), enabled = !busy) { Text(stringResource(R.string.scan_pair)) }
             } else {
