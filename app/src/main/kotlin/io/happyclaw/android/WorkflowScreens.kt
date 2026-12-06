@@ -40,7 +40,13 @@ internal fun WorkflowContent(tab: io.happyclaw.domain.AppTab, state: AppState, m
         if (tab != io.happyclaw.domain.AppTab.chat) Text(stringResource(tab.label()), Modifier.padding(vertical = 16.dp), style = MaterialTheme.typography.titleLarge)
         if (state.offline) Text(stringResource(R.string.offline_retry))
         state.workflow.error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
-        if (tab != io.happyclaw.domain.AppTab.chat && tab in state.loadingTabs) LoadingSkeleton()
+        val empty = when (tab) {
+            io.happyclaw.domain.AppTab.workspaces -> state.data.workspaces.isEmpty()
+            io.happyclaw.domain.AppTab.agents -> state.data.agents.isEmpty()
+            io.happyclaw.domain.AppTab.automations -> state.data.automations.isEmpty() && state.workflow.workItems.isEmpty()
+            else -> false
+        }
+        if (empty && tab in state.loadingTabs) LoadingSkeleton()
         when (tab) {
             io.happyclaw.domain.AppTab.chat -> AdaptiveChat(state, workflows, select)
             io.happyclaw.domain.AppTab.workspaces -> WorkspacesScreen(state, workflows, select)
@@ -161,7 +167,7 @@ internal fun ColumnScope.ChatConversation(state: AppState, store: WorkflowStore,
     LaunchedEffect(chat.messages.size, chat.partial) { if (nearBottom && listState.layoutInfo.totalItemsCount > 0) listState.animateScrollToItem(listState.layoutInfo.totalItemsCount - 1) }
     LazyColumn(Modifier.weight(1f).fillMaxWidth(), state = listState, verticalArrangement = Arrangement.spacedBy(10.dp), contentPadding = PaddingValues(vertical = 12.dp)) {
         if (chat.hasMore) item { TextButton(onClick = { store.loadSession(older = true) }, enabled = !chat.loading) { Text(stringResource(R.string.load_older)) } }
-        if (chat.loading) item { LoadingSkeleton() }
+        if (chat.loading && chat.messages.isEmpty()) item { LoadingSkeleton() }
         if (!chat.loading && chat.messages.isEmpty() && !chat.streaming) item { EmptyState(Icons.Rounded.AutoAwesome, stringResource(R.string.chat_empty), stringResource(R.string.choose_session), { sessions = true }) }
         items(chat.messages.filterNot { it.isHiddenFollowUpInTimeline }, key = { it.id }) { message -> MessageCard(message, state, store) }
         if (chat.streaming || chat.partial.isNotEmpty()) item {
@@ -403,7 +409,7 @@ internal fun WorkspacesScreen(state: AppState, store: WorkflowStore, select: (St
             }
             items(state.data.sessionsByWorkspace[ws.jid].orEmpty().sortedByDescending { it.isPinned }.filter { ws.name.contains(search, true) || it.name.contains(search, true) }, key = { "${ws.jid}:${it.id}" }) { sid ->
                 SessionRow(ws, sid, ws.jid == state.data.selectedWorkspaceJid && sid.id == state.data.selectedSessionId,
-                    { select(ws.jid, sid.id) }, { store.pin(ws.jid, sid) })
+                    { select(ws.jid, sid.id) }, { store.pin(ws.jid, sid) }, { store.renameSession(ws.jid, sid, it) })
                 HorizontalDivider(color = LocalHappyClawTokens.current.border.copy(alpha = .4f))
             }
         }
@@ -557,7 +563,7 @@ private fun localizedPhase(value: String): String = when {
 }
 @Composable
 internal fun scheduleSummary(schedule: AutomationSchedule?): String = when (schedule?.kind) {
-    "cron" -> humanSchedule(schedule.cronExpr)?.let { (time, weekday) -> stringResource(if (weekday) R.string.weekday_schedule else R.string.daily_schedule, time) } ?: schedule.cronExpr?.let { stringResource(R.string.schedule_cron_expression, it) } ?: stringResource(R.string.schedule_cron)
+    "cron" -> humanSchedule(schedule.cronExpr)?.let { (time, weekday) -> stringResource(if (weekday) R.string.weekday_schedule else R.string.daily_schedule, time) } ?: stringResource(R.string.schedule_cron)
     "interval" -> schedule.intervalMs?.let { stringResource(R.string.schedule_interval, maxOf(1, it / 60000)) } ?: stringResource(R.string.schedule_interval_default)
     "once" -> schedule.runAt?.let { localAutomationTime(it) } ?: stringResource(R.string.schedule_once)
     else -> stringResource(R.string.schedule_manual)

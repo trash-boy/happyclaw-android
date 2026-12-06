@@ -50,7 +50,6 @@ internal fun PlatformHubContent(state: AppState, query: String, search: (String)
         item(span = { GridItemSpan(maxLineSpan) }) {
             HubTile(Icons.Rounded.Inbox, stringResource(R.string.platform_inbox), state.currentUser?.displayName ?: stringResource(R.string.app_name), state.inboxItems().count { it.kind != InboxKind.running }.toString()) { open("inbox") }
         }
-        if (state.platform.busy.isNotEmpty()) item(span = { GridItemSpan(maxLineSpan) }) { LoadingSkeleton() }
         FeatureCategory.entries.filter { it != FeatureCategory.coreWorkflow }.forEach { category ->
             val entries = FeatureRegistry.features(category).filter { it.platformDestination != PlatformDestination.voiceInput && (query.isBlank() || it.title.contains(query, true) || it.subtitle.contains(query, true) || it.webRoute.contains(query, true)) }
             if (entries.isNotEmpty()) item(key = "category:${category.name}", span = { GridItemSpan(maxLineSpan) }) {
@@ -63,7 +62,7 @@ internal fun PlatformHubContent(state: AppState, query: String, search: (String)
             }
             items(entries, key = { it.id }) { descriptor ->
                 val destination = descriptor.platformDestination!!
-                HubTile(destination.icon(), stringResource(descriptor.titleResource()), stringResource(descriptor.subtitleResource()), platformBadge(destination, state)) { open(destination.name) }
+                HubTile(destination.icon(), stringResource(descriptor.titleResource()), stringResource(descriptor.subtitleResource()), platformBadge(destination, state), loading = state.badgeAvailability(destination) == BadgeAvailability.loading) { open(destination.name) }
             }
             if (category == FeatureCategory.observability && (query.isBlank() || diagnosticsTitle.contains(query, true))) item(key = "diagnostics") {
                 HubTile(Icons.Rounded.BugReport, diagnosticsTitle, stringResource(R.string.diagnostics_subtitle), "") { open(PlatformDestination.monitor.name) }
@@ -75,7 +74,7 @@ internal fun PlatformHubContent(state: AppState, query: String, search: (String)
 }
 
 @Composable
-private fun HubTile(icon: ImageVector, title: String, subtitle: String, badge: String, open: () -> Unit) {
+private fun HubTile(icon: ImageVector, title: String, subtitle: String, badge: String, loading: Boolean = false, open: () -> Unit) {
     Card(onClick = open, colors = CardDefaults.cardColors(containerColor = io.happyclaw.design.LocalHappyClawTokens.current.elevated)) {
         Row(Modifier.fillMaxWidth().padding(16.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
             Surface(shape = androidx.compose.foundation.shape.RoundedCornerShape(12.dp), color = MaterialTheme.colorScheme.primaryContainer) { Icon(icon, null, Modifier.padding(10.dp).size(22.dp), tint = MaterialTheme.colorScheme.primary) }
@@ -83,7 +82,8 @@ private fun HubTile(icon: ImageVector, title: String, subtitle: String, badge: S
                 Text(title, style = MaterialTheme.typography.titleSmall)
                 Text(subtitle, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 2, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis)
             }
-            if (badge.isNotBlank()) Badge(containerColor = MaterialTheme.colorScheme.surfaceContainer, contentColor = MaterialTheme.colorScheme.onSurfaceVariant) { Text(badge) }
+            if (loading) ShimmerBadge()
+            else if (badge.isNotBlank()) Badge(containerColor = MaterialTheme.colorScheme.surfaceContainer, contentColor = MaterialTheme.colorScheme.onSurfaceVariant) { Text(badge) }
             Icon(Icons.Rounded.ChevronRight, null, Modifier.size(18.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
         }
     }
@@ -106,9 +106,9 @@ private fun PlatformDestination.icon(): ImageVector = when (this) {
 
 @Composable
 private fun platformBadge(destination: PlatformDestination, state: AppState): String {
-    if (destination.capability()?.let { it !in state.platform.loaded } == true) return stringResource(R.string.platform_unchecked)
+    if (state.badgeAvailability(destination) != BadgeAvailability.ready) return ""
     return when (destination) {
-        PlatformDestination.memory -> if (state.platform.memoryWorkspace == state.data.selectedWorkspaceJid) state.platform.memories.size.toString() else stringResource(R.string.platform_unchecked)
+        PlatformDestination.memory -> if (state.platform.memoryWorkspace == state.data.selectedWorkspaceJid) state.platform.memories.size.toString() else ""
         PlatformDestination.workItems -> state.workflow.workItems.size.toString()
         PlatformDestination.skills -> stringResource(R.string.platform_ratio, state.workflow.skills.count { it.enabled }, state.workflow.skills.size)
         PlatformDestination.mcpServers -> state.platform.mcp.count { it.enabled }.toString()
@@ -154,7 +154,18 @@ internal fun PlatformPage(destination: PlatformDestination?, inbox: Boolean, sta
         Text(stringResource(if (inbox) R.string.platform_inbox else FeatureRegistry.descriptor(destination!!)!!.titleResource()), style = MaterialTheme.typography.titleLarge)
         DomainMessages(state, cap?.name ?: "workItems", "inbox")
         if (cap in state.workflow.unsupported) { Text(stringResource(R.string.server_unsupported)); if (destination != PlatformDestination.monitor && destination != PlatformDestination.usage) return@Column }
-        if (cap?.name in state.platform.busy || "memory" in state.platform.busy) LoadingSkeleton()
+        val empty = when (destination) {
+            PlatformDestination.memory -> state.platform.memories.isEmpty()
+            PlatformDestination.workItems -> state.workflow.workItems.isEmpty()
+            PlatformDestination.skills -> state.workflow.skills.isEmpty()
+            PlatformDestination.mcpServers -> state.platform.mcp.isEmpty()
+            PlatformDestination.plugins -> state.platform.plugins.isEmpty()
+            PlatformDestination.channels -> state.platform.channels.isEmpty()
+            PlatformDestination.usage -> state.platform.usage == null && state.platform.billing == null
+            PlatformDestination.monitor -> state.platform.monitor == null
+            else -> false
+        }
+        if (empty && cap?.name in state.platform.busy) LoadingSkeleton()
         when (destination) {
             PlatformDestination.usage -> UsagePage(state)
             PlatformDestination.monitor -> MonitorPage(state)

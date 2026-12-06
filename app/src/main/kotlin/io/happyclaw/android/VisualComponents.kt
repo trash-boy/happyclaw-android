@@ -98,27 +98,55 @@ internal fun LoadingSkeleton() {
 }
 
 @Composable
+internal fun ShimmerBadge() {
+    val transition = rememberInfiniteTransition(label = "badge")
+    val alpha by transition.animateFloat(.25f, .65f, infiniteRepeatable(tween(1000), RepeatMode.Reverse), label = "badge shimmer")
+    val label = stringResource(R.string.loading_state)
+    Box(Modifier.size(width = 28.dp, height = 16.dp).clip(CircleShape)
+        .background(MaterialTheme.colorScheme.outline.copy(alpha = alpha)).semantics { contentDescription = label })
+}
+
+@Composable
 internal fun SearchField(value: String, onChange: (String) -> Unit, label: String) {
     OutlinedTextField(value, onChange, Modifier.fillMaxWidth(), placeholder = { Text(label) },
         leadingIcon = { Icon(Icons.Rounded.Search, null) }, singleLine = true, shape = RoundedCornerShape(12.dp))
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
-internal fun SessionRow(ws: WorkspaceGroup, session: SessionInfo, selected: Boolean, select: () -> Unit, pin: () -> Unit) {
-    Surface(onClick = select, color = if (selected) LocalHappyClawTokens.current.accentSoft else androidx.compose.ui.graphics.Color.Transparent,
-        shape = RoundedCornerShape(12.dp), modifier = Modifier.fillMaxWidth().semantics { this.selected = selected }) {
-        Row(Modifier.padding(start = 12.dp, top = 8.dp, bottom = 8.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-            if (session.isRunning) StatusDot(true) else Icon(Icons.Rounded.ChatBubbleOutline, null, Modifier.size(18.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
-            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                Text(session.name.ifBlank { stringResource(R.string.new_session) }, style = MaterialTheme.typography.titleSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                Text(plainTextPreview(session.lastMessagePreview.orEmpty()), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
-            }
-            Column(horizontalAlignment = Alignment.End) {
-                Text(relativeTime(session.lastActiveAt), style = MaterialTheme.typography.labelSmall, color = LocalHappyClawTokens.current.textMuted, modifier = Modifier.padding(end = 12.dp))
-                PinAction(session.isPinned, pin)
+internal fun SessionRow(ws: WorkspaceGroup, session: SessionInfo, selected: Boolean, select: () -> Unit, pin: () -> Unit, rename: (String) -> Unit = {}) {
+    var menu by remember { mutableStateOf(false) }
+    var renaming by remember { mutableStateOf(false) }
+    var name by remember { mutableStateOf("") }
+    val haptic = LocalHapticFeedback.current
+    val menuLabel = stringResource(R.string.session_actions)
+    Box {
+        Surface(color = if (selected) LocalHappyClawTokens.current.accentSoft else androidx.compose.ui.graphics.Color.Transparent,
+            shape = RoundedCornerShape(12.dp), modifier = Modifier.fillMaxWidth().semantics { this.selected = selected }
+                .combinedClickable(onClick = select, onLongClickLabel = menuLabel, onLongClick = {
+                    haptic.performHapticFeedback(HapticFeedbackType.LongPress); menu = true
+                })) {
+            Row(Modifier.padding(12.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                if (session.isRunning) StatusDot(true) else Icon(Icons.Rounded.ChatBubbleOutline, null, Modifier.size(18.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text(session.name.ifBlank { stringResource(R.string.new_session) }, modifier = Modifier.weight(1f).alignByBaseline(), style = MaterialTheme.typography.titleSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        if (session.isPinned) Icon(Icons.Rounded.PushPin, stringResource(R.string.pinned), Modifier.size(14.dp).align(Alignment.CenterVertically), tint = LocalHappyClawTokens.current.accent)
+                        Text(relativeTime(session.lastActiveAt), modifier = Modifier.alignByBaseline(), style = MaterialTheme.typography.labelSmall, color = LocalHappyClawTokens.current.textMuted)
+                    }
+                    Text(plainTextPreview(session.lastMessagePreview.orEmpty()), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
             }
         }
+        DropdownMenu(menu, { menu = false }) {
+            DropdownMenuItem(text = { Text(stringResource(if (session.isPinned) R.string.unpin else R.string.pin)) }, onClick = { menu = false; pin() })
+            DropdownMenuItem(text = { Text(stringResource(R.string.rename)) }, onClick = { menu = false; name = session.name; renaming = true })
+        }
     }
+    if (renaming) AlertDialog(onDismissRequest = { renaming = false }, title = { Text(stringResource(R.string.rename_session)) },
+        text = { OutlinedTextField(name, { name = it.take(40) }, singleLine = true, label = { Text(stringResource(R.string.name)) }) },
+        confirmButton = { TextButton(onClick = { rename(name); renaming = false }, enabled = name.isNotBlank()) { Text(stringResource(R.string.save)) } },
+        dismissButton = { TextButton(onClick = { renaming = false }) { Text(stringResource(R.string.cancel)) } })
 }
 
 @Composable

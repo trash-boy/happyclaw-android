@@ -67,6 +67,97 @@ class PlatformStoreTest {
         val scope = CoroutineScope(SupervisorJob() + StandardTestDispatcher(test.testScheduler))
         val store = PlatformStore({ api }, { scope }, { value }, { value = it(value) }, { expired = true }, { test.testScheduler.currentTime })
     }
+    @Test fun platformBusyAndRefreshResetAfterSuccessFailureAndCancellation() = runTest {
+        for (outcome in listOf("success", "failure", "cancel", "cancel-before-dispatch")) {
+            val h = Harness(this)
+            val gate = CompletableDeferred<Unit>()
+            h.api.gate = { gate.await() }
+            if (outcome == "failure") h.api.failures["plugins"] = IOException()
+            val job = h.store.load(PlatformDestination.plugins)!!
+            if (outcome == "cancel-before-dispatch") job.cancel()
+            else {
+                runCurrent(); assertEquals(setOf("plugins"), h.value.platform.busy)
+                assertEquals(BadgeAvailability.loading, h.value.badgeAvailability(PlatformDestination.plugins))
+                if (outcome == "cancel") job.cancel() else gate.complete(Unit)
+            }
+            advanceUntilIdle()
+            assertTrue(outcome, h.value.platform.busy.isEmpty())
+            assertEquals(if (outcome == "success") BadgeAvailability.ready else BadgeAvailability.hidden,
+                h.value.badgeAvailability(PlatformDestination.plugins))
+            h.scope.cancel()
+        }
+        val api = Fake()
+        val app = AppStore(MemoryCredentials(), MemoryAppearance(), { _, _ -> api }, MemorySnapshots(),
+            scope = CoroutineScope(SupervisorJob() + StandardTestDispatcher(testScheduler)), autoRestore = false)
+        app.signIn("https://claw.example", "alice", "pw"); advanceUntilIdle()
+        for (outcome in listOf("success", "failure", "cancel")) {
+            val gate = CompletableDeferred<Unit>(); api.gate = { gate.await() }
+            if (outcome == "failure") api.failures["plugins"] = IOException() else api.failures.clear()
+            val job = app.refresh(AppTab.platform, userInitiated = true)!!; runCurrent()
+            assertEquals(setOf(AppTab.platform), app.state.value.refreshingTabs)
+            if (outcome == "cancel") {
+                job.cancel(); runCurrent()
+                assertTrue(app.state.value.platform.busy.isEmpty())
+                assertTrue(app.state.value.refreshingTabs.isEmpty())
+            }
+            gate.complete(Unit); advanceUntilIdle()
+            assertTrue(app.state.value.refreshingTabs.isEmpty()); assertTrue(app.state.value.loadingTabs.isEmpty())
+            assertTrue(app.state.value.platform.busy.isEmpty())
+        }
+        app.close()
+    }
+
+    @Test fun overviewStartsAllCountReadsInParallelAndHidesFailedOrUnsupportedBadges() = runTest {
+        val h = Harness(this); val gate = CompletableDeferred<Unit>()
+        h.api.gate = { gate.await() }
+        h.api.failures["mcpServers"] = HappyClawApiError.UnsupportedEndpoint(ServerCapability.mcpServers)
+        h.api.failures["plugins"] = IOException()
+        h.store.overview(); runCurrent()
+        val destinations = listOf(PlatformDestination.memory, PlatformDestination.workItems, PlatformDestination.mcpServers,
+            PlatformDestination.plugins, PlatformDestination.channels)
+        assertTrue(h.api.calls.keys.containsAll(listOf("memory:ws:", "workItems", "mcpServers", "plugins", "channelAccounts")))
+        destinations.forEach { assertEquals(BadgeAvailability.loading, h.value.badgeAvailability(it)) }
+        gate.complete(Unit); advanceUntilIdle()
+        assertEquals(BadgeAvailability.hidden, h.value.badgeAvailability(PlatformDestination.mcpServers))
+        assertEquals(BadgeAvailability.hidden, h.value.badgeAvailability(PlatformDestination.plugins))
+        for (destination in listOf(PlatformDestination.memory, PlatformDestination.workItems, PlatformDestination.channels))
+            assertEquals(BadgeAvailability.ready, h.value.badgeAvailability(destination))
+        // A failed refresh also hides a previously successful badge.
+        h.api.failures["channelAccounts"] = IOException(); h.store.load(PlatformDestination.channels, true); advanceUntilIdle()
+        assertEquals(BadgeAvailability.hidden, h.value.badgeAvailability(PlatformDestination.channels))
+        assertTrue(h.value.platform.busy.isEmpty()); h.scope.cancel()
+    }
+
+    @Test fun openingPlatformTabPrefetchesCountsWithoutUserRefreshIndicator() = runTest {
+        val api = Fake()
+        val app = AppStore(MemoryCredentials(), MemoryAppearance(), { _, _ -> api }, MemorySnapshots(),
+            scope = CoroutineScope(SupervisorJob() + StandardTestDispatcher(testScheduler)), autoRestore = false)
+        app.signIn("https://claw.example", "alice", "pw"); advanceUntilIdle()
+        app.selectTab(AppTab.platform); advanceUntilIdle()
+        assertTrue(api.calls.keys.containsAll(listOf("memory:ws:", "workItems", "mcpServers", "plugins", "channelAccounts")))
+        assertTrue(app.state.value.refreshingTabs.isEmpty()); assertTrue(app.state.value.loadingTabs.isEmpty())
+        app.close()
+    }
+
+    @Test fun workspaceChangeDuringOverviewStartsNewMemoryCountAndOldCleanupCannotClearIt() = runTest {
+        val h = Harness(this); val oldGate = CompletableDeferred<Unit>(); val newGate = CompletableDeferred<Unit>()
+        h.api.gate = { key -> when (key) {
+            "memory:ws:" -> withContext(NonCancellable) { oldGate.await() }
+            "memory:other:" -> newGate.await()
+        } }
+        h.store.overview(); runCurrent()
+        h.value = h.value.copy(data = h.value.data.copy(selectedWorkspaceJid = "other"))
+        h.store.overview(); runCurrent()
+        assertEquals(1, h.api.calls["memory:other:"])
+        oldGate.complete(Unit); runCurrent()
+        assertTrue("memory" in h.value.platform.busy)
+        assertEquals(BadgeAvailability.loading, h.value.badgeAvailability(PlatformDestination.memory))
+        newGate.complete(Unit); advanceUntilIdle()
+        assertEquals("other", h.value.platform.memoryWorkspace)
+        assertEquals("other", h.value.platform.memories.single().title)
+        assertTrue(h.value.platform.busy.isEmpty()); h.scope.cancel()
+    }
+
     @Test fun initialLoadsCoalesceTrackEmptyAndFailedCountsAndShareTTL() = runTest {
         val h = Harness(this)
         h.api.failures["plugins"] = IOException()

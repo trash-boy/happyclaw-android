@@ -24,6 +24,16 @@ data class PlatformState(
     val completed: Map<String, Long> = emptyMap(),
 )
 
+internal enum class BadgeAvailability { hidden, loading, ready }
+internal fun AppState.badgeAvailability(destination: PlatformDestination): BadgeAvailability {
+    val cap = destination.capability() ?: return BadgeAvailability.ready
+    if (cap in workflow.unsupported) return BadgeAvailability.hidden
+    if (cap.name in platform.busy) return BadgeAvailability.loading
+    if (cap.name in platform.errors || cap !in platform.loaded) return BadgeAvailability.hidden
+    if (cap == ServerCapability.memory && platform.memoryWorkspace != data.selectedWorkspaceJid) return BadgeAvailability.hidden
+    return BadgeAvailability.ready
+}
+
 /** Per-identity jobs, endpoint freshness and errors mirror AppStore+PlatformDomains. */
 class PlatformStore(
     private val service: () -> AppService?,
@@ -44,14 +54,24 @@ class PlatformStore(
     private fun edit(block: (PlatformState) -> PlatformState) = update { it.copy(platform = block(it.platform)) }
     private fun command(key: String, block: suspend () -> Unit): Job? {
         if (jobs[key]?.isActive == true) return jobs[key]
-        edit { it.copy(busy = it.busy + key, errors = it.errors - key) }
-        return scope().launch {
+        val identity = state().identity
+        fun cleanup(job: Job?) {
+            if (jobs[key] != job) return
+            if (state().identity == identity) edit { it.copy(busy = it.busy - key) }
+            jobs.remove(key)
+        }
+        return scope().launch(start = CoroutineStart.LAZY) {
+            edit { it.copy(busy = it.busy + key, errors = it.errors - key) }
             try { block(); ensureActive(); edit { it.copy(completed = it.completed + (key to ((it.completed[key] ?: 0) + 1))) } }
             catch (e: CancellationException) { throw e }
             catch (e: HappyClawApiError.UnsupportedEndpoint) { ensureActive(); update { it.copy(workflow = it.workflow.copy(unsupported = it.workflow.unsupported + e.capability)) } }
             catch (e: Exception) { ensureActive(); if (e is HappyClawApiError.Unauthorized) unauthorized() else edit { it.copy(errors = it.errors + (key to AppMessage(if (e is IllegalArgumentException) R.string.memory_required else if (e is HappyClawApiError.ServerError && e.status == 409) R.string.memory_conflict else R.string.request_failed))) } }
-            finally { if (isActive) edit { it.copy(busy = it.busy - key) }; if (jobs[key] == currentCoroutineContext()[Job]) jobs.remove(key) }
-        }.also { jobs[key] = it }
+            finally { cleanup(currentCoroutineContext()[Job]) }
+        }.also { job ->
+            jobs[key] = job
+            job.invokeOnCompletion { cleanup(job) }
+            job.start()
+        }
     }
     private suspend fun <T> fetch(block: suspend (AppService) -> T): T { val value = block(checkNotNull(service())); currentCoroutineContext().ensureActive(); return value }
     private fun <T> load(cap: ServerCapability, force: Boolean, demo: () -> T, read: suspend (AppService) -> T, apply: (T) -> Unit): Job? {
@@ -66,8 +86,16 @@ class PlatformStore(
             apply(value); freshness[key] = clock(); edit { it.copy(loaded = it.loaded + cap) }
         }
     }
-    fun overview(force: Boolean = false) {
-        listOf(PlatformDestination.workItems, PlatformDestination.skills, PlatformDestination.mcpServers, PlatformDestination.plugins, PlatformDestination.channels, PlatformDestination.usage, PlatformDestination.monitor, PlatformDestination.memory).forEach { load(it, force) }
+    fun overview(force: Boolean = false): Job? {
+        // Start every independent read before waiting, so a slow domain cannot delay counts.
+        val reads = listOf(PlatformDestination.workItems, PlatformDestination.skills, PlatformDestination.mcpServers,
+            PlatformDestination.plugins, PlatformDestination.channels, PlatformDestination.usage,
+            PlatformDestination.monitor, PlatformDestination.memory).mapNotNull { load(it, force) }
+        val allReads = (reads + listOfNotNull(jobs[ServerCapability.billing.name])).distinct()
+        return scope().launch(start = CoroutineStart.UNDISPATCHED) {
+            try { allReads.joinAll() }
+            finally { if (!isActive) allReads.forEach { it.cancel() } }
+        }
     }
     fun load(destination: PlatformDestination, force: Boolean = false): Job? = when (destination) {
         PlatformDestination.memory -> memories(force = force)

@@ -108,7 +108,7 @@ internal fun MainShell(model: AppViewModel, state: AppState, appearance: Appeara
 private fun TabContent(tab: AppTab, state: AppState, model: AppViewModel, open: (String) -> Unit, selectSession: (String, String) -> Unit) {
     Column(Modifier.fillMaxSize()) {
         PullToRefreshBox(
-            isRefreshing = state.loadingTabs.isNotEmpty() || (tab == AppTab.platform && state.platform.busy.isNotEmpty()),
+            isRefreshing = (if (tab == AppTab.chat) AppTab.workspaces else tab) in state.refreshingTabs,
             onRefresh = model::refresh,
             modifier = Modifier.weight(1f).fillMaxWidth(),
         ) {

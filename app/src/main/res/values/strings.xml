@@ -202,7 +202,6 @@
     <string name="platform_channel">%1$s · %2$s · 已挂载 %3$d 个群/会话</string>
     <string name="platform_count">%1$d 项</string>
     <string name="platform_ratio">%1$d/%2$d</string>
-    <string name="platform_unchecked">未检查</string>
     <string name="platform_healthy">系统运行健康</string>
     <string name="platform_unhealthy">检测到异常指标</string>
     <string name="platform_active_sessions">活跃会话：%1$d</string>
@@ -318,7 +317,6 @@
     <string name="automation_next_run">下次运行 %1$s</string>
     <string name="automation_time_pattern">M月d日 HH:mm</string>
     <string name="automation_time_unknown">时间待确认</string>
-    <string name="schedule_cron_expression">cron: %1$s</string>
     <string name="expand_prompt">展开提示词</string>
     <string name="collapse_prompt">收起提示词</string>
     <string name="schedule_cron">Cron 计划</string>
@@ -369,4 +367,8 @@
     <string name="last_run">上次 · %1$s</string>
     <string name="loading_state">正在加载</string>
     <string name="diagnostics_subtitle">连接状态与近期事件，支持复制脱敏日志</string>
+    <string name="pinned">已置顶</string>
+    <string name="session_actions">会话操作</string>
+    <string name="rename">重命名</string>
+    <string name="rename_session">重命名会话</string>
 </resources>

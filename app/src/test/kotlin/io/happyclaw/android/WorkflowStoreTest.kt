@@ -33,6 +33,39 @@ class WorkflowStoreTest {
     private fun AppStore.delta(type: String, text: String? = null, k: String = key) = event(HappyClawSocketEvent.StreamEvent(k, StreamEventPayload(type, text = text)))
     @After fun close() { stores.forEach { it.close() } }
 
+    @Test fun chatLoadingResetsAfterSuccessFailureAndCancellationAndCanRetry() = runTest {
+        val s = live()
+        for (outcome in listOf("success", "failure", "cancel", "cancel-before-dispatch")) {
+            val gate = CompletableDeferred<Unit>()
+            api.beforeMessages = { gate.await(); if (outcome == "failure") throw IOException() }
+            val job = s.workflows.loadSession()!!
+            assertTrue(s.chat().loading)
+            if (outcome == "cancel-before-dispatch") job.cancel()
+            else { runCurrent(); if (outcome == "cancel") job.cancel() else gate.complete(Unit) }
+            advanceUntilIdle()
+            assertFalse(outcome, s.chat().loading)
+        }
+        api.beforeMessages = {}; s.workflows.loadSession(); advanceUntilIdle()
+        assertFalse(s.chat().loading)
+    }
+
+    @Test fun renameSessionMirrorsSwiftTrimmingLimitAndOnlyCommitsAfterSuccess() = runTest {
+        val s = live()
+        val session = s.state.value.data.sessionsByWorkspace[ws]!!.first()
+        s.workflows.renameSession(ws, session, "  " + "新".repeat(45) + "  "); advanceUntilIdle()
+        assertEquals("新".repeat(40), api.renamed)
+        assertEquals("新".repeat(40), s.state.value.data.sessionsByWorkspace[ws]!!.first().name)
+        api.mutationError = IOException()
+        s.workflows.renameSession(ws, session, "failed"); advanceUntilIdle()
+        assertEquals("新".repeat(40), s.state.value.data.sessionsByWorkspace[ws]!!.first().name)
+        assertTrue(s.state.value.workflow.busy.isEmpty())
+        s.enterDemoMode(); advanceUntilIdle()
+        val demoWs = s.state.value.data.workspaces.first().jid
+        val demoSession = s.state.value.data.sessionsByWorkspace[demoWs]!!.first()
+        s.workflows.renameSession(demoWs, demoSession, " 离线名称 "); advanceUntilIdle()
+        assertEquals("离线名称", s.state.value.data.sessionsByWorkspace[demoWs]!!.first().name)
+    }
+
     @Test fun socketEventsActuallyReachReducerAndConnectionState() = runTest {
         val s = live()
         events.emit(HappyClawSocketEvent.Connected); runCurrent()
@@ -352,6 +385,7 @@ class WorkflowStoreTest {
         var beforeSend: suspend () -> Unit = {}; var sendError: Exception? = null; var sentMode: FollowUpMode? = null; var sentText: String? = null; var sentSid: String? = null; var sentImages = emptyList<OutgoingImageAttachment>()
         var beforeMe: suspend () -> Unit = {}; var contextError: Exception? = null; var sessionError: String? = null
         var workItemsError: Exception? = null
+        var renamed: String? = null
         var meError: Exception? = null; var agentError: Exception? = null; var mutationError: Exception? = null
         var expectedRun: String? = null; var followResponse = FollowUpActionResponse(true); var followError: Exception? = null
         var queue = listOf(QueuedFollowUp("q1", key, "u", "User", "authoritative", "2026-12-06T01:00:00Z"))
@@ -376,6 +410,7 @@ class WorkflowStoreTest {
         override suspend fun setModel(ws: String, sid: String, config: String?, model: String?, effort: String?) = (modelValue ?: SessionModelSelectionState(options = emptyList())).copy(selectedModelConfigId = config, selectedModel = model, selectedEffort = effort)
         override suspend fun pinWorkspace(ws: String, pinned: Boolean) = if (pinned) "2026-12-06T00:00:00Z" else null
         override suspend fun pinSession(ws: String, sid: String, pinned: Boolean) = if (pinned) "2026-12-06T00:00:00Z" else null
+        override suspend fun renameSession(ws: String, sid: String, name: String) { mutationError?.let { throw it }; renamed = name }
         override suspend fun createSession(ws: String, name: String) = SessionInfo("created", name, createdAt = "2026-12-06T00:00:00Z")
         override suspend fun files(ws: String, sid: String, path: String) = fileList
         override suspend fun upload(ws: String, name: String, data: ByteArray, mime: String, path: String): List<UploadedFileResult> { uploadPath = path; fileList = fileList + WorkspaceFileEntry(name, "$path/$name", "file", data.size); return listOf(UploadedFileResult(name, "$path/$name", data.size)) }

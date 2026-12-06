@@ -19,6 +19,7 @@ interface WorkflowService {
     suspend fun original(key: String, id: String, index: Int): ByteArray = error("Unsupported")
     suspend fun pinWorkspace(ws: String, pinned: Boolean): String? = error("Unsupported")
     suspend fun pinSession(ws: String, sid: String, pinned: Boolean): String? = error("Unsupported")
+    suspend fun renameSession(ws: String, sid: String, name: String) { error("Unsupported") }
     suspend fun createSession(ws: String, name: String): SessionInfo = error("Unsupported")
     suspend fun workItems(): List<WorkItem> = emptyList()
     suspend fun skills(): List<SkillItem> = emptyList()
@@ -44,6 +45,7 @@ class ApiWorkflowService(private val api: HappyClawApiClient) : WorkflowService 
     override suspend fun original(key: String, id: String, index: Int) = api.fetchOriginalAttachment(key, id, index)
     override suspend fun pinWorkspace(ws: String, pinned: Boolean) = api.setWorkspacePinned(ws, pinned)
     override suspend fun pinSession(ws: String, sid: String, pinned: Boolean) = api.setSessionPinned(ws, sid, pinned)
+    override suspend fun renameSession(ws: String, sid: String, name: String) = api.renameSession(ws, sid, name)
     override suspend fun createSession(ws: String, name: String) = api.createSession(ws, name)
     override suspend fun workItems() = api.fetchWorkItems()
     override suspend fun skills() = api.fetchSkills()

@@ -111,13 +111,15 @@ class WorkflowStore(
     private fun publish(key: String) { val r = reducer(key); edit(key) { it.copy(partial = r.partialText, steps = r.steps, streaming = r.isStreaming, phase = r.phaseLabel) } }
     private fun command(id: String, block: suspend () -> Unit): Job? {
         if (id in state().workflow.busy) return null
-        work { it.copy(busy = it.busy + id, error = null) }
-        return scope().launch {
+        val identity = state().identity
+        val requestGeneration = generation
+        return scope().launch(start = CoroutineStart.UNDISPATCHED) {
+            work { it.copy(busy = it.busy + id, error = null) }
             try { block(); ensureActive(); onMutation() }
             catch (e: CancellationException) { throw e }
             catch (e: HappyClawApiError.UnsupportedEndpoint) { ensureActive(); unsupported(e) }
             catch (e: Exception) { ensureActive(); if (e is HappyClawApiError.Unauthorized) unauthorized() else work { it.copy(error = e.message ?: "") } }
-            finally { if (isActive) work { it.copy(busy = it.busy - id) } }
+            finally { if (state().identity == identity && generation == requestGeneration) work { it.copy(busy = it.busy - id) } }
         }
     }
     private suspend fun <T> guarded(block: suspend () -> T): T { val result = block(); currentCoroutineContext().ensureActive(); return result }
@@ -239,8 +241,10 @@ class WorkflowStore(
         if (state().isDemo || state().offline || chat(key).loading || (older && !chat(key).hasMore)) return null
         val api = service() ?: return null
         val (ws, sid) = SessionAddress.split(key); sid ?: return null
-        edit(key) { it.copy(loading = true, error = null) }
-        return scope().launch {
+        val identity = state().identity
+        val requestGeneration = generation
+        return scope().launch(start = CoroutineStart.UNDISPATCHED) {
+            edit(key) { it.copy(loading = true, error = null) }
             try {
                 val before = if (older) chat(key).messages.firstOrNull()?.timestamp else null
                 val page = guarded { api.messages(ws, sid, before) }
@@ -266,7 +270,7 @@ class WorkflowStore(
                 }
             } catch (e: CancellationException) { throw e }
             catch (e: Exception) { ensureActive(); if (e is HappyClawApiError.Unauthorized) unauthorized() else edit(key) { it.copy(error = e.message) } }
-            finally { if (isActive) edit(key) { it.copy(loading = false) } }
+            finally { if (state().identity == identity && generation == requestGeneration) edit(key) { it.copy(loading = false) } }
         }
     }
     fun draft(text: String) { state().composerKey()?.let { key -> edit(key) { it.copy(draft = text) } } }
@@ -288,8 +292,10 @@ class WorkflowStore(
         val key = SessionAddress.runtimeJid(ws, sid)
         val c = chat(key); val text = (override ?: c.draft).trim(); val images = if (override == null) c.images else emptyList()
         if ((text.isEmpty() && images.isEmpty()) || c.sending && !state().isDemo) return null
-        edit(key) { it.copy(sending = true, error = null, mode = FollowUpMode.queue) }
-        return scope().launch {
+        val identity = state().identity
+        val requestGeneration = generation
+        return scope().launch(start = CoroutineStart.UNDISPATCHED) {
+            edit(key) { it.copy(sending = true, error = null, mode = FollowUpMode.queue) }
             try {
                 if (state().isDemo) {
                     edit(key) { it.copy(draft = if (override == null) "" else it.draft, images = if (override == null) emptyList() else it.images) }
@@ -310,7 +316,7 @@ class WorkflowStore(
                 }
             } catch (e: CancellationException) { throw e }
             catch (e: Exception) { ensureActive(); if (e is HappyClawApiError.Unauthorized) unauthorized() else edit(key) { it.copy(error = e.message) } }
-            finally { if (isActive) edit(key) { it.copy(sending = false) } }
+            finally { if (state().identity == identity && generation == requestGeneration) edit(key) { it.copy(sending = false) } }
         }
     }
     private suspend fun simulate(key: String, prompt: String, images: List<OutgoingImageAttachment>) {
@@ -365,6 +371,8 @@ class WorkflowStore(
         val turn = message.turnId ?: return null; val key = "${message.chatJid}:$turn"
         if (!force && key in state().workflow.traces || key in state().workflow.loadingTraces) return null
         return command("trace:$key") {
+            val identity = state().identity
+            val requestGeneration = generation
             work { it.copy(loadingTraces = it.loadingTraces + key, traceErrors = it.traceErrors - key) }
             try {
                 val result = if (state().isDemo) TurnTraceData(turn, steps = message.steps) else guarded { service()!!.trace(message.chatJid, turn) }
@@ -372,7 +380,7 @@ class WorkflowStore(
             } catch (e: CancellationException) { throw e }
             catch (e: HappyClawApiError.UnsupportedEndpoint) { currentCoroutineContext().ensureActive(); unsupported(e) }
             catch (e: Exception) { currentCoroutineContext().ensureActive(); work { it.copy(traceErrors = it.traceErrors + key) }; throw e }
-            finally { if (currentCoroutineContext().isActive) work { it.copy(loadingTraces = it.loadingTraces - key) } }
+            finally { if (state().identity == identity && generation == requestGeneration) work { it.copy(loadingTraces = it.loadingTraces - key) } }
         }
     }
     fun toggleFavorite(option: ModelOptionItem) {
@@ -415,6 +423,15 @@ class WorkflowStore(
     fun pin(ws: String, session: SessionInfo) = command("pin:$ws:${session.id}") {
         val at = if (state().isDemo) if (session.isPinned) null else Instant.now().toString() else guarded { service()!!.pinSession(ws, session.id, !session.isPinned) }
         update { it.copy(data = it.data.copy(sessionsByWorkspace = it.data.sessionsByWorkspace + (ws to SessionOrdering.sort(it.data.sessionsByWorkspace[ws].orEmpty().map { s -> if (s.id == session.id) s.copy(pinnedAt = at) else s })))) }
+    }
+    fun renameSession(ws: String, session: SessionInfo, name: String): Job? {
+        val trimmed = name.trim().take(40)
+        if (trimmed.isEmpty()) return null
+        return command("rename:$ws:${session.id}") {
+            if (!state().isDemo) guarded { service()!!.renameSession(ws, session.id, trimmed) }
+            update { current -> current.copy(data = current.data.copy(sessionsByWorkspace = current.data.sessionsByWorkspace +
+                (ws to current.data.sessionsByWorkspace[ws].orEmpty().map { if (it.id == session.id) it.copy(name = trimmed) else it }))) }
+        }
     }
     private suspend fun createSessionNow(ws: String, name: String): SessionInfo {
         val session = if (state().isDemo) SessionInfo(UUID.randomUUID().toString(), name.trim(), createdAt = Instant.now().toString()) else guarded { service()!!.createSession(ws, name) }

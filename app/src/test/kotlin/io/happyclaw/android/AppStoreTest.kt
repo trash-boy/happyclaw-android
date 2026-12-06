@@ -373,6 +373,68 @@ class AppStoreTest {
         assertEquals(initial.workspaces.last().jid, store.state.value.data.selectedWorkspaceJid)
     }
 
+    @Test fun loadingAndUserRefreshFlagsResetAfterSuccessFailureAndCancellation() = runTest {
+        val s = store()
+        s.signIn(saved.serverURL, "alice", "pw"); advanceUntilIdle()
+        assertTrue(s.state.value.loadingTabs.isEmpty())
+        for (tab in listOf(AppTab.workspaces, AppTab.automations)) {
+            for (outcome in listOf("success", "failure", "cancel", "cancel-before-dispatch")) {
+                val gate = CompletableDeferred<Unit>()
+                service.beforeWorkspace = { gate.await() }
+                service.beforeAutomations = { gate.await() }
+                service.workspaceError = if (outcome == "failure") IOException() else null
+                service.automationError = if (outcome == "failure") IOException() else null
+                val job = s.refresh(tab, userInitiated = true)!!
+                if (outcome == "cancel-before-dispatch") job.cancel()
+                else {
+                    runCurrent()
+                    assertTrue(tab in s.state.value.loadingTabs)
+                    assertEquals(setOf(tab), s.state.value.refreshingTabs)
+                    if (outcome == "cancel") job.cancel() else gate.complete(Unit)
+                }
+                advanceUntilIdle()
+                assertTrue("$tab $outcome loading", s.state.value.loadingTabs.isEmpty())
+                assertTrue("$tab $outcome refresh", s.state.value.refreshingTabs.isEmpty())
+                service.beforeWorkspace = {}; service.beforeAutomations = {}
+                service.workspaceError = null; service.automationError = null
+            }
+        }
+        val gate = CompletableDeferred<Unit>()
+        service.beforeWorkspace = { gate.await() }
+        s.refresh(AppTab.workspaces); runCurrent()
+        assertTrue(s.state.value.refreshingTabs.isEmpty())
+        val joined = s.refresh(AppTab.chat, userInitiated = true)!!
+        assertEquals(setOf(AppTab.workspaces), s.state.value.refreshingTabs)
+        joined.cancel(); advanceUntilIdle()
+        assertTrue(s.state.value.loadingTabs.isEmpty()); assertTrue(s.state.value.refreshingTabs.isEmpty())
+    }
+
+    @Test fun cancelledRefreshCannotClearReplacementRequestsFlags() = runTest {
+        val s = store(); s.signIn(saved.serverURL, "alice", "pw"); advanceUntilIdle()
+        val oldGate = CompletableDeferred<Unit>(); val newGate = CompletableDeferred<Unit>()
+        service.beforeWorkspace = { withContext(NonCancellable) { oldGate.await() } }
+        val old = s.refresh(AppTab.workspaces, userInitiated = true)!!; runCurrent(); old.cancel()
+        service.beforeWorkspace = { newGate.await() }
+        s.refresh(AppTab.workspaces, userInitiated = true); runCurrent()
+        oldGate.complete(Unit); runCurrent()
+        assertEquals(setOf(AppTab.workspaces), s.state.value.loadingTabs)
+        assertEquals(setOf(AppTab.workspaces), s.state.value.refreshingTabs)
+        newGate.complete(Unit); advanceUntilIdle()
+        assertTrue(s.state.value.loadingTabs.isEmpty()); assertTrue(s.state.value.refreshingTabs.isEmpty())
+    }
+
+    @Test fun cancellingReplacementBeforeDispatchAlsoClearsRetiredRefreshFlags() = runTest {
+        val s = store(); s.signIn(saved.serverURL, "alice", "pw"); advanceUntilIdle()
+        val gate = CompletableDeferred<Unit>()
+        service.beforeWorkspace = { withContext(NonCancellable) { gate.await() } }
+        val old = s.refresh(AppTab.workspaces, userInitiated = true)!!; runCurrent(); old.cancel()
+        s.refresh(AppTab.workspaces, userInitiated = true)!!.cancel()
+        runCurrent()
+        assertTrue(s.state.value.loadingTabs.isEmpty()); assertTrue(s.state.value.refreshingTabs.isEmpty())
+        gate.complete(Unit); advanceUntilIdle()
+        assertTrue(s.state.value.loadingTabs.isEmpty())
+    }
+
     private inner class FakeService : AppService {
         var loginResult: LoginOutcome = LoginOutcome.Authenticated(user, "secret")
         var loginError: Exception? = null
@@ -381,6 +443,9 @@ class AppStoreTest {
         var logoutError: Exception? = null
         var workspaceError: Exception? = null
         var agentsError: Exception? = null
+        var automationError: Exception? = null
+        var beforeWorkspace: suspend () -> Unit = {}
+        var beforeAutomations: suspend () -> Unit = {}
         var meUser = user
         var beforeLogin: suspend () -> Unit = {}
         var beforeMe: suspend () -> Unit = {}
@@ -402,9 +467,9 @@ class AppStoreTest {
         override suspend fun pair(code: String): LoginOutcome.Authenticated { pairCode = code; return LoginOutcome.Authenticated(user, "secret") }
         override suspend fun me(): UserPublic { beforeMe(); meError?.let { throw it }; return meUser }
         override suspend fun logout() { logouts++; logoutError?.let { throw it } }
-        override suspend fun workspaces(): HappyClawApiClient.WorkspacesWithSessions { workspaceError?.let { throw it }; return workspaceResult }
+        override suspend fun workspaces(): HappyClawApiClient.WorkspacesWithSessions { beforeWorkspace(); workspaceError?.let { throw it }; return workspaceResult }
         override suspend fun agents(): List<AgentProfile> { agentCalls++; beforeAgents(); agentsError?.let { throw it }; return emptyList() }
-        override suspend fun automations(): List<AutomationItem> { automationCalls++; return emptyList() }
+        override suspend fun automations(): List<AutomationItem> { automationCalls++; beforeAutomations(); automationError?.let { throw it }; return emptyList() }
         override fun close() { closes++ }
     }
 }

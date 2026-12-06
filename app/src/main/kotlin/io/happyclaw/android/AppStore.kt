@@ -31,6 +31,7 @@ data class AppState(
     val data: StateSnapshot = StateSnapshot(),
     val offline: Boolean = false,
     val loadingTabs: Set<AppTab> = emptySet(),
+    val refreshingTabs: Set<AppTab> = emptySet(),
     val refreshFailed: Boolean = false,
     val platform: PlatformState = PlatformState(),
     val workflow: WorkflowState = WorkflowState(),
@@ -302,16 +303,32 @@ class AppStore(
         if (!state.value.isDemo && !state.value.wsConnected) socket?.reconnect()
     }
 
-    fun refresh(tab: AppTab = state.value.selectedTab): Job? {
+    fun refresh(tab: AppTab = state.value.selectedTab, userInitiated: Boolean = false): Job? {
         if (state.value.offline) return retrySavedSession()
         if (state.value.isDemo || state.value.connection != ConnectionState.connected) return null
         val client = service ?: return null
         val key = if (tab == AppTab.chat) AppTab.workspaces else tab
-        if (key == AppTab.platform || refreshJobs[key]?.isActive == true) return null
-        mutableState.update { it.copy(loadingTabs = it.loadingTabs + key) }
-        return sessionScope.launch {
+        refreshJobs[key]?.takeIf { it.isActive }?.let { job ->
+            if (userInitiated) mutableState.update { it.copy(refreshingTabs = it.refreshingTabs + key) }
+            return job
+        }
+        val requestIdentity = identity
+        fun cleanup(job: Job?) {
+            if (refreshJobs[key] != job) return
+            if (identity == requestIdentity) mutableState.update { it.copy(loadingTabs = it.loadingTabs - key, refreshingTabs = it.refreshingTabs - key) }
+            refreshJobs.remove(key)
+        }
+        return sessionScope.launch(start = CoroutineStart.LAZY) {
+            mutableState.update { it.copy(loadingTabs = it.loadingTabs + key,
+                refreshingTabs = if (userInitiated) it.refreshingTabs + key else it.refreshingTabs) }
             try {
                 when (key) {
+                    AppTab.platform -> {
+                        val workspaces = if (userInitiated) refresh(AppTab.workspaces) else null
+                        try { workspaces?.join() } finally { if (!isActive) workspaces?.cancel() }
+                        val overview = platforms.overview(userInitiated)
+                        try { overview?.join() } finally { if (!isActive) overview?.cancel() }
+                    }
                     AppTab.workspaces -> {
                         val result = client.workspaces()
                         ensureActive()
@@ -361,8 +378,16 @@ class AppStore(
                 ensureActive()
                 if (e is HappyClawApiError.Unauthorized) expire(R.string.login_expired)
                 else mutableState.update { it.copy(refreshFailed = true, banner = errorMessage(e)) }
-            } finally { if (isActive) mutableState.update { it.copy(loadingTabs = it.loadingTabs - key) } }
-        }.also { refreshJobs[key] = it }
+            } finally {
+                // Cancellation still owns cleanup, unless this identity has been retired.
+                cleanup(currentCoroutineContext()[Job])
+            }
+        }.also { job ->
+            refreshJobs[key] = job
+            // A coroutine cancelled before its first dispatch never enters its finally block.
+            job.invokeOnCompletion { cleanup(job) }
+            job.start()
+        }
     }
 
     private fun persistSnapshot() {

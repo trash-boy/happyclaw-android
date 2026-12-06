@@ -122,7 +122,6 @@ internal fun AutomationCard(item: AutomationItem, enabled: Boolean, toggle: () -
             item.nextRunAt?.takeIf { it.isNotBlank() }?.let { MetaChip(stringResource(R.string.automation_next_run, localAutomationTime(it)), Icons.Rounded.Event) }
             item.lastRunStatus?.let { MetaChip(stringResource(R.string.last_run, workflowStatus(it)), if (it in setOf("failed", "error")) Icons.Rounded.ErrorOutline else Icons.Rounded.CheckCircleOutline) }
         }
-        if (item.schedule?.kind == "cron") Text(item.schedule?.cronExpr.orEmpty() + " · " + item.schedule?.timezone.orEmpty(), style = MaterialTheme.typography.labelSmall, color = LocalHappyClawTokens.current.textMuted)
         var expanded by remember { mutableStateOf(false) }
         Text(item.prompt.orEmpty(), Modifier.fillMaxWidth().clickable { expanded = !expanded }, maxLines = if (expanded) Int.MAX_VALUE else 2, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {

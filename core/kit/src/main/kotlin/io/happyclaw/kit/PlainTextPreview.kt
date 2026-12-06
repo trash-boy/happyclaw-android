@@ -28,6 +28,23 @@ fun plainTextPreview(markdown: String): String {
                 node.children.filterNot { it.type == Tokens.LBRACKET || it.type == Tokens.RBRACKET }.forEach(::visit)
                 return
             }
+            GFMTokenTypes.GFM_AUTOLINK -> {
+                var source = raw(node)
+                // GFM's bare-URL lexer can swallow closing emphasis followed by Chinese
+                // punctuation. Repair only that token pair; code and escaped markup stay literal.
+                for (delimiter in listOf("***", "___", "**", "__", "~~", "*", "_")) {
+                    val start = node.startOffset - delimiter.length
+                    if (start < 0 || !markdown.regionMatches(start, delimiter, 0, delimiter.length) || !plain.endsWith(delimiter)) continue
+                    val slashes = markdown.take(start).takeLastWhile { it == '\\' }.length
+                    if (slashes % 2 != 0 || (delimiter.startsWith('_') && start > 0 && markdown[start - 1].isLetterOrDigit())) continue
+                    val closing = source.indexOf(delimiter)
+                    if (closing < 0) continue
+                    plain.setLength(plain.length - delimiter.length)
+                    source = source.removeRange(closing, closing + delimiter.length)
+                    break
+                }
+                plain.append(decodePreviewText(source)); return
+            }
             Elements.AUTOLINK -> { plain.append(decodePreviewText(raw(node).removePrefix("<").removeSuffix(">"))); return }
             Elements.CODE_SPAN -> {
                 val source = raw(node)

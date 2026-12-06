@@ -22,6 +22,17 @@ class PlainTextPreviewTest {
         assertEquals("截图 说明 https://example.com", plainTextPreview("![截图](image.png) [说明][doc] <https://example.com>\n\n[doc]: https://example.com"))
     }
 
+    @Test fun stripsEmphasisAroundBareUrlsWithoutChangingUrlPunctuation() {
+        val url = "https://amazingly.example/mpf/"
+        assertEquals(url, plainTextPreview("**$url**"))
+        assertEquals("访问 $url。", plainTextPreview("访问 **$url**。"))
+        assertEquals(url, plainTextPreview("__${url}__"))
+        assertEquals("访问 $url。", plainTextPreview("访问 __${url}__。"))
+        assertEquals("$url https://example.com/file_name?a=1&b=2", plainTextPreview("**$url** **https://example.com/file_name?a=1&b=2**"))
+        assertEquals("**$url**", plainTextPreview("`**$url**`"))
+        assertEquals("**$url**。", plainTextPreview("\\*\\*$url\\*\\*。"))
+    }
+
     @Test fun preservesPlainTextEscapesAndEntities() {
         assertEquals("file_name 2 * 3 < 4 & > 1", plainTextPreview("file_name 2 * 3 < 4 & > 1"))
         assertEquals("*literal* & 中文", plainTextPreview("\\*literal\\* &amp; &#20013;文"))
