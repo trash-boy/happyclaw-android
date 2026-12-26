@@ -1,6 +1,24 @@
 <resources>
     <string name="server_unsupported">当前服务端版本不支持</string>
     <string name="app_name">HappyClaw</string>
+    <string name="car_app_name">小氪助手</string>
+    <string name="car_settings">设置</string>
+    <string name="car_appearance">外观</string>
+    <string name="car_voice_input">语音输入</string>
+    <string name="car_message">输入消息</string>
+    <string name="car_voice_prompt">请说出消息，确认后再发送</string>
+    <string name="car_voice_unavailable">未能启动语音识别，请使用键盘输入或键盘上的麦克风。</string>
+    <string name="car_voice_empty">没有听清，请重试。</string>
+    <string name="car_voice_changed">会话已切换，未写入语音内容。</string>
+    <string name="sidebar_show">展开会话列表</string>
+    <string name="sidebar_hide">收起会话列表</string>
+    <string name="link_open_failed">当前设备无法打开此链接</string>
+    <string name="reconnecting_tap_retry">重连中 · 点击重试</string>
+    <string name="request_failed_tap_retry">同步失败 · 点击重试</string>
+    <string name="paste_pair_link">粘贴配对链接</string>
+    <string name="paste_pair_hint">粘贴 happyclaw://pair?... 链接</string>
+    <string name="paste_pair_confirm">解析配对</string>
+    <string name="hide_keyboard">收起键盘</string>
     <string name="tagline">原生 Android 工作台</string>
     <string name="server_url">服务器地址</string>
     <string name="username">用户名</string>

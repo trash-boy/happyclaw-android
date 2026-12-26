@@ -1,18 +1,20 @@
 package io.happyclaw.android
 
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.EnterTransition
 import androidx.compose.animation.ExitTransition
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.*
 import androidx.compose.material3.*
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
@@ -22,6 +24,7 @@ import androidx.navigation.NavGraph.Companion.findStartDestination
 import androidx.navigation.compose.*
 import androidx.navigation.navigation
 import io.happyclaw.domain.*
+import kotlinx.coroutines.delay
 
 internal fun AppTab.label() = when (this) {
     AppTab.chat -> R.string.chat
@@ -40,8 +43,9 @@ private fun AppTab.icon(): ImageVector = when (this) {
 
 private fun NavDestination.isPlatform() = hierarchy.any { it.route == AppTab.platform.name }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
-internal fun MainShell(model: AppViewModel, state: AppState, appearance: AppearancePreferences, scan: () -> Unit) {
+internal fun MainShell(model: AppViewModel, state: AppState, appearance: AppearancePreferences, scan: () -> Unit, canScanQr: Boolean = true) {
     val nav = rememberNavController()
     val entry by nav.currentBackStackEntryAsState()
     val initialTab = remember { state.selectedTab }
@@ -56,7 +60,7 @@ internal fun MainShell(model: AppViewModel, state: AppState, appearance: Appeara
     }
     BoxWithConstraints(Modifier.fillMaxSize()) {
         val wide = maxWidth >= 600.dp
-        val imeOpen = WindowInsets.ime.getBottom(LocalDensity.current) > 0
+        val imeOpen = WindowInsets.isImeVisible
         val safeInsets = appSystemInsets
         Row(Modifier.fillMaxSize()) {
             if (wide) NavigationRail(containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
@@ -93,7 +97,7 @@ internal fun MainShell(model: AppViewModel, state: AppState, appearance: Appeara
                     AppTab.entries.forEach { item ->
                         navigation(startDestination = "${item.name}/home", route = item.name) {
                             composable("${item.name}/home") {
-                                TabContent(item, state, model, { route -> nav.navigate(when (route) { "appearance", "settings" -> route; else -> "platform/detail/$route" }) }) { ws, sid ->
+                                TabContent(item, state, model, imeOpen, { route -> nav.navigate(when (route) { "appearance", "settings" -> route; else -> "platform/detail/$route" }) }) { ws, sid ->
                                     model.selectSession(ws, sid); navigate(AppTab.chat)
                                 }
                             }
@@ -106,7 +110,7 @@ internal fun MainShell(model: AppViewModel, state: AppState, appearance: Appeara
                                     }
                                 }
                                 composable("appearance") { AppearanceScreen(appearance, model::updateAppearance, { nav.popBackStack() }) }
-                                composable("settings") { LaunchedEffect(Unit) { model.platforms.version() }; AccountScreen(state, model::signOut, scan, { nav.popBackStack() }) }
+                                composable("settings") { LaunchedEffect(Unit) { model.platforms.version() }; AccountScreen(state, model::signOut, scan, { nav.popBackStack() }, canScanQr, model::incomingURL) }
                             }
                         }
                     }
@@ -118,8 +122,41 @@ internal fun MainShell(model: AppViewModel, state: AppState, appearance: Appeara
 
 @Composable
 @OptIn(ExperimentalMaterial3Api::class)
-private fun TabContent(tab: AppTab, state: AppState, model: AppViewModel, open: (String) -> Unit, selectSession: (String, String) -> Unit) {
+private fun TabContent(tab: AppTab, state: AppState, model: AppViewModel, imeOpen: Boolean, open: (String) -> Unit, selectSession: (String, String) -> Unit) {
+    // Grace period (inspired by Alma's ReconnectingNote) avoids transient startup/tunnel flicker;
+    // explicit refresh failures show immediately.
+    var recoveryVisible by remember { mutableStateOf(state.refreshFailed && state.showConnectionRecovery) }
+    LaunchedEffect(state.showConnectionRecovery, state.refreshFailed) {
+        if (!state.showConnectionRecovery) {
+            recoveryVisible = false
+        } else if (state.refreshFailed) {
+            recoveryVisible = true
+        } else {
+            delay(2500)
+            recoveryVisible = true
+        }
+    }
     Column(Modifier.fillMaxSize()) {
+        if (BuildConfig.JITUO && tab == AppTab.chat && !imeOpen) {
+            Row(
+                Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                Text(stringResource(R.string.car_app_name), Modifier.weight(1f), style = MaterialTheme.typography.titleMedium)
+                TextButton(
+                    onClick = model::refresh,
+                    enabled = !state.isDemo && AppTab.workspaces !in state.refreshingTabs,
+                    modifier = Modifier.heightIn(min = 48.dp),
+                ) { Text(stringResource(R.string.platform_refresh)) }
+                TextButton(onClick = { open("appearance") }, modifier = Modifier.heightIn(min = 48.dp)) {
+                    Text(stringResource(R.string.car_appearance))
+                }
+                TextButton(onClick = { open("settings") }, modifier = Modifier.heightIn(min = 48.dp)) {
+                    Text(stringResource(R.string.car_settings))
+                }
+            }
+        }
         PullToRefreshBox(
             isRefreshing = (if (tab == AppTab.chat) AppTab.workspaces else tab) in state.refreshingTabs,
             onRefresh = model::refresh,
@@ -128,10 +165,26 @@ private fun TabContent(tab: AppTab, state: AppState, model: AppViewModel, open: 
             if (tab == AppTab.platform) PlatformHub(state, model.platforms, open)
             else WorkflowContent(tab, state, model, selectSession)
         }
-        if (state.showConnectionRecovery) {
-            Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp), horizontalArrangement = Arrangement.SpaceBetween) {
-                Text(stringResource(if (state.wsConnected) R.string.request_failed else R.string.reconnecting))
-                ActionIcon(Icons.Rounded.Refresh, stringResource(R.string.retry), onClick = model::reconnect)
+        AnimatedVisibility(visible = recoveryVisible && state.showConnectionRecovery) {
+            Box(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp), contentAlignment = Alignment.Center) {
+                Surface(
+                    onClick = model::reconnect,
+                    shape = CircleShape,
+                    color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                    tonalElevation = 2.dp,
+                ) {
+                    Row(
+                        Modifier.heightIn(min = if (BuildConfig.JITUO) 48.dp else 40.dp).padding(horizontal = 16.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(18.dp), tint = MaterialTheme.colorScheme.primary)
+                        Text(
+                            stringResource(if (state.wsConnected) R.string.request_failed_tap_retry else R.string.reconnecting_tap_retry),
+                            style = MaterialTheme.typography.labelLarge,
+                        )
+                    }
+                }
             }
         }
     }

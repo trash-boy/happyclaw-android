@@ -27,8 +27,10 @@ import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalInspectionMode
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -61,20 +63,42 @@ internal fun WorkflowContent(tab: io.happyclaw.domain.AppTab, state: AppState, m
 
 @Composable
 internal fun AdaptiveChat(state: AppState, store: WorkflowStore, select: (String, String) -> Unit) {
-    Box(Modifier.fillMaxSize()) {
-        val twoPane = androidx.compose.ui.platform.LocalConfiguration.current.screenWidthDp >= 840
+    var sidebarPutAway by rememberSaveable { mutableStateOf(false) }
+    BoxWithConstraints(Modifier.fillMaxSize()) {
+        // Measure available pane width (after NavigationRail) so split-screen / Jituo windows adapt accurately.
+        val paneWidth = maxWidth
+        val twoPane = paneWidth >= 760.dp
+        val compactHeight = (BuildConfig.JITUO && maxHeight < 520.dp) || maxHeight < 360.dp
+        val collapsibleSidebar = BuildConfig.JITUO || paneWidth < 960.dp
+        val sidebarHidden = collapsibleSidebar && splitListHidden(sidebarPutAway, hasConversation = state.composerKey() != null)
+        val sidebarState = remember(twoPane, collapsibleSidebar, sidebarHidden) {
+            if (twoPane && collapsibleSidebar) SplitSidebarState(sidebarHidden) { sidebarPutAway = !sidebarPutAway } else null
+        }
         Row(Modifier.fillMaxSize()) {
-            if (twoPane) {
-                Surface(Modifier.width(320.dp).fillMaxHeight(), color = MaterialTheme.colorScheme.surfaceContainerLow) {
+            if (twoPane && !sidebarHidden) {
+                Surface(Modifier.width(if (paneWidth >= 960.dp) 320.dp else 280.dp).fillMaxHeight(), color = MaterialTheme.colorScheme.surfaceContainerLow) {
                     Column(Modifier.padding(12.dp)) {
-                        Text(stringResource(R.string.chat), Modifier.padding(12.dp), style = MaterialTheme.typography.titleLarge)
+                        if (collapsibleSidebar) {
+                            Row(Modifier.fillMaxWidth().padding(horizontal = 4.dp, vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+                                Text(stringResource(R.string.chat), Modifier.weight(1f).padding(horizontal = 8.dp), style = MaterialTheme.typography.titleLarge)
+                                ActionIcon(Icons.Rounded.ChevronLeft, stringResource(R.string.sidebar_hide)) { sidebarPutAway = true }
+                            }
+                        } else {
+                            Text(stringResource(R.string.chat), Modifier.padding(12.dp), style = MaterialTheme.typography.titleLarge)
+                        }
                         WorkspacesScreen(state, store, select, compact = true)
                     }
                 }
                 VerticalDivider()
             }
-            Column(Modifier.weight(1f).fillMaxHeight().padding(horizontal = 16.dp)) {
-                if (LocalInspectionMode.current) ChatConversation(state, store, select) else ChatScreen(state, store, select)
+            CompositionLocalProvider(LocalSplitSidebar provides sidebarState) {
+                Box(Modifier.weight(1f).fillMaxHeight(), contentAlignment = Alignment.TopCenter) {
+                    // Cap reading width on ultra-wide car/tablet screens while keeping compact/medium screens edge-to-edge.
+                    Column(Modifier.widthIn(max = 920.dp).fillMaxWidth().fillMaxHeight().padding(horizontal = 16.dp)) {
+                        if (LocalInspectionMode.current) ChatConversation(state, store, select, compactHeight = compactHeight)
+                        else ChatScreen(state, store, select, compactHeight = compactHeight)
+                    }
+                }
             }
         }
     }
@@ -82,7 +106,7 @@ internal fun AdaptiveChat(state: AppState, store: WorkflowStore, select: (String
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-internal fun ColumnScope.ChatScreen(state: AppState, store: WorkflowStore, select: (String, String) -> Unit) {
+internal fun ColumnScope.ChatScreen(state: AppState, store: WorkflowStore, select: (String, String) -> Unit, compactHeight: Boolean = false) {
     val chat = state.activeChat()
     val key = state.composerKey()
     val context = LocalContext.current
@@ -102,15 +126,15 @@ internal fun ColumnScope.ChatScreen(state: AppState, store: WorkflowStore, selec
             }
         }
     }
-    ChatConversation(state, store, select, pickError) {
+    ChatConversation(state, store, select, pickError, compactHeight = compactHeight) {
         imageTarget = Triple(key, store, store.generation)
         photoPicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
     }
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
-internal fun ColumnScope.ChatConversation(state: AppState, store: WorkflowStore, select: (String, String) -> Unit, pickError: Boolean = false, attach: () -> Unit = {}) {
+internal fun ColumnScope.ChatConversation(state: AppState, store: WorkflowStore, select: (String, String) -> Unit, pickError: Boolean = false, compactHeight: Boolean = false, attach: () -> Unit = {}) {
     val chat = state.activeChat()
     val key = state.composerKey()
     var inspector by remember { mutableStateOf(false) }
@@ -118,20 +142,34 @@ internal fun ColumnScope.ChatConversation(state: AppState, store: WorkflowStore,
     var sessions by remember { mutableStateOf(false) }
     val ws = state.data.workspaces.find { it.jid == state.data.selectedWorkspaceJid }
     val session = state.data.sessionsByWorkspace[ws?.jid]?.find { it.id == state.data.selectedSessionId }
-    val hasAutomations = session?.containsAutomations(chat.messages) == true || conversationRows(chat.messages).any { it.automation } || chat.runId?.startsWith("automation-run-") == true
+    val splitSidebar = LocalSplitSidebar.current
+    val focusManager = LocalFocusManager.current
+    val keyboard = LocalSoftwareKeyboardController.current
+    val imeOpen = WindowInsets.isImeVisible
     var conversationFilter by rememberSaveable(key) { mutableStateOf(ConversationFilter.All) }
     val automationStream = (chat.streaming || chat.partial.isNotEmpty()) && chat.runId != null &&
         (chat.runId.startsWith("automation-run-") || chat.messages.any { chat.runId in it.automationTurnKeys() })
-    val streamMessage = if (automationStream) ChatMessage("ui:automation-stream:$key", key.orEmpty(), "happyclaw-agent", "HappyClaw",
-        chat.partial, chat.messages.lastOrNull()?.timestamp ?: java.time.Instant.ofEpochMilli(LocalVisualTime.current).toString(),
-        isFromMe = true, turnId = chat.runId, steps = chat.steps) else null
-    val timelineRows = conversationRows(chat.messages + listOfNotNull(streamMessage), conversationFilter)
+    val visualTime = LocalVisualTime.current
+    val streamMessage = remember(automationStream, key, chat.partial, chat.runId, chat.steps, chat.messages.lastOrNull()?.timestamp, visualTime) {
+        if (automationStream) ChatMessage("ui:automation-stream:$key", key.orEmpty(), "happyclaw-agent", "HappyClaw",
+            chat.partial, chat.messages.lastOrNull()?.timestamp ?: java.time.Instant.ofEpochMilli(visualTime).toString(),
+            isFromMe = true, turnId = chat.runId, steps = chat.steps) else null
+    }
+    val hasAutomations = remember(session, chat.messages, chat.runId) {
+        session?.containsAutomations(chat.messages) == true || conversationRows(chat.messages).any { it.automation } || chat.runId?.startsWith("automation-run-") == true
+    }
+    val timelineRows = remember(chat.messages, streamMessage, conversationFilter) {
+        conversationRows(chat.messages + listOfNotNull(streamMessage), conversationFilter)
+    }
     val showStandaloneStream = !automationStream && (chat.streaming || chat.partial.isNotEmpty()) && conversationFilter != ConversationFilter.Automation
     Surface(Modifier.fillMaxWidth().padding(top = 8.dp), shape = RoundedCornerShape(16.dp), color = LocalHappyClawTokens.current.elevated, tonalElevation = 2.dp) {
-        Row(Modifier.padding(start = 12.dp), verticalAlignment = Alignment.CenterVertically) {
+        Row(Modifier.padding(start = if (splitSidebar?.hidden == true) 4.dp else 12.dp), verticalAlignment = Alignment.CenterVertically) {
+            if (splitSidebar?.hidden == true) {
+                ActionIcon(Icons.Rounded.MenuOpen, stringResource(R.string.sidebar_show), onClick = splitSidebar.toggle)
+            }
             Column(Modifier.weight(1f).clickable { sessions = true }.padding(vertical = 12.dp)) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text(state.data.sessionsByWorkspace[ws?.jid]?.find { it.id == state.data.selectedSessionId }?.name ?: stringResource(R.string.choose_session), Modifier.weight(1f, fill = false), style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Text(session?.name ?: stringResource(R.string.choose_session), Modifier.weight(1f, fill = false), style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     Icon(Icons.Rounded.ExpandMore, null, Modifier.size(18.dp))
                 }
                 Text(listOfNotNull(ws?.name, chat.model?.activeOption?.displayName ?: ws?.agentProfileName).joinToString(" · "), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
@@ -185,6 +223,13 @@ internal fun ColumnScope.ChatConversation(state: AppState, store: WorkflowStore,
     var olderAnchor by remember(key) { mutableStateOf<Pair<String, Int>?>(null) }
     var initialScroll by remember(key) { mutableStateOf(true) }
     val dragged by listState.interactionSource.collectIsDraggedAsState()
+    // Dismiss the soft keyboard when dragging the message list (crucial on landscape car displays).
+    LaunchedEffect(dragged) {
+        if (dragged && imeOpen) {
+            focusManager.clearFocus()
+            keyboard?.hide()
+        }
+    }
     val density = LocalDensity.current.density
     val distance by remember(listState, density) { derivedStateOf {
         val info = listState.layoutInfo
@@ -253,8 +298,8 @@ internal fun ColumnScope.ChatConversation(state: AppState, store: WorkflowStore,
             }, modifier = Modifier.align(Alignment.BottomEnd).padding(8.dp)) { Text(stringResource(R.string.new_messages), Modifier.padding(horizontal = 12.dp)) }
         }
     }
-    // Insets belong to the whole floating composer, preserving the round-6 IME behavior.
-    Column(Modifier.fillMaxWidth().imePadding().padding(bottom = 8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+    // Insets are owned by the shell NavHost (and preview root), avoiding double IME consumption.
+    Column(Modifier.fillMaxWidth().padding(bottom = 8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
         if (chat.streaming) RunStatusPill(localizedPhase(chat.phase))
         if (chat.followUps.isNotEmpty() && ServerCapability.followUps !in state.workflow.unsupported) {
             var queueExpanded by remember { mutableStateOf(true) }
@@ -272,11 +317,20 @@ internal fun ColumnScope.ChatConversation(state: AppState, store: WorkflowStore,
             }
         }
         if (pickError) Text(stringResource(R.string.image_failed), color = MaterialTheme.colorScheme.error)
-        Autocomplete(chat.draft, state) { store.draft(it) }
-        FloatingComposer(chat, key != null, !state.offline && (!chat.sending || state.isDemo && chat.streaming),
+        val completionMatch = remember(chat.draft, state.workflow.skills, state.workflow.autocompleteFiles, state.workflow.files, state.data.selectedWorkspaceJid, state.data.selectedSessionId) {
+            autocompleteMatches(chat.draft, state)
+        }
+        Autocomplete(completionMatch, chat.draft) { store.draft(it) }
+        FloatingComposer(chat, store, key, !state.offline && (!chat.sending || state.isDemo && chat.streaming),
             ServerCapability.followUps !in state.workflow.unsupported, store::draft,
             attach,
-            { store.send() }, { store.stop() }, { store.mode(it) }, { store.removeImage(it) })
+            { store.send() }, { store.stop() }, { store.mode(it) }, { store.removeImage(it) },
+            compactHeight = imeOpen && compactHeight,
+            applyCompletion = completionMatch?.let { (trigger, options) ->
+                options.firstOrNull()?.let { (_, replacement) ->
+                    { store.draft(chat.draft.take(trigger.start) + replacement); true }
+                }
+            })
     }
     state.workflow.original?.let { bytes ->
         InsetDialog(onDismissRequest = store::dismissOriginal) {
@@ -301,7 +355,7 @@ internal fun MessageCard(message: ChatMessage, state: AppState, store: WorkflowS
             else SelectionContainer { ChatMarkdown(message.content) }
             message.attachments.orEmpty().forEachIndexed { index, attachment ->
                 val bitmap by produceState<androidx.compose.ui.graphics.ImageBitmap?>(null, attachment.id) {
-                    value = withContext(Dispatchers.Default) { attachment.decodedData?.let { android.graphics.BitmapFactory.decodeByteArray(it, 0, it.size)?.asImageBitmap() } }
+                    value = withContext(Dispatchers.Default) { attachment.decodedData?.let(ChatImageCodec::preview) }
                 }
                 bitmap?.let { Image(it, attachment.name ?: stringResource(R.string.original_image), Modifier.heightIn(max = 240.dp).fillMaxWidth().clickable { store.original(message, index) }) }
             }
@@ -443,13 +497,31 @@ private fun ModelPicker(chat: ChatSessionState, favorites: List<String>, busy: B
     }
 }
 
+internal fun autocompleteMatches(text: String, state: AppState): Pair<ComposerTrigger, List<Pair<String, String>>>? {
+    val trigger = composerTrigger(text) ?: return null
+    val options = if (trigger.slash) {
+        val commands = listOf("/clear" to "/clear", "/fresh" to "/fresh ") +
+            state.workflow.skills.filter { it.enabled }.map { "/${it.name}" to "/${it.name} " }
+        // Mirror Apple's ComposerAutocompleteOverlay: suppress completion once the exact slash command is typed.
+        val exactToken = "/${trigger.query}"
+        if (trigger.query.isNotEmpty() && commands.any { it.first.equals(exactToken, ignoreCase = true) }) {
+            return null
+        }
+        commands.filter { it.first.contains(trigger.query, true) }
+    } else {
+        val sessionFiles = state.activeKey()?.let { state.workflow.autocompleteFiles[it] }
+            ?: state.workflow.files[state.data.selectedWorkspaceJid].orEmpty()
+        sessionFiles.filter { !it.isDirectory && (it.name.contains(trigger.query, true) || it.path.contains(trigger.query, true)) }
+            .map { it.name to "@\"${it.path}\" " }
+    }.distinctBy { it.second }.take(8)
+    return if (options.isEmpty()) null else trigger to options
+}
+
 @Composable
-private fun Autocomplete(text: String, state: AppState, apply: (String) -> Unit) {
-    val trigger = composerTrigger(text) ?: return
-    val options = if (trigger.slash) (listOf("/clear" to "/clear", "/fresh" to "/fresh ") + state.workflow.skills.filter { it.enabled }.map { "/${it.name}" to "/${it.name} " }).filter { it.first.contains(trigger.query, true) }
-    else state.workflow.files[state.data.selectedWorkspaceJid].orEmpty().filter { !it.isDirectory && (it.name.contains(trigger.query, true) || it.path.contains(trigger.query, true)) }.map { it.name to "@\"${it.path}\" " }
-    if (options.isNotEmpty()) LazyColumn(Modifier.heightIn(max = 130.dp).fillMaxWidth()) {
-        items(options.distinctBy { it.second }.take(8), key = { it.second }) { (label, replacement) -> TextButton(onClick = { apply(text.take(trigger.start) + replacement) }) { Text(label) } }
+private fun Autocomplete(match: Pair<ComposerTrigger, List<Pair<String, String>>>?, text: String, apply: (String) -> Unit) {
+    val (trigger, options) = match ?: return
+    LazyColumn(Modifier.heightIn(max = 130.dp).fillMaxWidth()) {
+        items(options, key = { it.second }) { (label, replacement) -> TextButton(onClick = { apply(text.take(trigger.start) + replacement) }) { Text(label) } }
     }
 }
 
@@ -462,10 +534,27 @@ internal fun WorkspacesScreen(state: AppState, store: WorkflowStore, select: (St
     var files by remember { mutableStateOf<Pair<String, String>?>(null) }
     var menu by remember { mutableStateOf(false) }
     var filter by rememberSaveable { mutableStateOf(ConversationFilter.All) }
-    val now = java.time.Instant.ofEpochMilli(LocalVisualTime.current)
+    val visualTime = LocalVisualTime.current
     val zone = java.time.ZoneId.systemDefault()
     val multipleWorkspaces = state.data.workspaces.size > 1
-    val total = state.data.sessionsByWorkspace.values.sumOf { it.size }
+    val total = remember(state.data.sessionsByWorkspace) { state.data.sessionsByWorkspace.values.sumOf { it.size } }
+    val workspaceSections = remember(state.data.workspaces, state.data.sessionsByWorkspace, state.workflow.chats, state.workflow.runnerStates, search, filter, visualTime, zone) {
+        val now = java.time.Instant.ofEpochMilli(visualTime)
+        state.data.workspaces.sortedByDescending { it.isPinned }.mapNotNull { ws ->
+            val matching = state.data.sessionsByWorkspace[ws.jid].orEmpty().map { sid ->
+                val address = SessionAddress.runtimeJid(ws.jid, sid.id)
+                sid.withLatestActivity(state.workflow.chats[address]?.messages.orEmpty()).copy(
+                    status = state.workflow.runnerStates[address] ?: if (state.workflow.chats[address]?.streaming == true) "running" else sid.status)
+            }.filter { sid ->
+                val messages = state.workflow.chats[SessionAddress.runtimeJid(ws.jid, sid.id)]?.messages.orEmpty()
+                (ws.name.contains(search, true) || sid.name.contains(search, true)) &&
+                    (filter == ConversationFilter.All || sid.latestIsAutomation(messages) == (filter == ConversationFilter.Automation))
+            }
+            if (matching.isNotEmpty() || search.isBlank() && filter == ConversationFilter.All) {
+                Triple(ws, matching.firstOrNull(), groupedSessions(matching, now, zone))
+            } else null
+        }
+    }
     // Sticky headers must match the container they sit on (list pane / bottom sheet vs. full tab).
     val headerColor = if (compact) MaterialTheme.colorScheme.surfaceContainerLow else MaterialTheme.colorScheme.background
     Column(Modifier.fillMaxSize()) {
@@ -490,41 +579,30 @@ internal fun WorkspacesScreen(state: AppState, store: WorkflowStore, select: (St
         }
         LazyColumn(Modifier.weight(1f).fillMaxWidth(), contentPadding = PaddingValues(bottom = 12.dp)) {
             if (state.data.workspaces.isEmpty()) item { EmptyState(Icons.Rounded.FolderOpen, stringResource(R.string.sessions_empty), stringResource(R.string.search), { search = "" }) }
-            state.data.workspaces.sortedByDescending { it.isPinned }.forEach { ws ->
-                val matching = state.data.sessionsByWorkspace[ws.jid].orEmpty().map { sid ->
-                    val address = SessionAddress.runtimeJid(ws.jid, sid.id)
-                    sid.withLatestActivity(state.workflow.chats[address]?.messages.orEmpty()).copy(
-                        status = state.workflow.runnerStates[address] ?: if (state.workflow.chats[address]?.streaming == true) "running" else sid.status)
-                }.filter { sid ->
-                    val messages = state.workflow.chats[SessionAddress.runtimeJid(ws.jid, sid.id)]?.messages.orEmpty()
-                    (ws.name.contains(search, true) || sid.name.contains(search, true)) &&
-                        (filter == ConversationFilter.All || sid.latestIsAutomation(messages) == (filter == ConversationFilter.Automation))
-                }
-                if (matching.isNotEmpty() || search.isBlank() && filter == ConversationFilter.All) {
-                    item(key = ws.jid) {
-                        Column(Modifier.padding(vertical = 4.dp)) {
-                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                Text(ws.agentProfileAvatarEmoji?.takeUnless { it == "" } ?: "✦", color = MaterialTheme.colorScheme.primary)
-                                Text(ws.name, Modifier.weight(1f), style = MaterialTheme.typography.titleSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                if (!compact && multipleWorkspaces) PinAction(ws.isPinned) { store.pin(ws) }
-                                if (!compact) matching.firstOrNull()?.let { sid -> ActionIcon(Icons.Rounded.FolderOpen, stringResource(R.string.files)) { files = ws.jid to sid.id; store.files(ws.jid, sid.id) } }
-                                ActionIcon(Icons.Rounded.Add, stringResource(R.string.new_session), enabled = ws.readOnly != true) { creating = ws.jid; name = "" }
-                            }
+            workspaceSections.forEach { (ws, firstSession, groups) ->
+                item(key = ws.jid) {
+                    Column(Modifier.padding(vertical = 4.dp)) {
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Text(ws.agentProfileAvatarEmoji?.takeUnless { it == "" } ?: "✦", color = MaterialTheme.colorScheme.primary)
+                            Text(ws.name, Modifier.weight(1f), style = MaterialTheme.typography.titleSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            if (!compact && multipleWorkspaces) PinAction(ws.isPinned) { store.pin(ws) }
+                            if (!compact) firstSession?.let { sid -> ActionIcon(Icons.Rounded.FolderOpen, stringResource(R.string.files)) { files = ws.jid to sid.id; store.files(ws.jid, sid.id) } }
+                            ActionIcon(Icons.Rounded.Add, stringResource(R.string.new_session), enabled = ws.readOnly != true) { creating = ws.jid; name = "" }
                         }
                     }
-                    groupedSessions(matching, now, zone).forEach { (bucket, sessions) ->
-                        stickyHeader(key = "${ws.jid}:bucket:$bucket") {
-                            Surface(Modifier.fillMaxWidth(), color = headerColor) {
-                                Text(if (multipleWorkspaces) "${ws.name} · ${recencyLabel(bucket)}" else recencyLabel(bucket),
-                                    Modifier.padding(horizontal = 12.dp, vertical = 8.dp), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    maxLines = 1, overflow = TextOverflow.Ellipsis)
-                            }
+                }
+                groups.forEach { (bucket, sessions) ->
+                    stickyHeader(key = "${ws.jid}:bucket:$bucket") {
+                        Surface(Modifier.fillMaxWidth(), color = headerColor) {
+                            Text(if (multipleWorkspaces) "${ws.name} · ${recencyLabel(bucket)}" else recencyLabel(bucket),
+                                Modifier.padding(horizontal = 12.dp, vertical = 8.dp), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1, overflow = TextOverflow.Ellipsis)
                         }
-                        items(sessions, key = { "${ws.jid}:${it.id}" }) { sid ->
-                            val messages = state.workflow.chats[SessionAddress.runtimeJid(ws.jid, sid.id)]?.messages.orEmpty()
-                            SessionRow(ws, sid, ws.jid == state.data.selectedWorkspaceJid && sid.id == state.data.selectedSessionId,
-                                { select(ws.jid, sid.id) }, { store.pin(ws.jid, sid) }, { store.renameSession(ws.jid, sid, it) }, messages)
-                        }
+                    }
+                    items(sessions, key = { "${ws.jid}:${it.id}" }) { sid ->
+                        val messages = state.workflow.chats[SessionAddress.runtimeJid(ws.jid, sid.id)]?.messages.orEmpty()
+                        SessionRow(ws, sid, ws.jid == state.data.selectedWorkspaceJid && sid.id == state.data.selectedSessionId,
+                            { select(ws.jid, sid.id) }, { store.pin(ws.jid, sid) }, { store.renameSession(ws.jid, sid, it) }, messages)
                     }
                 }
             }
@@ -540,6 +618,8 @@ private fun FilesBrowser(ws: String, sid: String, state: AppState, store: Workfl
     val scope = rememberCoroutineScope()
     var failed by remember { mutableStateOf(false) }
     val generation = remember { store.generation }
+    // Capture destination directory before launching the document picker so foreground reconnects cannot redirect uploads.
+    var uploadTargetPath by rememberSaveable(ws) { mutableStateOf("") }
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri -> if (uri != null) scope.launch {
         try {
             val result = withContext(Dispatchers.IO) {
@@ -547,7 +627,7 @@ private fun FilesBrowser(ws: String, sid: String, state: AppState, store: Workfl
                 val bytes = context.contentResolver.openInputStream(uri)?.use { it.readBytes() } ?: error("read")
                 Triple(name, bytes, context.contentResolver.getType(uri) ?: "application/octet-stream")
             }
-            if (generation == store.generation) store.upload(ws, sid, result.first, result.second, result.third)
+            if (generation == store.generation) store.upload(ws, sid, result.first, result.second, result.third, uploadTargetPath)
         } catch (e: CancellationException) { throw e } catch (_: Exception) { failed = true }
     } }
     var preview by remember(ws, sid) { mutableStateOf<MarkdownAsset.Workspace?>(null) }
@@ -562,7 +642,7 @@ private fun FilesBrowser(ws: String, sid: String, state: AppState, store: Workfl
         Text(path.ifEmpty { "/" })
         Row {
             TextButton(onClick = { store.files(ws, sid, path.substringBeforeLast('/', "")) }, enabled = path.isNotEmpty()) { Text(stringResource(R.string.parent_folder)) }
-            TextButton(onClick = { picker.launch(arrayOf("*/*")) }, enabled = "upload:$ws" !in state.workflow.busy) { Text(stringResource(R.string.upload)) }
+            TextButton(onClick = { uploadTargetPath = path; picker.launch(arrayOf("*/*")) }, enabled = "upload:$ws" !in state.workflow.busy) { Text(stringResource(R.string.upload)) }
         }
         if (failed) Text(stringResource(R.string.file_failed), color = MaterialTheme.colorScheme.error)
         LazyColumn(Modifier.heightIn(max = 450.dp)) {

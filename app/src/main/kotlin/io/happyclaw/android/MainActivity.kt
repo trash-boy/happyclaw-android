@@ -1,7 +1,10 @@
 package io.happyclaw.android
 
+import android.content.Context
 import android.content.Intent
 import android.os.Bundle
+import android.provider.Settings
+import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
@@ -13,6 +16,8 @@ import androidx.compose.material.icons.rounded.*
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.ui.Alignment
 import androidx.compose.runtime.*
+import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.Modifier
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -26,6 +31,17 @@ import com.google.mlkit.vision.codescanner.GmsBarcodeScanning
 import io.happyclaw.design.HappyClawTheme
 import io.happyclaw.design.LocalHappyClawTokens
 import io.happyclaw.domain.*
+
+/** Google Code Scanner requires enabled GMS and a camera; domestic car head-units (e.g., Zeekr Jituo) lack GMS. */
+internal fun Context.canUseGmsBarcodeScanner(): Boolean {
+    if (BuildConfig.JITUO) return false
+    if (!packageManager.hasSystemFeature(android.content.pm.PackageManager.FEATURE_CAMERA_ANY)) return false
+    return runCatching {
+        @Suppress("DEPRECATION")
+        val info = packageManager.getPackageInfo("com.google.android.gms", 0)
+        info.applicationInfo?.enabled == true
+    }.getOrDefault(false)
+}
 
 class AppViewModel(private val store: AppStore) : ViewModel() {
     fun vaultStore() = store.vaultStore()
@@ -54,10 +70,23 @@ class AppViewModel(private val store: AppStore) : ViewModel() {
 class MainActivity : ComponentActivity() {
     private val store get() = (application as HappyClawApplication).container.appStore
 
+    override fun onStart() {
+        super.onStart()
+        store.onForeground()
+    }
+
+    override fun onStop() {
+        super.onStop()
+        if (!isChangingConfigurations) store.onBackground()
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
         if (savedInstanceState == null) intent.dataString?.let(store::handleIncomingURL)
+        val reduceMotion = runCatching {
+            Settings.Global.getFloat(contentResolver, Settings.Global.ANIMATOR_DURATION_SCALE, 1f) == 0f
+        }.getOrDefault(false)
         setContent {
             val model: AppViewModel = viewModel(factory = object : ViewModelProvider.Factory {
                 override fun <T : ViewModel> create(modelClass: Class<T>): T {
@@ -68,19 +97,47 @@ class MainActivity : ComponentActivity() {
             })
             val state by model.state.collectAsStateWithLifecycle()
             val appearance by model.appearance.collectAsStateWithLifecycle()
+            val safeUriHandler = remember {
+                SafeUriHandler(this) { link ->
+                    if (link.startsWith("happyclaw://pair", ignoreCase = true)) {
+                        store.handleIncomingURL(link)
+                        true
+                    } else false
+                }
+            }
+            val canScanQr = remember { canUseGmsBarcodeScanner() }
             HappyClawTheme(appearance) {
-                val dark = LocalHappyClawTokens.current.isDark
-                SideEffect {
-                    // Follow the selected app appearance, including changes made in Settings.
+                val tokens = LocalHappyClawTokens.current
+                val dark = tokens.isDark
+                DisposableEffect(dark, tokens.canvas) {
+                    // Follow the selected app appearance and paint decorView to prevent white flashes on dark/resize.
                     enableEdgeToEdge(
                         statusBarStyle = SystemBarStyle.auto(android.graphics.Color.TRANSPARENT, android.graphics.Color.TRANSPARENT) { dark },
                         navigationBarStyle = SystemBarStyle.auto(android.graphics.Color.TRANSPARENT, android.graphics.Color.TRANSPARENT) { dark },
                     )
+                    window.decorView.setBackgroundColor(tokens.canvas.toArgb())
+                    onDispose {}
+                }
+                // Keep screen awake only while a visible chat conversation is actively streaming on a live link.
+                val keepAwake = state.connection == ConnectionState.connected &&
+                    state.selectedTab == AppTab.chat &&
+                    (state.wsConnected || state.isDemo) &&
+                    state.activeChat().streaming
+                DisposableEffect(keepAwake) {
+                    if (keepAwake) window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                    else window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                    onDispose { window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON) }
                 }
                 val visualTime by produceState(System.currentTimeMillis()) {
                     while (true) { kotlinx.coroutines.delay(60_000); value = System.currentTimeMillis() }
                 }
-                CompositionLocalProvider(LocalChatAppearance provides appearance, LocalVisualTime provides visualTime) {
+                CompositionLocalProvider(
+                    LocalChatAppearance provides appearance,
+                    LocalVisualTime provides visualTime,
+                    LocalReduceMotion provides reduceMotion,
+                    LocalUriHandler provides safeUriHandler,
+                ) {
+                    KeyboardAsLeft()
                     Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
                         // Destinations own system/IME insets; do not consume IME at the app root.
                         Column(Modifier.fillMaxSize().then(if (state.banner != null)
@@ -98,8 +155,8 @@ class MainActivity : ComponentActivity() {
                             Box(Modifier.weight(1f)) {
                                 val connected = state.connection == ConnectionState.connected
                                 key(state.identity, connected) {
-                                    if (connected) MainShell(model, state, appearance, ::scanPairing)
-                                    else LoginNavigation(model, state, appearance, ::scanPairing)
+                                    if (connected) MainShell(model, state, appearance, ::scanPairing, canScanQr)
+                                    else LoginNavigation(model, state, appearance, ::scanPairing, canScanQr)
                                 }
                             }
                         }
@@ -134,10 +191,10 @@ class MainActivity : ComponentActivity() {
 }
 
 @Composable
-private fun LoginNavigation(model: AppViewModel, state: AppState, appearance: AppearancePreferences, scan: () -> Unit) {
+private fun LoginNavigation(model: AppViewModel, state: AppState, appearance: AppearancePreferences, scan: () -> Unit, canScanQr: Boolean = true) {
     val nav = rememberNavController()
     NavHost(nav, startDestination = "login", modifier = Modifier.windowInsetsPadding(appSystemInsets).imePadding()) {
-        composable("login") { ServerLoginScreen(model, state, appearance, scan, { nav.navigate("appearance") }) }
+        composable("login") { ServerLoginScreen(model, state, appearance, scan, { nav.navigate("appearance") }, canScanQr) }
         composable("appearance") { AppearanceScreen(appearance, model::updateAppearance, { nav.popBackStack() }) }
     }
 }

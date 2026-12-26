@@ -26,9 +26,13 @@ class HappyClawWebSocketClient(
     private val lock = Any()
     private var activeSocket: WebSocket? = null
     private var runner: Job? = null
+    private var backoffJob: Job? = null
     private var connected = false
     private var immediate = false
+    private var redialRequested = false
+    private var resetBackoffRequested = false
     private var lastForceReconnectAt: Long? = null
+    private var lastRedialAt: Long? = null
     private var generation = 0L
     @Volatile private var lastReceivedSeq = 0
 
@@ -46,11 +50,15 @@ class HappyClawWebSocketClient(
                 val ownGeneration =
                     synchronized(lock) {
                         runner?.cancel()
+                        backoffJob?.cancel()
+                        backoffJob = null
                         activeSocket?.cancel()
                         generation++
                         runner = ownJob
                         connected = false
                         immediate = false
+                        redialRequested = false
+                        resetBackoffRequested = false
                         generation
                     }
                 var backoff = 1L
@@ -121,15 +129,21 @@ class HappyClawWebSocketClient(
                             if (generation == ownGeneration) activeSocket = socket
                             else socket.cancel()
                         }
+                        var openedAt: Long? = null
                         try {
                             loop@ while (isActive) when (val frame = frames.receive()) {
                                 Frame.Open -> {
-                                    synchronized(lock) {
-                                        if (generation == ownGeneration) {
-                                            connected = true
-                                            immediate = false
+                                    openedAt = clock()
+                                    val resetNow =
+                                        synchronized(lock) {
+                                            if (generation == ownGeneration) {
+                                                connected = true
+                                                immediate = false
+                                                redialRequested = false
+                                                resetBackoffRequested.also { resetBackoffRequested = false }
+                                            } else false
                                         }
-                                    }
+                                    if (resetNow) backoff = 1
                                     send(HappyClawSocketEvent.Connected)
                                 }
                                 is Frame.Text -> {
@@ -155,24 +169,69 @@ class HappyClawWebSocketClient(
                                 }
                             }
                         }
-                        val reconnectNow =
+                        val healthyDrop = openedAt?.let { clock() - it >= HEALTHY_SESSION_MS } == true
+                        val (manualReconnect, resetBackoff) =
                             synchronized(lock) {
-                                if (generation == ownGeneration && immediate) {
+                                if (generation == ownGeneration) {
+                                    val wasRedial = redialRequested
+                                    val wasImmediate = immediate
+                                    val wasReset = resetBackoffRequested
                                     immediate = false
-                                    true
-                                } else false
+                                    redialRequested = false
+                                    resetBackoffRequested = false
+                                    (wasImmediate || wasRedial) to (wasRedial || wasReset)
+                                } else false to false
                             }
+                        if (healthyDrop || resetBackoff) backoff = 1
+                        val reconnectNow = manualReconnect || healthyDrop
                         if (!reconnectNow) {
-                            sleep(backoff * 1000)
+                            val waitMs = backoff * 1000
                             backoff = nextBackoffSeconds(backoff)
+                            val sleepJob = launch { sleep(waitMs) }
+                            val skipSleep =
+                                synchronized(lock) {
+                                    if (generation == ownGeneration) {
+                                        if (redialRequested) {
+                                            redialRequested = false
+                                            true
+                                        } else {
+                                            backoffJob = sleepJob
+                                            false
+                                        }
+                                    } else false
+                                }
+                            if (skipSleep) {
+                                sleepJob.cancel()
+                                backoff = 1
+                            } else {
+                                try {
+                                    sleepJob.join()
+                                } finally {
+                                    synchronized(lock) {
+                                        if (backoffJob === sleepJob) backoffJob = null
+                                    }
+                                }
+                                val wokeByRedial =
+                                    synchronized(lock) {
+                                        if (generation == ownGeneration && redialRequested) {
+                                            redialRequested = false
+                                            true
+                                        } else false
+                                    }
+                                if (wokeByRedial) backoff = 1
+                            }
                         }
                     }
                 } finally {
                     synchronized(lock) {
                         if (generation == ownGeneration) {
+                            backoffJob?.cancel()
+                            backoffJob = null
                             activeSocket?.cancel()
                             activeSocket = null
                             connected = false
+                            redialRequested = false
+                            resetBackoffRequested = false
                             runner = null
                         }
                     }
@@ -183,12 +242,30 @@ class HappyClawWebSocketClient(
     fun disconnect() {
         synchronized(lock) {
             generation++
+            backoffJob?.cancel()
+            backoffJob = null
             runner?.cancel()
             runner = null
             connected = false
             immediate = false
+            redialRequested = false
+            resetBackoffRequested = false
             activeSocket?.cancel()
             activeSocket = null
+        }
+    }
+
+    /** Wake a sleeping backoff immediately (e.g., user tapped Retry or network returned). */
+    fun redialNow() {
+        synchronized(lock) {
+            if (runner == null || connected) return
+            val now = clock()
+            if (lastRedialAt?.let { now - it < 500 } == true) return
+            lastRedialAt = now
+            redialRequested = true
+            resetBackoffRequested = true
+            backoffJob?.cancel()
+            backoffJob = null
         }
     }
 
@@ -207,6 +284,7 @@ class HappyClawWebSocketClient(
     override fun close() = disconnect()
 
     companion object {
+        private const val HEALTHY_SESSION_MS = 5_000L
         fun nextBackoffSeconds(current: Long, max: Long = 16) = minOf(current * 2, max)
 
         fun extractSequence(raw: String): Int? =

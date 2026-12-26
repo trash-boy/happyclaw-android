@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Self-hosted HappyClaw servers on LAN may use plain HTTP/WS; HTTPS/WSS trusts system CAs only. -->
+<network-security-config>
+    <base-config cleartextTrafficPermitted="true" />
+</network-security-config>

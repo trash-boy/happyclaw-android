@@ -123,7 +123,8 @@ internal fun MarkdownMediaHost(content: @Composable () -> Unit) {
             val target = MarkdownAsset.resolve(uri, media?.jid, link = true)
             when {
                 target is MarkdownAsset.Workspace -> selected = target
-                target is MarkdownAsset.Remote || uri.startsWith("mailto:") || uri.startsWith("tel:") -> browser.openUri(uri)
+                target is MarkdownAsset.Remote || uri.startsWith("mailto:") || uri.startsWith("tel:") ||
+                    io.happyclaw.kit.HCPairingLink.parse(uri) != null -> browser.openUri(uri)
                 // Unsupported/escaping paths must never be sent to another app.
             }
         }
@@ -257,7 +258,9 @@ internal fun WorkspaceFilePreview(asset: MarkdownAsset.Workspace, loader: Markdo
                     val mime = android.webkit.MimeTypeMap.getSingleton().getMimeTypeFromExtension(extension) ?: "application/octet-stream"
                     val file = withContext(Dispatchers.IO) { exportFile(context, bytes!!, asset.path.substringAfterLast('/'), mime) }
                     val uri = FileProvider.getUriForFile(context, "${context.packageName}.files", file)
-                    context.startActivity(Intent(Intent.ACTION_VIEW).setDataAndType(uri, mime).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION))
+                    val intent = Intent(Intent.ACTION_VIEW).setDataAndType(uri, mime).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                    if (context !is android.app.Activity) intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    context.startActivity(intent)
                 } catch (e: CancellationException) { throw e } catch (_: Exception) { failed = true }
             } }) { Text(stringResource(R.string.markdown_file_open)) }
         }
@@ -277,8 +280,10 @@ private fun exportFile(context: Context, bytes: ByteArray, name: String, mime: S
 }
 private fun shareFile(context: Context, file: File, mime: String) {
     val uri = FileProvider.getUriForFile(context, "${context.packageName}.files", file)
-    context.startActivity(Intent.createChooser(Intent(Intent.ACTION_SEND).setType(mime)
-        .putExtra(Intent.EXTRA_STREAM, uri).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION), null))
+    val chooser = Intent.createChooser(Intent(Intent.ACTION_SEND).setType(mime)
+        .putExtra(Intent.EXTRA_STREAM, uri).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION), null)
+    if (context !is android.app.Activity) chooser.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+    context.startActivity(chooser)
 }
 private fun saveMarkdownImage(context: Context, bytes: ByteArray) {
     val mime = imageMime(bytes)

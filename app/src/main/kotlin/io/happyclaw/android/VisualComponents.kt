@@ -70,9 +70,12 @@ internal fun MetaChip(text: String, icon: ImageVector? = null) {
 
 @Composable
 internal fun StatusDot(running: Boolean, failed: Boolean = false) {
-    val transition = rememberInfiniteTransition(label = "activity")
-    val pulse by transition.animateFloat(.35f, 1f, infiniteRepeatable(tween(900), RepeatMode.Reverse), label = "pulse")
-    Box(Modifier.size(8.dp).alpha(if (running) pulse else 1f).background(
+    val reduceMotion = LocalReduceMotion.current
+    val alpha = if (running && !reduceMotion) {
+        val transition = rememberInfiniteTransition(label = "activity")
+        transition.animateFloat(.35f, 1f, infiniteRepeatable(tween(900), RepeatMode.Reverse), label = "pulse").value
+    } else 1f
+    Box(Modifier.size(8.dp).alpha(alpha).background(
         if (failed) LocalHappyClawTokens.current.danger else if (running) LocalHappyClawTokens.current.accent else LocalHappyClawTokens.current.success, CircleShape))
 }
 
@@ -87,8 +90,11 @@ internal fun EmptyState(icon: ImageVector, text: String, actionLabel: String, ac
 
 @Composable
 internal fun LoadingSkeleton() {
-    val transition = rememberInfiniteTransition(label = "loading")
-    val alpha by transition.animateFloat(.25f, .65f, infiniteRepeatable(tween(1000), RepeatMode.Reverse), label = "shimmer")
+    val reduceMotion = LocalReduceMotion.current
+    val alpha = if (reduceMotion) .45f else {
+        val transition = rememberInfiniteTransition(label = "loading")
+        transition.animateFloat(.25f, .65f, infiniteRepeatable(tween(1000), RepeatMode.Reverse), label = "shimmer").value
+    }
     val loadingLabel = stringResource(R.string.loading_state)
     Column(Modifier.fillMaxWidth().padding(16.dp).semantics { contentDescription = loadingLabel }, verticalArrangement = Arrangement.spacedBy(12.dp)) {
         repeat(3) { index ->
@@ -100,8 +106,11 @@ internal fun LoadingSkeleton() {
 
 @Composable
 internal fun ShimmerBadge() {
-    val transition = rememberInfiniteTransition(label = "badge")
-    val alpha by transition.animateFloat(.25f, .65f, infiniteRepeatable(tween(1000), RepeatMode.Reverse), label = "badge shimmer")
+    val reduceMotion = LocalReduceMotion.current
+    val alpha = if (reduceMotion) .45f else {
+        val transition = rememberInfiniteTransition(label = "badge")
+        transition.animateFloat(.25f, .65f, infiniteRepeatable(tween(1000), RepeatMode.Reverse), label = "badge shimmer").value
+    }
     val label = stringResource(R.string.loading_state)
     Box(Modifier.size(width = 28.dp, height = 16.dp).clip(CircleShape)
         .background(MaterialTheme.colorScheme.outline.copy(alpha = alpha)).semantics { contentDescription = label })
