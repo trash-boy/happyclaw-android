@@ -69,4 +69,31 @@ class WorkflowPresentationTest {
         }
         assertFalse(AppState(wsConnected = true, banner = AppMessage(R.string.invalid_pairing)).showConnectionRecovery)
     }
+
+    @Test fun formatsFileSizesIntoReadableUnits() {
+        assertNull(formatFileSize(null as Int?))
+        assertNull(formatFileSize(null as Long?))
+        assertNull(formatFileSize(-1))
+        assertNull(formatFileSize(-1024L))
+
+        assertEquals("0 B", formatFileSize(0))
+        assertEquals("1 B", formatFileSize(1))
+        assertEquals("512 B", formatFileSize(512))
+        assertEquals("1023 B", formatFileSize(1023))
+
+        assertEquals("1 KB", formatFileSize(1024))
+        assertEquals("1.5 KB", formatFileSize(1536))
+        assertEquals("2.4 KB", formatFileSize(2480))
+        assertEquals("6 KB", formatFileSize(6120))
+        assertEquals("10 KB", formatFileSize(10 * 1024))
+
+        // Boundary just under 1 MB promotes cleanly instead of rendering "1024.0 KB".
+        assertEquals("1 MB", formatFileSize(1024 * 1024 - 1))
+        assertEquals("1 MB", formatFileSize(1024 * 1024))
+        assertEquals("1.5 MB", formatFileSize(1536 * 1024))
+        assertEquals("5 MB", formatFileSize(5 * 1024 * 1024))
+
+        assertEquals("1 GB", formatFileSize(1024L * 1024L * 1024L))
+        assertEquals("2.5 GB", formatFileSize(2_684_354_560L))
+    }
 }
