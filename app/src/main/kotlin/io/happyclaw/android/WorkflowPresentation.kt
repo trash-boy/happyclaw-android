@@ -54,3 +54,24 @@ internal fun humanSchedule(expression: String?): Pair<String, Boolean>? {
     val hour = parts[1].toIntOrNull()?.takeIf { it in 0..23 } ?: return null
     return String.format(Locale.ROOT, "%02d:%02d", hour, minute) to (parts[4] == "1-5")
 }
+
+/** Formats non-negative byte counts into compact human-readable units (B / KB / MB / GB / TB). */
+internal fun formatFileSize(bytes: Long?): String? {
+    val value = bytes?.takeIf { it >= 0L } ?: return null
+    if (value < 1024L) return "$value B"
+    val units = arrayOf("KB", "MB", "GB", "TB")
+    var scaled = value / 1024.0
+    var unitIndex = 0
+    while (unitIndex < units.lastIndex && kotlin.math.round(scaled * 10.0) >= 10240.0) {
+        scaled /= 1024.0
+        unitIndex++
+    }
+    val tenths = kotlin.math.round(scaled * 10.0).toLong()
+    return if (tenths % 10L == 0L) {
+        "${tenths / 10L} ${units[unitIndex]}"
+    } else {
+        String.format(Locale.ROOT, "%.1f %s", tenths / 10.0, units[unitIndex])
+    }
+}
+
+internal fun formatFileSize(bytes: Int?): String? = formatFileSize(bytes?.toLong())
