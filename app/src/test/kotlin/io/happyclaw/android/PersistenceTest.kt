@@ -79,4 +79,25 @@ class PersistenceTest {
         assertEquals(HCFontFamily.serif, decodeAppearance("""{"useAnthropicSerif":true}""").fontFamily)
         assertEquals(24.0, decodeAppearance("""{"codeFontSize":100}""").codeFontSize, 0.0)
     }
+
+    @Test fun carDefaultAppearanceUsesComfortableTextSizeAndPreservesExplicitUserChoice() {
+        val phoneDefaults = defaultAppearancePreferences(jituo = false)
+        val carDefaults = defaultAppearancePreferences(jituo = true)
+        assertEquals(HCTextSizeScale.standard, phoneDefaults.textSize)
+        assertEquals(HCTextSizeScale.comfortable, carDefaults.textSize)
+
+        assertEquals(HCTextSizeScale.comfortable, decodeAppearance(null, carDefaults).textSize)
+        assertEquals(HCTextSizeScale.comfortable, decodeAppearance("{broken", carDefaults).textSize)
+        assertEquals(HCTextSizeScale.comfortable, decodeAppearance("""{"textSize":null}""", carDefaults).textSize)
+
+        val legacyColorOnly = decodeAppearance("""{"colorScheme":"paper"}""", carDefaults)
+        assertEquals(HappyClawColorScheme.paper, legacyColorOnly.colorScheme)
+        assertEquals(HCTextSizeScale.comfortable, legacyColorOnly.textSize)
+
+        val savedStandard = HappyClawJson.encodeToString(AppearancePreferences(textSize = HCTextSizeScale.standard))
+        assertEquals(HCTextSizeScale.standard, decodeAppearance(savedStandard, carDefaults).textSize)
+
+        val savedLarge = HappyClawJson.encodeToString(AppearancePreferences(textSize = HCTextSizeScale.large))
+        assertEquals(HCTextSizeScale.large, decodeAppearance(savedLarge, carDefaults).textSize)
+    }
 }

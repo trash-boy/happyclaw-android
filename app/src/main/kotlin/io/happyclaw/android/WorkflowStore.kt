@@ -339,7 +339,14 @@ class WorkflowStore(
     internal fun appendDictation(target: String, startedAtGeneration: Long, transcript: String): Boolean {
         val words = transcript.trim()
         if (words.isEmpty() || generation != startedAtGeneration || state().composerKey() != target) return false
-        edit(target) { it.copy(draft = if (it.draft.isBlank()) words else "${it.draft} $words") }
+        edit(target) {
+            val nextDraft = when {
+                it.draft.isBlank() -> words
+                it.draft.last().isWhitespace() -> "${it.draft}$words"
+                else -> "${it.draft} $words"
+            }
+            it.copy(draft = nextDraft)
+        }
         return true
     }
     fun mode(mode: FollowUpMode) { state().composerKey()?.let { key -> edit(key) { it.copy(mode = mode) } } }

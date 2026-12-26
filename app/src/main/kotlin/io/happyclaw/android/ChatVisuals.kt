@@ -182,7 +182,7 @@ internal fun FloatingComposer(chat: ChatSessionState, store: WorkflowStore, targ
                                 }
                             }
                             if (BuildConfig.JITUO && dictate != null) {
-                                TextButton(onClick = dictate, enabled = hasTarget, modifier = Modifier.heightIn(min = 48.dp)) { Text(stringResource(R.string.car_voice_input)) }
+                                CarVoiceInputButton(enabled = hasTarget, onClick = dictate)
                             }
                             if (chat.streaming && hasDraft) FilledTonalIconButton(onClick = {
                                 haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove); send()
@@ -209,7 +209,7 @@ internal fun FloatingComposer(chat: ChatSessionState, store: WorkflowStore, targ
                             }
                         }
                         if (dictate != null) {
-                            TextButton(onClick = dictate, enabled = hasTarget, modifier = Modifier.heightIn(min = 48.dp)) { Text(stringResource(R.string.car_voice_input)) }
+                            CarVoiceInputButton(enabled = hasTarget, onClick = dictate)
                         }
                         Spacer(Modifier.weight(1f))
                         if (chat.streaming && hasDraft) FilledTonalIconButton(onClick = {
@@ -234,6 +234,25 @@ internal fun FloatingComposer(chat: ChatSessionState, store: WorkflowStore, targ
                 }
             }
         }
+    }
+}
+
+@Composable
+internal fun CarVoiceInputButton(enabled: Boolean, onClick: () -> Unit) {
+    val tokens = LocalHappyClawTokens.current
+    FilledTonalButton(
+        onClick = onClick,
+        enabled = enabled,
+        modifier = Modifier.heightIn(min = 48.dp),
+        colors = ButtonDefaults.filledTonalButtonColors(
+            containerColor = tokens.accentSoft,
+            contentColor = tokens.accent,
+        ),
+        contentPadding = PaddingValues(horizontal = 14.dp),
+    ) {
+        Icon(Icons.Rounded.Mic, contentDescription = null, modifier = Modifier.size(18.dp))
+        Spacer(Modifier.width(6.dp))
+        Text(stringResource(R.string.car_voice_input), maxLines = 1, softWrap = false)
     }
 }
 

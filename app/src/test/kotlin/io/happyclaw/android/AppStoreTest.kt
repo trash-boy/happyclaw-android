@@ -6,6 +6,7 @@ import java.io.IOException
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.test.*
+import kotlinx.serialization.encodeToString
 import org.junit.After
 import org.junit.Assert.*
 import org.junit.Test
@@ -478,6 +479,43 @@ class AppStoreTest {
         HappyClawColorScheme.entries.forEach { store.updateAppearance(AppearancePreferences(colorScheme = it)) }
         advanceUntilIdle()
         assertEquals(HappyClawColorScheme.iris, appearance.preferences.value.colorScheme)
+    }
+
+    @Test fun carModeUsesComfortableTextSizeOnFirstLaunchAndPersistsManualChanges() = runTest {
+        val carDefaults = defaultAppearancePreferences(jituo = true)
+        var rawJson: String? = null
+        val repo = object : AppearanceRepository {
+            override val preferences = flow { emit(decodeAppearance(rawJson, carDefaults)) }
+            override suspend fun save(value: AppearancePreferences) {
+                rawJson = HappyClawJson.encodeToString(value)
+            }
+        }
+        fun newCarStore() = AppStore(
+            credentials, repo, { _, _ -> creates++; service }, snapshots,
+            scope = CoroutineScope(SupervisorJob() + StandardTestDispatcher(testScheduler)),
+            autoRestore = false,
+            defaultAppearance = carDefaults,
+        ).also { stores += it }
+
+        val firstLaunch = newCarStore()
+        assertEquals(HCTextSizeScale.comfortable, firstLaunch.appearance.value.textSize)
+        advanceUntilIdle()
+        assertEquals(HCTextSizeScale.comfortable, firstLaunch.appearance.value.textSize)
+
+        firstLaunch.updateAppearance(firstLaunch.appearance.value.copy(textSize = HCTextSizeScale.standard))
+        advanceUntilIdle()
+        assertNotNull(rawJson)
+
+        val secondLaunch = newCarStore()
+        advanceUntilIdle()
+        assertEquals(HCTextSizeScale.standard, secondLaunch.appearance.value.textSize)
+
+        secondLaunch.updateAppearance(secondLaunch.appearance.value.copy(textSize = HCTextSizeScale.large))
+        advanceUntilIdle()
+
+        val thirdLaunch = newCarStore()
+        advanceUntilIdle()
+        assertEquals(HCTextSizeScale.large, thirdLaunch.appearance.value.textSize)
     }
 
     @Test fun selectingSessionValidatesAndPersistsSelection() = runTest {

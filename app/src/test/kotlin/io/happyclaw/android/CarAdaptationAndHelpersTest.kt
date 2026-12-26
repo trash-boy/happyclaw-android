@@ -2,6 +2,8 @@ package io.happyclaw.android
 
 import android.view.KeyCharacterMap
 import android.view.KeyEvent
+import io.happyclaw.domain.AppTab
+import io.happyclaw.domain.HCTextSizeScale
 import org.junit.Assert.*
 import org.junit.Test
 
@@ -70,5 +72,82 @@ class CarAdaptationAndHelpersTest {
         assertFalse(splitListHidden(putAway = false, hasConversation = true))
         assertTrue(splitListHidden(putAway = true, hasConversation = true))
         assertFalse(splitListHidden(putAway = true, hasConversation = false))
+    }
+
+    @Test fun carTwoColumnLoginRequiresJituoAndWideLandscape() {
+        assertTrue(useCarTwoColumnLogin(jituo = true, widthDp = 1280f, heightDp = 720f))
+        assertTrue(useCarTwoColumnLogin(jituo = true, widthDp = 720f, heightDp = 540f))
+        assertTrue(useCarTwoColumnLogin(jituo = true, widthDp = 900f, heightDp = 280f))
+        assertFalse(useCarTwoColumnLogin(jituo = true, widthDp = 719f, heightDp = 540f))
+        assertFalse(useCarTwoColumnLogin(jituo = true, widthDp = 800f, heightDp = 800f))
+        assertFalse(useCarTwoColumnLogin(jituo = true, widthDp = 600f, heightDp = 900f))
+        assertFalse(useCarTwoColumnLogin(jituo = false, widthDp = 1280f, heightDp = 720f))
+    }
+
+    @Test fun carLoginLayoutCompactsOnShortLandscapeWindows() {
+        val compact = carLoginLayoutSpec(jituo = true, widthDp = 900f, heightDp = 280f)
+        assertTrue(compact.twoColumn)
+        assertTrue(compact.compactHeight)
+        assertTrue(compact.horizontalBrandHeader)
+        assertTrue(compact.sideBySidePairing)
+        assertTrue(compact.sideBySideCredentials)
+        assertTrue(compact.outerVerticalPaddingDp < 16)
+        assertTrue(compact.cardVerticalPaddingDp < 20)
+        assertTrue(compact.primaryButtonHeightDp >= 48)
+        assertTrue(compact.secondaryButtonMinHeightDp >= 48)
+
+        val tall = carLoginLayoutSpec(jituo = true, widthDp = 1280f, heightDp = 720f)
+        assertTrue(tall.twoColumn)
+        assertFalse(tall.compactHeight)
+        assertFalse(tall.horizontalBrandHeader)
+        assertFalse(tall.sideBySidePairing)
+        assertFalse(tall.sideBySideCredentials)
+
+        val phone = carLoginLayoutSpec(jituo = false, widthDp = 900f, heightDp = 280f)
+        assertFalse(phone.twoColumn)
+        assertFalse(phone.compactHeight)
+    }
+
+    @Test fun carNavigationRailLayoutAdaptsSpacingAndHeaderToAvailableHeight() {
+        val phoneDefault = carNavigationRailLayout(jituo = false, usableHeightDp = 400f)
+        assertEquals(0, phoneDefault.itemVerticalPaddingDp)
+        assertTrue(phoneDefault.showHeader)
+        assertEquals(40, phoneDefault.headerSizeDp)
+        assertEquals(12, phoneDefault.headerTopPaddingDp)
+        assertEquals(24, phoneDefault.headerBottomPaddingDp)
+
+        val tallCar = carNavigationRailLayout(jituo = true, usableHeightDp = 720f)
+        assertTrue(tallCar.showHeader)
+        assertEquals(40, tallCar.headerSizeDp)
+        assertEquals(8, tallCar.itemVerticalPaddingDp)
+
+        val shortCar = carNavigationRailLayout(jituo = true, usableHeightDp = 400f)
+        assertTrue(shortCar.showHeader)
+        assertTrue(shortCar.headerSizeDp < tallCar.headerSizeDp)
+        assertTrue(shortCar.itemVerticalPaddingDp in 1..7)
+
+        val ultraShortCar = carNavigationRailLayout(jituo = true, usableHeightDp = 360f)
+        assertFalse(ultraShortCar.showHeader)
+        assertTrue(ultraShortCar.itemVerticalPaddingDp > 0)
+
+        val minimalCar = carNavigationRailLayout(jituo = true, usableHeightDp = 320f)
+        assertFalse(minimalCar.showHeader)
+        assertEquals(0, minimalCar.itemVerticalPaddingDp)
+
+        assertEquals(0, navigationRailItemVerticalPaddingDp(jituo = false))
+        assertEquals(8, navigationRailItemVerticalPaddingDp(jituo = true))
+        assertTrue(navigationRailItemVerticalPaddingDp(jituo = true, usableHeightDp = 400f) > 0)
+    }
+
+    @Test fun carTopBarRefreshDisabledInDemoOrWhileRefreshingWorkspaces() {
+        assertTrue(carTopBarRefreshEnabled(isDemo = false, refreshingTabs = emptySet()))
+        assertTrue(carTopBarRefreshEnabled(isDemo = false, refreshingTabs = setOf(AppTab.agents)))
+        assertFalse(carTopBarRefreshEnabled(isDemo = true, refreshingTabs = emptySet()))
+        assertFalse(carTopBarRefreshEnabled(isDemo = false, refreshingTabs = setOf(AppTab.workspaces)))
+    }
+
+    @Test fun carDefaultAppearanceUsesComfortableTextSizeOnlyInJituoMode() {
+        assertEquals(HCTextSizeScale.standard, defaultAppearancePreferences(jituo = false).textSize)
+        assertEquals(HCTextSizeScale.comfortable, defaultAppearancePreferences(jituo = true).textSize)
     }
 }

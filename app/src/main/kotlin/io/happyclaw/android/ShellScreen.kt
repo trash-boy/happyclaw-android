@@ -16,6 +16,7 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import androidx.navigation.NavDestination.Companion.hierarchy
@@ -41,11 +42,84 @@ private fun AppTab.icon(): ImageVector = when (this) {
     AppTab.platform -> Icons.Rounded.Apps
 }
 
+/** Car-mode chat top-bar actions merged into the single-row session header to reclaim vertical reading space. */
+internal data class CarTopBarActions(
+    val refreshEnabled: Boolean,
+    val onRefresh: () -> Unit,
+    val onOpenAppearance: () -> Unit,
+    val onOpenSettings: () -> Unit,
+)
+
+internal val LocalCarTopBarActions = staticCompositionLocalOf<CarTopBarActions?> { null }
+
+internal data class CarNavigationRailLayout(
+    val showHeader: Boolean,
+    val headerTopPaddingDp: Int,
+    val headerSizeDp: Int,
+    val headerBottomPaddingDp: Int,
+    val itemVerticalPaddingDp: Int,
+)
+
+internal fun carNavigationRailLayout(
+    jituo: Boolean,
+    usableHeightDp: Float,
+    itemCount: Int = AppTab.entries.size,
+): CarNavigationRailLayout {
+    if (!jituo) {
+        return CarNavigationRailLayout(
+            showHeader = true,
+            headerTopPaddingDp = 12,
+            headerSizeDp = 40,
+            headerBottomPaddingDp = 24,
+            itemVerticalPaddingDp = 0,
+        )
+    }
+    val items = itemCount.coerceAtLeast(1)
+    // Material 3 NavigationRail adds 8dp outer vertical padding, 4dp between items, and 16dp around header.
+    // Reserve 60dp per item so comfortable font scaling still keeps every tab >= 48dp touch target without clipping.
+    val itemsBaseDp = 8f + items * 60f + (items - 1) * 4f
+    val fullHeaderDp = 12f + 40f + 24f + 16f
+    if (usableHeightDp >= itemsBaseDp + fullHeaderDp + items * 16f) {
+        return CarNavigationRailLayout(
+            showHeader = true,
+            headerTopPaddingDp = 12,
+            headerSizeDp = 40,
+            headerBottomPaddingDp = 24,
+            itemVerticalPaddingDp = 8,
+        )
+    }
+    val compactHeaderDp = 4f + 28f + 4f + 16f
+    val compactHeadroom = usableHeightDp - (itemsBaseDp + compactHeaderDp)
+    if (compactHeadroom >= items * 2f) {
+        return CarNavigationRailLayout(
+            showHeader = true,
+            headerTopPaddingDp = 4,
+            headerSizeDp = 28,
+            headerBottomPaddingDp = 4,
+            itemVerticalPaddingDp = (compactHeadroom / (2f * items)).toInt().coerceIn(1, 8),
+        )
+    }
+    val noHeaderPadding = ((usableHeightDp - itemsBaseDp) / (2f * items)).toInt().coerceIn(0, 8)
+    return CarNavigationRailLayout(
+        showHeader = false,
+        headerTopPaddingDp = 0,
+        headerSizeDp = 0,
+        headerBottomPaddingDp = 0,
+        itemVerticalPaddingDp = noHeaderPadding,
+    )
+}
+
+internal fun navigationRailItemVerticalPaddingDp(jituo: Boolean, usableHeightDp: Float = 720f): Int =
+    carNavigationRailLayout(jituo = jituo, usableHeightDp = usableHeightDp).itemVerticalPaddingDp
+
+internal fun carTopBarRefreshEnabled(isDemo: Boolean, refreshingTabs: Set<AppTab>): Boolean =
+    !isDemo && AppTab.workspaces !in refreshingTabs
+
 private fun NavDestination.isPlatform() = hierarchy.any { it.route == AppTab.platform.name }
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-internal fun MainShell(model: AppViewModel, state: AppState, appearance: AppearancePreferences, scan: () -> Unit, canScanQr: Boolean = true) {
+internal fun MainShell(model: AppViewModel, state: AppState, appearance: AppearancePreferences, scan: () -> Unit, canScanQr: Boolean = true, jituo: Boolean = BuildConfig.JITUO) {
     val nav = rememberNavController()
     val entry by nav.currentBackStackEntryAsState()
     val initialTab = remember { state.selectedTab }
@@ -62,14 +136,34 @@ internal fun MainShell(model: AppViewModel, state: AppState, appearance: Appeara
         val wide = maxWidth >= 600.dp
         val imeOpen = WindowInsets.isImeVisible
         val safeInsets = appSystemInsets
+        val density = LocalDensity.current
+        val railVerticalInsetDp = with(density) {
+            (safeInsets.getTop(density) + safeInsets.getBottom(density)).toDp().value
+        }
+        val railLayout = carNavigationRailLayout(jituo, (maxHeight.value - railVerticalInsetDp).coerceAtLeast(0f))
+        val railItemPadding = railLayout.itemVerticalPaddingDp.dp
         Row(Modifier.fillMaxSize()) {
-            if (wide) NavigationRail(containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
-                windowInsets = safeInsets.only(WindowInsetsSides.Vertical + WindowInsetsSides.Start), header = {
-                BrandMark(Modifier.padding(top = 12.dp, bottom = 24.dp).size(40.dp))
-            }) {
+            if (wide) NavigationRail(
+                containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
+                windowInsets = safeInsets.only(WindowInsetsSides.Vertical + WindowInsetsSides.Start),
+                header = if (railLayout.showHeader) {
+                    {
+                        BrandMark(
+                            Modifier
+                                .padding(top = railLayout.headerTopPaddingDp.dp, bottom = railLayout.headerBottomPaddingDp.dp)
+                                .size(railLayout.headerSizeDp.dp),
+                        )
+                    }
+                } else null,
+            ) {
                 AppTab.entries.forEach { item ->
-                    NavigationRailItem(selected = item == tab, onClick = { navigate(item) },
-                        icon = { Icon(item.icon(), contentDescription = null) }, label = { Text(stringResource(item.label())) })
+                    NavigationRailItem(
+                        selected = item == tab,
+                        onClick = { navigate(item) },
+                        icon = { Icon(item.icon(), contentDescription = null) },
+                        label = { Text(stringResource(item.label())) },
+                        modifier = if (railItemPadding > 0.dp) Modifier.padding(vertical = railItemPadding) else Modifier,
+                    )
                 }
             }
             Scaffold(Modifier.weight(1f),
@@ -97,7 +191,7 @@ internal fun MainShell(model: AppViewModel, state: AppState, appearance: Appeara
                     AppTab.entries.forEach { item ->
                         navigation(startDestination = "${item.name}/home", route = item.name) {
                             composable("${item.name}/home") {
-                                TabContent(item, state, model, imeOpen, { route -> nav.navigate(when (route) { "appearance", "settings" -> route; else -> "platform/detail/$route" }) }) { ws, sid ->
+                                TabContent(item, state, model, { route -> nav.navigate(when (route) { "appearance", "settings" -> route; else -> "platform/detail/$route" }) }, jituo = jituo) { ws, sid ->
                                     model.selectSession(ws, sid); navigate(AppTab.chat)
                                 }
                             }
@@ -122,7 +216,7 @@ internal fun MainShell(model: AppViewModel, state: AppState, appearance: Appeara
 
 @Composable
 @OptIn(ExperimentalMaterial3Api::class)
-private fun TabContent(tab: AppTab, state: AppState, model: AppViewModel, imeOpen: Boolean, open: (String) -> Unit, selectSession: (String, String) -> Unit) {
+private fun TabContent(tab: AppTab, state: AppState, model: AppViewModel, open: (String) -> Unit, jituo: Boolean = BuildConfig.JITUO, selectSession: (String, String) -> Unit) {
     // Grace period (inspired by Alma's ReconnectingNote) avoids transient startup/tunnel flicker;
     // explicit refresh failures show immediately.
     var recoveryVisible by remember { mutableStateOf(state.refreshFailed && state.showConnectionRecovery) }
@@ -136,34 +230,24 @@ private fun TabContent(tab: AppTab, state: AppState, model: AppViewModel, imeOpe
             recoveryVisible = true
         }
     }
+    val carActions = if (jituo && tab == AppTab.chat) {
+        CarTopBarActions(
+            refreshEnabled = carTopBarRefreshEnabled(state.isDemo, state.refreshingTabs),
+            onRefresh = model::refresh,
+            onOpenAppearance = { open("appearance") },
+            onOpenSettings = { open("settings") },
+        )
+    } else null
     Column(Modifier.fillMaxSize()) {
-        if (BuildConfig.JITUO && tab == AppTab.chat && !imeOpen) {
-            Row(
-                Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(4.dp),
-            ) {
-                Text(stringResource(R.string.car_app_name), Modifier.weight(1f), style = MaterialTheme.typography.titleMedium)
-                TextButton(
-                    onClick = model::refresh,
-                    enabled = !state.isDemo && AppTab.workspaces !in state.refreshingTabs,
-                    modifier = Modifier.heightIn(min = 48.dp),
-                ) { Text(stringResource(R.string.platform_refresh)) }
-                TextButton(onClick = { open("appearance") }, modifier = Modifier.heightIn(min = 48.dp)) {
-                    Text(stringResource(R.string.car_appearance))
-                }
-                TextButton(onClick = { open("settings") }, modifier = Modifier.heightIn(min = 48.dp)) {
-                    Text(stringResource(R.string.car_settings))
-                }
-            }
-        }
         PullToRefreshBox(
             isRefreshing = (if (tab == AppTab.chat) AppTab.workspaces else tab) in state.refreshingTabs,
             onRefresh = model::refresh,
             modifier = Modifier.weight(1f).fillMaxWidth(),
         ) {
             if (tab == AppTab.platform) PlatformHub(state, model.platforms, open)
-            else WorkflowContent(tab, state, model, selectSession)
+            else CompositionLocalProvider(LocalCarTopBarActions provides carActions) {
+                WorkflowContent(tab, state, model, selectSession, jituo = jituo)
+            }
         }
         AnimatedVisibility(visible = recoveryVisible && state.showConnectionRecovery) {
             Box(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp), contentAlignment = Alignment.Center) {
@@ -174,7 +258,7 @@ private fun TabContent(tab: AppTab, state: AppState, model: AppViewModel, imeOpe
                     tonalElevation = 2.dp,
                 ) {
                     Row(
-                        Modifier.heightIn(min = if (BuildConfig.JITUO) 48.dp else 40.dp).padding(horizontal = 16.dp, vertical = 8.dp),
+                        Modifier.heightIn(min = if (jituo) 48.dp else 40.dp).padding(horizontal = 16.dp, vertical = 8.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {

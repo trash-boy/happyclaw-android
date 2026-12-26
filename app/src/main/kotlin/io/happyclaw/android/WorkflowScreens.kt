@@ -6,6 +6,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.animateContentSize
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.MenuOpen
 import androidx.compose.material.icons.rounded.*
 import androidx.compose.ui.Alignment
 import io.happyclaw.design.LocalHappyClawTokens
@@ -32,13 +33,16 @@ import androidx.compose.ui.platform.LocalInspectionMode
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import io.happyclaw.kit.*
 import kotlinx.coroutines.*
 
 @Composable
-internal fun WorkflowContent(tab: io.happyclaw.domain.AppTab, state: AppState, model: AppViewModel, select: (String, String) -> Unit) {
+internal fun WorkflowContent(tab: io.happyclaw.domain.AppTab, state: AppState, model: AppViewModel, select: (String, String) -> Unit, jituo: Boolean = BuildConfig.JITUO) {
     val workflows = model.workflows
     Column(Modifier.fillMaxSize().padding(horizontal = if (tab == io.happyclaw.domain.AppTab.chat) 0.dp else 16.dp)) {
         if (tab != io.happyclaw.domain.AppTab.chat) Text(stringResource(tab.label()), Modifier.padding(vertical = 16.dp), style = MaterialTheme.typography.titleLarge)
@@ -52,7 +56,7 @@ internal fun WorkflowContent(tab: io.happyclaw.domain.AppTab, state: AppState, m
         }
         if (empty && tab in state.loadingTabs) LoadingSkeleton()
         when (tab) {
-            io.happyclaw.domain.AppTab.chat -> AdaptiveChat(state, workflows, select)
+            io.happyclaw.domain.AppTab.chat -> AdaptiveChat(state, workflows, jituo = jituo, select = select)
             io.happyclaw.domain.AppTab.workspaces -> WorkspacesScreen(state, workflows, select)
             io.happyclaw.domain.AppTab.agents -> if (ServerCapability.agentProfiles in state.workflow.unsupported) Text(stringResource(R.string.server_unsupported)) else AgentsScreen(state)
             io.happyclaw.domain.AppTab.automations -> AutomationsScreen(state, workflows)
@@ -62,14 +66,14 @@ internal fun WorkflowContent(tab: io.happyclaw.domain.AppTab, state: AppState, m
 }
 
 @Composable
-internal fun AdaptiveChat(state: AppState, store: WorkflowStore, select: (String, String) -> Unit) {
+internal fun AdaptiveChat(state: AppState, store: WorkflowStore, jituo: Boolean = BuildConfig.JITUO, select: (String, String) -> Unit) {
     var sidebarPutAway by rememberSaveable { mutableStateOf(false) }
     BoxWithConstraints(Modifier.fillMaxSize()) {
         // Measure available pane width (after NavigationRail) so split-screen / Jituo windows adapt accurately.
         val paneWidth = maxWidth
         val twoPane = paneWidth >= 760.dp
-        val compactHeight = (BuildConfig.JITUO && maxHeight < 520.dp) || maxHeight < 360.dp
-        val collapsibleSidebar = BuildConfig.JITUO || paneWidth < 960.dp
+        val compactHeight = (jituo && maxHeight < 520.dp) || maxHeight < 360.dp
+        val collapsibleSidebar = jituo || paneWidth < 960.dp
         val sidebarHidden = collapsibleSidebar && splitListHidden(sidebarPutAway, hasConversation = state.composerKey() != null)
         val sidebarState = remember(twoPane, collapsibleSidebar, sidebarHidden) {
             if (twoPane && collapsibleSidebar) SplitSidebarState(sidebarHidden) { sidebarPutAway = !sidebarPutAway } else null
@@ -95,8 +99,8 @@ internal fun AdaptiveChat(state: AppState, store: WorkflowStore, select: (String
                 Box(Modifier.weight(1f).fillMaxHeight(), contentAlignment = Alignment.TopCenter) {
                     // Cap reading width on ultra-wide car/tablet screens while keeping compact/medium screens edge-to-edge.
                     Column(Modifier.widthIn(max = 920.dp).fillMaxWidth().fillMaxHeight().padding(horizontal = 16.dp)) {
-                        if (LocalInspectionMode.current) ChatConversation(state, store, select, compactHeight = compactHeight)
-                        else ChatScreen(state, store, select, compactHeight = compactHeight)
+                        if (LocalInspectionMode.current) ChatConversation(state, store, select, compactHeight = compactHeight, jituo = jituo)
+                        else ChatScreen(state, store, select, compactHeight = compactHeight, jituo = jituo)
                     }
                 }
             }
@@ -106,7 +110,7 @@ internal fun AdaptiveChat(state: AppState, store: WorkflowStore, select: (String
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-internal fun ColumnScope.ChatScreen(state: AppState, store: WorkflowStore, select: (String, String) -> Unit, compactHeight: Boolean = false) {
+internal fun ColumnScope.ChatScreen(state: AppState, store: WorkflowStore, select: (String, String) -> Unit, compactHeight: Boolean = false, jituo: Boolean = BuildConfig.JITUO) {
     val chat = state.activeChat()
     val key = state.composerKey()
     val context = LocalContext.current
@@ -126,7 +130,7 @@ internal fun ColumnScope.ChatScreen(state: AppState, store: WorkflowStore, selec
             }
         }
     }
-    ChatConversation(state, store, select, pickError, compactHeight = compactHeight) {
+    ChatConversation(state, store, select, pickError, compactHeight = compactHeight, jituo = jituo) {
         imageTarget = Triple(key, store, store.generation)
         photoPicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
     }
@@ -134,7 +138,7 @@ internal fun ColumnScope.ChatScreen(state: AppState, store: WorkflowStore, selec
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
-internal fun ColumnScope.ChatConversation(state: AppState, store: WorkflowStore, select: (String, String) -> Unit, pickError: Boolean = false, compactHeight: Boolean = false, attach: () -> Unit = {}) {
+internal fun ColumnScope.ChatConversation(state: AppState, store: WorkflowStore, select: (String, String) -> Unit, pickError: Boolean = false, compactHeight: Boolean = false, jituo: Boolean = BuildConfig.JITUO, attach: () -> Unit = {}) {
     val chat = state.activeChat()
     val key = state.composerKey()
     var inspector by remember { mutableStateOf(false) }
@@ -143,6 +147,7 @@ internal fun ColumnScope.ChatConversation(state: AppState, store: WorkflowStore,
     val ws = state.data.workspaces.find { it.jid == state.data.selectedWorkspaceJid }
     val session = state.data.sessionsByWorkspace[ws?.jid]?.find { it.id == state.data.selectedSessionId }
     val splitSidebar = LocalSplitSidebar.current
+    val carActions = LocalCarTopBarActions.current
     val focusManager = LocalFocusManager.current
     val keyboard = LocalSoftwareKeyboardController.current
     val imeOpen = WindowInsets.isImeVisible
@@ -162,20 +167,88 @@ internal fun ColumnScope.ChatConversation(state: AppState, store: WorkflowStore,
         conversationRows(chat.messages + listOfNotNull(streamMessage), conversationFilter)
     }
     val showStandaloneStream = !automationStream && (chat.streaming || chat.partial.isNotEmpty()) && conversationFilter != ConversationFilter.Automation
-    Surface(Modifier.fillMaxWidth().padding(top = 8.dp), shape = RoundedCornerShape(16.dp), color = LocalHappyClawTokens.current.elevated, tonalElevation = 2.dp) {
-        Row(Modifier.padding(start = if (splitSidebar?.hidden == true) 4.dp else 12.dp), verticalAlignment = Alignment.CenterVertically) {
-            if (splitSidebar?.hidden == true) {
-                ActionIcon(Icons.Rounded.MenuOpen, stringResource(R.string.sidebar_show), onClick = splitSidebar.toggle)
-            }
-            Column(Modifier.weight(1f).clickable { sessions = true }.padding(vertical = 12.dp)) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text(session?.name ?: stringResource(R.string.choose_session), Modifier.weight(1f, fill = false), style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+    val sessionTitle = session?.name ?: stringResource(R.string.choose_session)
+    val sessionSubtitle = listOfNotNull(ws?.name, chat.model?.activeOption?.displayName ?: ws?.agentProfileName).joinToString(" · ")
+    if (jituo) {
+        val subtitleColor = MaterialTheme.colorScheme.onSurfaceVariant
+        val subtitleStyle = MaterialTheme.typography.bodySmall
+        Surface(
+            Modifier.fillMaxWidth().padding(top = 4.dp),
+            shape = RoundedCornerShape(14.dp),
+            color = LocalHappyClawTokens.current.elevated,
+            tonalElevation = 2.dp,
+        ) {
+            Row(
+                Modifier.fillMaxWidth().heightIn(min = 48.dp)
+                    .padding(start = if (splitSidebar?.hidden == true) 2.dp else 10.dp, end = 4.dp, top = 2.dp, bottom = 2.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(2.dp),
+            ) {
+                if (splitSidebar?.hidden == true) {
+                    ActionIcon(Icons.AutoMirrored.Rounded.MenuOpen, stringResource(R.string.sidebar_show), onClick = splitSidebar.toggle)
+                }
+                Row(
+                    Modifier.weight(1f).heightIn(min = 48.dp).clickable { sessions = true }.padding(horizontal = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    Text(
+                        text = buildAnnotatedString {
+                            append(sessionTitle)
+                            if (sessionSubtitle.isNotEmpty()) {
+                                withStyle(SpanStyle(color = subtitleColor, fontSize = subtitleStyle.fontSize)) {
+                                    append(" · ")
+                                    append(sessionSubtitle)
+                                }
+                            }
+                        },
+                        modifier = Modifier.weight(1f, fill = false),
+                        style = MaterialTheme.typography.titleMedium,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
                     Icon(Icons.Rounded.ExpandMore, null, Modifier.size(18.dp))
                 }
-                Text(listOfNotNull(ws?.name, chat.model?.activeOption?.displayName ?: ws?.agentProfileName).joinToString(" · "), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                if (ServerCapability.contextUsage !in state.workflow.unsupported) {
+                    chat.context?.let { ContextRing(it) { inspector = true } }
+                }
+                ActionIcon(Icons.Rounded.Tune, stringResource(R.string.inspector)) { inspector = true }
+                carActions?.let { actions ->
+                    TextButton(
+                        onClick = actions.onRefresh,
+                        enabled = actions.refreshEnabled,
+                        modifier = Modifier.heightIn(min = 48.dp),
+                        contentPadding = PaddingValues(horizontal = 10.dp),
+                    ) { Text(stringResource(R.string.platform_refresh), maxLines = 1, softWrap = false) }
+                    TextButton(
+                        onClick = actions.onOpenAppearance,
+                        modifier = Modifier.heightIn(min = 48.dp),
+                        contentPadding = PaddingValues(horizontal = 10.dp),
+                    ) { Text(stringResource(R.string.car_appearance), maxLines = 1, softWrap = false) }
+                    TextButton(
+                        onClick = actions.onOpenSettings,
+                        modifier = Modifier.heightIn(min = 48.dp),
+                        contentPadding = PaddingValues(horizontal = 10.dp),
+                    ) { Text(stringResource(R.string.car_settings), maxLines = 1, softWrap = false) }
+                }
             }
-            if (ServerCapability.contextUsage !in state.workflow.unsupported) chat.context?.let { ContextRing(it) { inspector = true } }
-            ActionIcon(Icons.Rounded.Tune, stringResource(R.string.inspector)) { inspector = true }
+        }
+    } else {
+        Surface(Modifier.fillMaxWidth().padding(top = 8.dp), shape = RoundedCornerShape(16.dp), color = LocalHappyClawTokens.current.elevated, tonalElevation = 2.dp) {
+            Row(Modifier.padding(start = if (splitSidebar?.hidden == true) 4.dp else 12.dp), verticalAlignment = Alignment.CenterVertically) {
+                if (splitSidebar?.hidden == true) {
+                    ActionIcon(Icons.Rounded.MenuOpen, stringResource(R.string.sidebar_show), onClick = splitSidebar.toggle)
+                }
+                Column(Modifier.weight(1f).clickable { sessions = true }.padding(vertical = 12.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(sessionTitle, Modifier.weight(1f, fill = false), style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        Icon(Icons.Rounded.ExpandMore, null, Modifier.size(18.dp))
+                    }
+                    Text(sessionSubtitle, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
+                if (ServerCapability.contextUsage !in state.workflow.unsupported) chat.context?.let { ContextRing(it) { inspector = true } }
+                ActionIcon(Icons.Rounded.Tune, stringResource(R.string.inspector)) { inspector = true }
+            }
         }
     }
     if (hasAutomations) {

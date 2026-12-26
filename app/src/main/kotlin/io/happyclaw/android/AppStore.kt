@@ -58,10 +58,11 @@ class AppStore(
     streamClock: () -> Long = System::currentTimeMillis,
     text: (Int) -> String = { "" },
     private val loginMethods: LoginMethodRepository = MemoryLoginMethodRepository(),
+    defaultAppearance: AppearancePreferences = defaultAppearancePreferences(),
 ) : Closeable {
     private val mutableState = MutableStateFlow(AppState(restoring = autoRestore))
     val state = mutableState.asStateFlow()
-    private val mutableAppearance = MutableStateFlow(AppearancePreferences())
+    private val mutableAppearance = MutableStateFlow(defaultAppearance)
     val appearance = mutableAppearance.asStateFlow()
     private val appearanceWrites = Channel<AppearancePreferences>(Channel.CONFLATED)
     private var appearanceEdited = false

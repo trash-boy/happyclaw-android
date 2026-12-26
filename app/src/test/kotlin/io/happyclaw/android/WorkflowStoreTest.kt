@@ -42,6 +42,34 @@ class WorkflowStoreTest {
         assertEquals(before.copy(draft = "第一句 第二句"), s.chat())
     }
 
+    @Test fun dictationHandlesEmptyPlainSpaceAndNewlineDraftEndings() = runTest {
+        val s = live()
+        val gen = s.workflows.generation
+
+        s.workflows.draft("")
+        assertTrue(s.workflows.appendDictation(key, gen, "  第一句  "))
+        assertEquals("第一句", s.chat().draft)
+
+        assertTrue(s.workflows.appendDictation(key, gen, "  第二句  "))
+        assertEquals("第一句 第二句", s.chat().draft)
+
+        s.workflows.draft("第一句 ")
+        assertTrue(s.workflows.appendDictation(key, gen, "  第二句  "))
+        assertEquals("第一句 第二句", s.chat().draft)
+
+        s.workflows.draft("第一句\n")
+        assertTrue(s.workflows.appendDictation(key, gen, "  第二句  "))
+        assertEquals("第一句\n第二句", s.chat().draft)
+
+        s.workflows.draft("第一句\t")
+        assertTrue(s.workflows.appendDictation(key, gen, "第二句"))
+        assertEquals("第一句\t第二句", s.chat().draft)
+
+        s.workflows.draft("   ")
+        assertTrue(s.workflows.appendDictation(key, gen, "新草稿"))
+        assertEquals("新草稿", s.chat().draft)
+    }
+
     @Test fun dictationRejectsBlankStaleOrMisdirectedResults() = runTest {
         val s = live()
         val generation = s.workflows.generation
