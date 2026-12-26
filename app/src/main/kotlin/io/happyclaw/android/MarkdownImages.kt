@@ -54,21 +54,32 @@ internal interface MarkdownImageLoader {
 }
 
 /** Bounded private caches partitioned by server + session, never by a bare relative filename. */
-internal class CachedMarkdownImageLoader(context: Context, namespace: String,
-    private val fetch: suspend (MarkdownAsset) -> ByteArray) : MarkdownImageLoader {
-    private val directory = File(context.cacheDir, "markdown-images/$namespace")
+internal class CachedMarkdownImageLoader internal constructor(
+    cacheRoot: File?,
+    namespace: String,
+    private val onJoinInFlight: () -> Unit = {},
+    private val fetch: suspend (MarkdownAsset) -> ByteArray,
+) : MarkdownImageLoader {
+    constructor(context: Context, namespace: String, fetch: suspend (MarkdownAsset) -> ByteArray) :
+        this(context.cacheDir, namespace, fetch = fetch)
+
+    private val directory = File(cacheRoot, "markdown-images/$namespace")
     private val mutex = Mutex()
-    private val memory = object : LruCache<MarkdownAsset, LoadedMarkdownImage>(24 * 1024 * 1024) {
-        override fun sizeOf(key: MarkdownAsset, value: LoadedMarkdownImage) = value.bitmap.width * value.bitmap.height * 4 + value.bytes.size
+    private val inFlight = mutableMapOf<MarkdownAsset, CompletableDeferred<Result<ByteArray>>>()
+    private val memory by lazy {
+        object : LruCache<MarkdownAsset, LoadedMarkdownImage>(24 * 1024 * 1024) {
+            override fun sizeOf(key: MarkdownAsset, value: LoadedMarkdownImage) = value.bitmap.width * value.bitmap.height * 4 + value.bytes.size
+        }
     }
     override fun cached(asset: MarkdownAsset) = memory.get(asset)
     private fun file(asset: MarkdownAsset) = File(directory, MessageDigest.getInstance("SHA-256")
         .digest(asset.toString().toByteArray()).joinToString("") { "%02x".format(it) })
-    override suspend fun bytes(asset: MarkdownAsset): ByteArray = withContext(Dispatchers.IO) { mutex.withLock {
+    private fun readCachedLocked(asset: MarkdownAsset): ByteArray? {
         val file = file(asset)
-        if (file.exists() && System.currentTimeMillis() - file.lastModified() < 15 * 60 * 1000 && file.length() <= MarkdownAsset.MAX_BYTES) return@withLock file.readBytes()
-        val raw = fetch(asset)
-        require(raw.size <= MarkdownAsset.MAX_BYTES)
+        return if (file.exists() && System.currentTimeMillis() - file.lastModified() < 15 * 60 * 1000 && file.length() <= MarkdownAsset.MAX_BYTES) file.readBytes() else null
+    }
+    private fun writeCachedLocked(asset: MarkdownAsset, raw: ByteArray) {
+        val file = file(asset)
         directory.mkdirs()
         val temporary = File.createTempFile("image", ".tmp", directory)
         try { temporary.writeBytes(raw); check(temporary.renameTo(file)) } finally { temporary.delete() }
@@ -76,8 +87,59 @@ internal class CachedMarkdownImageLoader(context: Context, namespace: String,
         val all = directory.parentFile?.walkTopDown()?.filter { it.isFile }?.toList().orEmpty().sortedBy { it.lastModified() }
         var total = all.sumOf { it.length() }
         all.forEach { if (total > 64L * 1024 * 1024) { total -= it.length(); it.delete() } }
-        raw
-    } }
+    }
+    override suspend fun bytes(asset: MarkdownAsset): ByteArray = withContext(Dispatchers.IO) {
+        var resolved: ByteArray? = null
+        while (resolved == null) {
+            var created: CompletableDeferred<Result<ByteArray>>? = null
+            var existing: CompletableDeferred<Result<ByteArray>>? = null
+            val cached = mutex.withLock {
+                readCachedLocked(asset)?.let { return@withLock it }
+                existing = inFlight[asset]
+                if (existing == null) {
+                    created = CompletableDeferred<Result<ByteArray>>().also { inFlight[asset] = it }
+                }
+                null
+            }
+            val active = created
+            resolved = when {
+                cached != null -> cached
+                active != null -> try {
+                    val raw = fetch(asset)
+                    require(raw.size <= MarkdownAsset.MAX_BYTES)
+                    mutex.withLock {
+                        writeCachedLocked(asset, raw)
+                        if (inFlight[asset] === active) inFlight.remove(asset)
+                    }
+                    active.complete(Result.success(raw))
+                    raw
+                } catch (e: Throwable) {
+                    withContext(NonCancellable) {
+                        mutex.withLock {
+                            if (inFlight[asset] === active) inFlight.remove(asset)
+                        }
+                    }
+                    if (e is CancellationException && !isActive) {
+                        active.cancel(e)
+                    } else {
+                        active.complete(Result.failure(e))
+                    }
+                    throw e
+                }
+                else -> {
+                    onJoinInFlight()
+                    val result: Result<ByteArray>? = try {
+                        existing!!.await()
+                    } catch (_: CancellationException) {
+                        ensureActive()
+                        null
+                    }
+                    result?.getOrThrow()
+                }
+            }
+        }
+        resolved
+    }
     override suspend fun load(asset: MarkdownAsset, retry: Boolean): LoadedMarkdownImage {
         if (retry) withContext(Dispatchers.IO) { mutex.withLock { memory.remove(asset); file(asset).delete() } }
         cached(asset)?.let { return it }
