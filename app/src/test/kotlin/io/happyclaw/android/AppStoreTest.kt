@@ -27,7 +27,7 @@ class AppStoreTest {
     private var socketError: Exception? = null
     private val socketEvents = MutableSharedFlow<Boolean>()
 
-    private fun TestScope.store(autoRestore: Boolean = false, factory: ((String, String?) -> AppService)? = null) = AppStore(
+    private fun TestScope.store(autoRestore: Boolean = false, factory: ((String, String?) -> AppService)? = null, monitor: NetworkMonitor? = null) = AppStore(
         credentials, appearance, factory ?: { _, _ -> creates++; service }, snapshots,
         socketFactory = { sockets++; object : AppSocket {
             override val events = flow { socketError?.let { throw it }; emitAll(socketEvents.map { if (it) HappyClawSocketEvent.Connected else HappyClawSocketEvent.Disconnected(null) }) }
@@ -35,6 +35,7 @@ class AppStoreTest {
             override fun reconnect() { socketReconnects++ }
         } },
         scope = CoroutineScope(SupervisorJob() + StandardTestDispatcher(testScheduler)), autoRestore = autoRestore,
+        networkMonitor = monitor,
     ).also { stores += it }
 
     @After fun cleanUp() { stores.forEach { it.close() } }
@@ -272,6 +273,66 @@ class AppStoreTest {
         assertEquals(1, socketReconnects)
         socketEvents.emit(true); advanceUntilIdle()
         assertFalse(store.state.value.showConnectionRecovery)
+    }
+
+    @Test fun foregroundResumeAndNetworkSwitchTriggerRecovery() = runTest {
+        val available = MutableStateFlow(true)
+        val changes = MutableSharedFlow<Unit>()
+        val monitor = object : NetworkMonitor {
+            override val available = available
+            override val changes = changes
+        }
+        val store = store(monitor = monitor)
+        store.signIn(saved.serverURL, "alice", "password"); advanceUntilIdle()
+        socketEvents.emit(true); advanceUntilIdle()
+        val before = socketReconnects
+
+        // Foreground without prior background suspension leaves a healthy connected socket untouched.
+        store.onForeground(); advanceUntilIdle()
+        assertEquals(before, socketReconnects)
+
+        // Returning from background suspension cycles a potentially half-open connected socket.
+        store.onBackground()
+        store.onForeground(); advanceUntilIdle()
+        assertEquals(before + 1, socketReconnects)
+
+        // Switching networks (e.g., car hotspot <-> 5G) triggers socket recovery even while available stays true.
+        changes.emit(Unit); advanceUntilIdle()
+        assertEquals(before + 2, socketReconnects)
+
+        // Returning from background suspension while disconnected wakes reconnect immediately.
+        socketEvents.emit(false); advanceUntilIdle()
+        store.onBackground()
+        store.onForeground(); advanceUntilIdle()
+        assertEquals(before + 3, socketReconnects)
+    }
+
+    @Test fun networkHandoffRetriesOfflineSavedSessionValidation() = runTest {
+        val available = MutableStateFlow(true)
+        val changes = MutableSharedFlow<Unit>()
+        val monitor = object : NetworkMonitor {
+            override val available = available
+            override val changes = changes
+        }
+        credentials.value = saved
+        service.meError = IOException("captive-wifi")
+        val store = store(monitor = monitor)
+        store.restoreSavedSession(); advanceUntilIdle()
+        assertTrue(store.state.value.offline)
+        assertEquals(0, sockets)
+
+        // Switching directly from broken Wi-Fi to working 5G keeps available=true, emitting changes only.
+        service.meError = null
+        changes.emit(Unit); advanceUntilIdle()
+        assertFalse(store.state.value.offline)
+        assertEquals(1, sockets)
+        assertEquals(user, store.state.value.currentUser)
+    }
+
+    @Test fun refreshFailureKeepsRecoveryVisibleAfterBannerDismiss() = runTest {
+        val store = store()
+        store.signIn(saved.serverURL, "alice", "password"); advanceUntilIdle()
+        socketEvents.emit(true); advanceUntilIdle()
 
         service.agentsError = IOException("offline")
         store.selectTab(AppTab.agents); advanceUntilIdle()

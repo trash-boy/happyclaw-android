@@ -35,6 +35,7 @@ data class WorkflowState(
     val chats: Map<String, ChatSessionState> = emptyMap(),
     val files: Map<String, List<WorkspaceFileEntry>> = emptyMap(),
     val filePaths: Map<String, String> = emptyMap(),
+    val autocompleteFiles: Map<String, List<WorkspaceFileEntry>> = emptyMap(),
     val traces: Map<String, TurnTraceData> = emptyMap(),
     val traceErrors: Set<String> = emptySet(),
     val loadingTraces: Set<String> = emptySet(),
@@ -312,7 +313,19 @@ class WorkflowStore(
                         part { val context = guarded { api.context(ws, sid) }; edit(key) { it.copy(context = context) } }
                         part { val model = guarded { api.model(ws, sid) }; edit(key) { it.copy(model = model) } }
                     }
-                    part { val files = guarded { api.files(ws, sid, "") }; work { it.copy(files = it.files + (ws to files), filePaths = it.filePaths + (ws to "")) } }
+                    part {
+                        // Session root files power @ autocomplete independently of the file browser's active subdirectory;
+                        // only mirror into the file browser listing while it is still at the workspace root.
+                        val files = guarded { api.files(ws, sid, "") }
+                        work { current ->
+                            val atRoot = current.filePaths[ws].isNullOrEmpty()
+                            current.copy(
+                                autocompleteFiles = current.autocompleteFiles + (key to files),
+                                files = if (atRoot) current.files + (ws to files) else current.files,
+                                filePaths = if (atRoot) current.filePaths + (ws to "") else current.filePaths,
+                            )
+                        }
+                    }
                     part { val skills = guarded { api.skills() }; work { it.copy(skills = skills) } }
                 }
             } catch (e: CancellationException) { throw e }
@@ -321,6 +334,14 @@ class WorkflowStore(
         }
     }
     fun draft(text: String) { state().composerKey()?.let { key -> edit(key) { it.copy(draft = text) } } }
+
+    // Recognition may return after switching accounts or conversations. Never submit a transcript.
+    internal fun appendDictation(target: String, startedAtGeneration: Long, transcript: String): Boolean {
+        val words = transcript.trim()
+        if (words.isEmpty() || generation != startedAtGeneration || state().composerKey() != target) return false
+        edit(target) { it.copy(draft = if (it.draft.isBlank()) words else "${it.draft} $words") }
+        return true
+    }
     fun mode(mode: FollowUpMode) { state().composerKey()?.let { key -> edit(key) { it.copy(mode = mode) } } }
     fun addImage(image: OutgoingImageAttachment, key: String? = state().composerKey()) { key?.let { edit(it) { c -> c.copy(images = (c.images + image).take(10)) } } }
     fun removeImage(id: String) { state().composerKey()?.let { key -> edit(key) { it.copy(images = it.images.filterNot { a -> a.id == id }) } } }
@@ -454,11 +475,20 @@ class WorkflowStore(
         val entries = if (state().isDemo) HappyClawFixtures.files.filter { path.isEmpty() || it.path.startsWith(path) } else guarded { service()!!.files(ws, sid, path) }
         work { it.copy(files = it.files + (ws to entries), filePaths = it.filePaths + (ws to path)) }
     }
-    fun upload(ws: String, sid: String, name: String, bytes: ByteArray, mime: String) = command("upload:$ws") {
-        val path = state().workflow.filePaths[ws].orEmpty()
+    fun upload(ws: String, sid: String, name: String, bytes: ByteArray, mime: String, targetPath: String? = null) = command("upload:$ws") {
+        val path = targetPath ?: state().workflow.filePaths[ws].orEmpty()
         val results = if (state().isDemo) listOf(UploadedFileResult(name, listOf(path, name).filter { it.isNotEmpty() }.joinToString("/"), bytes.size)) else guarded { service()!!.upload(ws, name, bytes, mime, path, sid) }
-        if (state().isDemo) work { it.copy(files = it.files + (ws to (it.files[ws].orEmpty() + results.map { f -> WorkspaceFileEntry(f.name, f.path, "file", f.size) }))) }
-        else { val entries = guarded { service()!!.files(ws, sid, path) }; work { it.copy(files = it.files + (ws to entries)) } }
+        if (state().isDemo) {
+            if (state().workflow.filePaths[ws].orEmpty() == path) {
+                work { it.copy(files = it.files + (ws to (it.files[ws].orEmpty() + results.map { f -> WorkspaceFileEntry(f.name, f.path, "file", f.size) }))) }
+            }
+        } else {
+            val entries = guarded { service()!!.files(ws, sid, path) }
+            // Only publish refreshed listing if the user is still viewing the upload's target directory.
+            if (state().workflow.filePaths[ws].orEmpty() == path) {
+                work { it.copy(files = it.files + (ws to entries)) }
+            }
+        }
     }
     fun original(message: ChatMessage, index: Int) = command("original") {
         val image = message.attachments?.getOrNull(index) ?: return@command

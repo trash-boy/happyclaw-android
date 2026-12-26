@@ -348,6 +348,170 @@ class HappyClawWebSocketTest {
     }
 
     @Test
+    fun redialNowWakesSleepingBackoffImmediately() = runBlocking {
+        MockWebServer().use { s ->
+            s.start()
+            s.enqueue(MockResponse().setResponseCode(503))
+            s.enqueue(upgrade())
+            val sleeping = CompletableDeferred<Unit>()
+            val events = Channel<HappyClawSocketEvent>(Channel.UNLIMITED)
+            var now = 0L
+            HappyClawWebSocketClient(
+                    s.url("/").toString(),
+                    "t",
+                    sleep = {
+                        sleeping.complete(Unit)
+                        awaitCancellation()
+                    },
+                    clock = { now },
+                )
+                .use { c ->
+                    val job = launch { c.events().collect { events.send(it) } }
+                    withTimeout(5000) {
+                        assertTrue(events.receive() is HappyClawSocketEvent.Disconnected)
+                        sleeping.await()
+                        now = 1000L
+                        c.redialNow()
+                        assertEquals(HappyClawSocketEvent.Connected, events.receive())
+                    }
+                    assertEquals(2, s.requestCount)
+                    c.disconnect()
+                    job.join()
+                }
+        }
+    }
+
+    @Test
+    fun healthySessionDropReconnectsWithoutInitialBackoff() = runBlocking {
+        MockWebServer().use { s ->
+            s.start()
+            var now = 1_000L
+            val serverSocket = CompletableDeferred<WebSocket>()
+            s.enqueue(upgrade { serverSocket.complete(it) })
+            s.enqueue(upgrade())
+            val delays = mutableListOf<Long>()
+            val events = Channel<HappyClawSocketEvent>(Channel.UNLIMITED)
+            HappyClawWebSocketClient(
+                    s.url("/").toString(),
+                    "t",
+                    sleep = { delays.add(it) },
+                    clock = { now },
+                )
+                .use { c ->
+                    val job = launch { c.events().collect { events.send(it) } }
+                    withTimeout(5000) {
+                        assertEquals(HappyClawSocketEvent.Connected, events.receive())
+                        now = 10_000L
+                        serverSocket.await().close(1000, "tunnel")
+                        assertTrue(events.receive() is HappyClawSocketEvent.Disconnected)
+                        assertEquals(HappyClawSocketEvent.Connected, events.receive())
+                    }
+                    assertTrue(delays.isEmpty())
+                    c.disconnect()
+                    job.join()
+                }
+        }
+    }
+
+    @Test
+    fun redialDuringHandshakeResetsAccumulatedBackoff() = runBlocking {
+        MockWebServer().use { s ->
+            val delays = mutableListOf<Long>()
+            val events = Channel<HappyClawSocketEvent>(Channel.UNLIMITED)
+            var now = 0L
+            lateinit var client: HappyClawWebSocketClient
+            var attempts = 0
+            s.dispatcher =
+                object : okhttp3.mockwebserver.Dispatcher() {
+                    override fun dispatch(
+                        request: okhttp3.mockwebserver.RecordedRequest
+                    ): MockResponse {
+                        attempts++
+                        return when (attempts) {
+                            1, 2, 4 -> MockResponse().setResponseCode(503)
+                            3 -> {
+                                // Redial arrives while the 3rd handshake is in flight (not during sleep).
+                                now += 1000L
+                                client.redialNow()
+                                MockResponse().setResponseCode(503)
+                            }
+                            else -> upgrade()
+                        }
+                    }
+                }
+            s.start()
+            client =
+                HappyClawWebSocketClient(
+                    s.url("/").toString(),
+                    "t",
+                    sleep = { ms -> delays.add(ms) },
+                    clock = { now },
+                )
+            client.use { c ->
+                val job = launch { c.events().collect { events.send(it) } }
+                withTimeout(5000) {
+                    while (events.receive() != HappyClawSocketEvent.Connected) Unit
+                }
+                // Attempts 1 & 2 sleep 1s & 2s; attempt 3 skips sleep and resets backoff to 1s;
+                // attempt 4 sleeps 1s (not 4s) before attempt 5 connects.
+                assertEquals(listOf(1000L, 2000L, 1000L), delays)
+                c.disconnect()
+                job.join()
+            }
+        }
+    }
+
+    @Test
+    fun redialDuringShortSuccessfulHandshakeStillResetsBackoff() = runBlocking {
+        MockWebServer().use { s ->
+            val delays = mutableListOf<Long>()
+            val events = Channel<HappyClawSocketEvent>(Channel.UNLIMITED)
+            var now = 0L
+            lateinit var client: HappyClawWebSocketClient
+            var attempts = 0
+            s.dispatcher =
+                object : okhttp3.mockwebserver.Dispatcher() {
+                    override fun dispatch(
+                        request: okhttp3.mockwebserver.RecordedRequest
+                    ): MockResponse {
+                        attempts++
+                        return when (attempts) {
+                            1, 2 -> MockResponse().setResponseCode(503)
+                            3 -> {
+                                // Redial arrives during a handshake that succeeds but immediately closes without frames.
+                                now += 1000L
+                                client.redialNow()
+                                upgrade { it.close(1000, "short") }
+                            }
+                            else -> upgrade()
+                        }
+                    }
+                }
+            s.start()
+            client =
+                HappyClawWebSocketClient(
+                    s.url("/").toString(),
+                    "t",
+                    sleep = { ms -> delays.add(ms) },
+                    clock = { now },
+                )
+            client.use { c ->
+                val job = launch { c.events().collect { events.send(it) } }
+                withTimeout(5000) {
+                    var connectedCount = 0
+                    while (connectedCount < 2) {
+                        if (events.receive() == HappyClawSocketEvent.Connected) connectedCount++
+                    }
+                }
+                // Backoff reset through Frame.Open so the drop after attempt 3 sleeps 1s (not 4s).
+                assertEquals(listOf(1000L, 2000L, 1000L), delays)
+                c.disconnect()
+                job.join()
+            }
+        }
+    }
+
+    @Test
     fun replacingCollectionClosesPreviousSocket() = runBlocking {
         MockWebServer().use { s ->
             s.start()

@@ -142,8 +142,10 @@ private fun SettingSwitch(title: String, selected: Boolean, change: (Boolean) ->
 }
 
 @Composable
-internal fun AccountScreen(state: AppState, logout: () -> Unit, scan: () -> Unit, back: () -> Unit) {
+internal fun AccountScreen(state: AppState, logout: () -> Unit, scan: () -> Unit, back: () -> Unit, canScanQr: Boolean = true, pastePairing: (String) -> Unit = {}) {
     var confirmLogout by remember { mutableStateOf(false) }
+    var showPastePair by remember { mutableStateOf(false) }
+    var pairLinkDraft by remember { mutableStateOf("") }
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) {
         ActionIcon(Icons.Rounded.ArrowBack, stringResource(R.string.back), onClick = back)
         Text(stringResource(R.string.settings), style = MaterialTheme.typography.titleLarge)
@@ -152,11 +154,19 @@ internal fun AccountScreen(state: AppState, logout: () -> Unit, scan: () -> Unit
         AccountRow(R.string.server_url, state.serverURL.ifEmpty { stringResource(R.string.not_set) })
         AccountRow(R.string.connection_mode, stringResource(if (state.isDemo) R.string.demo_mode else R.string.real_server))
         if (!state.isDemo) AccountRow(R.string.websocket, stringResource(if (state.wsConnected) R.string.connected else R.string.reconnecting))
-        OutlinedButton(onClick = scan) { Text(stringResource(R.string.scan_pair)) }
+        if (canScanQr) OutlinedButton(onClick = scan) { Text(stringResource(R.string.scan_pair)) }
+        if (!canScanQr || BuildConfig.JITUO || state.banner?.resource == R.string.scanner_failed) OutlinedButton(onClick = { pairLinkDraft = ""; showPastePair = true }) { Text(stringResource(R.string.paste_pair_link)) }
         state.platform.serverVersion?.display?.takeIf { it.isNotBlank() }?.let { AccountRow(R.string.server_version, it) }
-        AccountRow(R.string.version, stringResource(R.string.app_version))
+        AccountRow(R.string.version, BuildConfig.VERSION_NAME)
         Button(onClick = { confirmLogout = true }) { Text(stringResource(if (state.isDemo) R.string.exit_demo else R.string.logout)) }
     }
+    if (showPastePair) AppAlertDialog(
+        onDismissRequest = { showPastePair = false },
+        title = { Text(stringResource(R.string.paste_pair_link)) },
+        text = { OutlinedTextField(pairLinkDraft, { pairLinkDraft = it }, Modifier.fillMaxWidth(), label = { Text(stringResource(R.string.paste_pair_hint)) }, singleLine = true) },
+        confirmButton = { TextButton(onClick = { showPastePair = false; pastePairing(pairLinkDraft.trim()) }, enabled = pairLinkDraft.isNotBlank()) { Text(stringResource(R.string.paste_pair_confirm)) } },
+        dismissButton = { TextButton(onClick = { showPastePair = false }) { Text(stringResource(R.string.cancel)) } },
+    )
     if (confirmLogout) AppAlertDialog(onDismissRequest = { confirmLogout = false },
         title = { Text(stringResource(if (state.isDemo) R.string.exit_demo_title else R.string.logout_title)) },
         text = { Text(stringResource(if (state.isDemo) R.string.exit_demo_message else R.string.logout_message)) },

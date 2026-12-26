@@ -33,6 +33,26 @@ class WorkflowStoreTest {
     private fun AppStore.delta(type: String, text: String? = null, k: String = key) = event(HappyClawSocketEvent.StreamEvent(k, StreamEventPayload(type, text = text)))
     @After fun close() { stores.forEach { it.close() } }
 
+    @Test fun dictationAppendsToCurrentDraftWithoutSubmitting() = runTest {
+        val s = live()
+        s.workflows.draft("第一句")
+        val before = s.chat()
+        assertTrue(s.workflows.appendDictation(key, s.workflows.generation, "  第二句  "))
+        advanceUntilIdle()
+        assertEquals(before.copy(draft = "第一句 第二句"), s.chat())
+    }
+
+    @Test fun dictationRejectsBlankStaleOrMisdirectedResults() = runTest {
+        val s = live()
+        val generation = s.workflows.generation
+        val before = s.chat()
+        assertFalse(s.workflows.appendDictation(key, generation, "   "))
+        assertFalse(s.workflows.appendDictation("$ws#agent:s2", generation, "别的会话"))
+        s.workflows.reset()
+        assertFalse(s.workflows.appendDictation(key, generation, "旧账号"))
+        assertEquals(before, s.chat())
+    }
+
     @Test fun onlySuccessfulLatestPageMarksCachedTimelineFresh() = runTest {
         var state = AppState(workflow = WorkflowState(chats = mapOf(key to ChatSessionState(
             messages = listOf(msg("cached", 5)), hasMore = true))))

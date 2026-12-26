@@ -36,12 +36,17 @@ interface AppSocket : Closeable {
 
 class ApiAppSocket(private val socket: HappyClawWebSocketClient) : AppSocket {
     override val events = socket.events()
-    override fun reconnect() = socket.forceReconnect()
+    override fun reconnect() {
+        socket.redialNow()
+        socket.forceReconnect()
+    }
     override fun close() = socket.close()
 }
 
 interface NetworkMonitor {
     val available: Flow<Boolean>
+    /** Emits when the active default network switches (e.g., car hotspot <-> 5G handoff). */
+    val changes: Flow<Unit> get() = kotlinx.coroutines.flow.emptyFlow()
 }
 
 /** TODO: Implement on-device/remote dictation through this provider; keep the mic hidden until then. */

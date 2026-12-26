@@ -35,36 +35,47 @@ internal val LocalChatAppearance = staticCompositionLocalOf { AppearancePreferen
 internal fun ChatMarkdown(content: String) {
     val tokens = LocalHappyClawTokens.current
     val preferences = LocalChatAppearance.current
-    val codeStyle = MaterialTheme.typography.bodyMedium.copy(fontFamily = FontFamily.Monospace, fontSize = preferences.codeFontSize.sp)
+    val baseBody = MaterialTheme.typography.bodyLarge
+    val baseCode = MaterialTheme.typography.bodyMedium
+    val isAssistant = LocalAssistantReading.current
+    val codeStyle = remember(baseCode, preferences.codeFontSize) {
+        baseCode.copy(fontFamily = FontFamily.Monospace, fontSize = preferences.codeFontSize.sp)
+    }
+    val bodyStyle = remember(baseBody, isAssistant, preferences.useAnthropicSerif) {
+        baseBody.copy(
+            fontFamily = if (isAssistant && preferences.useAnthropicSerif) FontFamily.Serif else baseBody.fontFamily,
+            lineHeight = baseBody.fontSize * 1.65f,
+        )
+    }
     val clipboard = LocalClipboardManager.current
-    val renderCode: @Composable (String, String?) -> Unit = { code, language ->
-        var copied by remember(code) { mutableStateOf(false) }
-        LaunchedEffect(copied) { if (copied) { kotlinx.coroutines.delay(1800); copied = false } }
-        Column(Modifier.fillMaxWidth().background(tokens.codeBackground, MaterialTheme.shapes.small)) {
-            Row(Modifier.fillMaxWidth().padding(start = 12.dp, end = 4.dp), verticalAlignment = Alignment.CenterVertically) {
-                MetaChip(language?.takeIf { it.isNotBlank() } ?: "code")
-                Spacer(Modifier.weight(1f))
-                ActionIcon(if (copied) Icons.Rounded.Check else Icons.Rounded.ContentCopy, stringResource(if (copied) R.string.code_copied else R.string.copy_code)) { clipboard.setText(AnnotatedString(code)); copied = true }
-            }
-            val scroll = if (preferences.wrapsCodeLines) Modifier else Modifier.horizontalScroll(rememberScrollState())
-            Box(Modifier.fillMaxWidth().padding(12.dp)) {
-                Text(code, modifier = scroll.fillMaxWidth(), style = codeStyle, softWrap = preferences.wrapsCodeLines)
+    val components = remember(tokens.codeBackground, preferences.wrapsCodeLines, codeStyle, clipboard) {
+        val renderCode: @Composable (String, String?) -> Unit = { code, language ->
+            var copied by remember(code) { mutableStateOf(false) }
+            LaunchedEffect(copied) { if (copied) { kotlinx.coroutines.delay(1800); copied = false } }
+            Column(Modifier.fillMaxWidth().background(tokens.codeBackground, MaterialTheme.shapes.small)) {
+                Row(Modifier.fillMaxWidth().padding(start = 12.dp, end = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+                    MetaChip(language?.takeIf { it.isNotBlank() } ?: "code")
+                    Spacer(Modifier.weight(1f))
+                    ActionIcon(if (copied) Icons.Rounded.Check else Icons.Rounded.ContentCopy, stringResource(if (copied) R.string.code_copied else R.string.copy_code)) { clipboard.setText(AnnotatedString(code)); copied = true }
+                }
+                val scroll = if (preferences.wrapsCodeLines) Modifier else Modifier.horizontalScroll(rememberScrollState())
+                Box(Modifier.fillMaxWidth().padding(12.dp)) {
+                    Text(code, modifier = scroll.fillMaxWidth(), style = codeStyle, softWrap = preferences.wrapsCodeLines)
+                }
             }
         }
+        markdownComponents(
+            paragraph = { model -> MarkdownParagraphImages(model.content, model.node) },
+            image = { model -> MarkdownImageNode(model.content, model.node) },
+            codeBlock = { MarkdownCodeBlock(it.content, it.node, renderCode) },
+            codeFence = { MarkdownCodeFence(it.content, it.node, renderCode) },
+        )
     }
-    val bodyStyle = MaterialTheme.typography.bodyLarge.copy(
-        fontFamily = if (LocalAssistantReading.current && preferences.useAnthropicSerif) FontFamily.Serif else MaterialTheme.typography.bodyLarge.fontFamily,
-        lineHeight = MaterialTheme.typography.bodyLarge.fontSize * 1.65f)
     MarkdownMediaHost {
         Markdown(remember(content) { io.happyclaw.kit.cjkFriendlyMarkdown(content) }, modifier = Modifier.fillMaxWidth(),
             colors = markdownColor(text = tokens.textPrimary, codeBackground = tokens.codeBackground, linkText = tokens.accent),
             typography = markdownTypography(text = bodyStyle, code = codeStyle),
-            components = markdownComponents(
-                paragraph = { model -> MarkdownParagraphImages(model.content, model.node) },
-                image = { model -> MarkdownImageNode(model.content, model.node) },
-                codeBlock = { MarkdownCodeBlock(it.content, it.node, renderCode) },
-                codeFence = { MarkdownCodeFence(it.content, it.node, renderCode) },
-            ))
+            components = components)
     }
 }
 

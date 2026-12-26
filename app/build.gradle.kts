@@ -6,21 +6,38 @@ plugins {
     alias(libs.plugins.kotlin.serialization)
 }
 
+// Opt in with -Pjituo=true; keep the phone launcher and controls unchanged.
+val jituo = providers.gradleProperty("jituo").orNull == "true"
+
 android {
     namespace = "io.happyclaw.android"
     compileSdk = 35
     defaultConfig {
         applicationId = "io.happyclaw.android"
         targetSdk = 35
-        versionCode = 1
-        versionName = "0.1.0"
+        versionCode = if (jituo) 2 else 1
+        versionName = if (jituo) "0.1.1-jituo" else "0.1.0"
+        manifestPlaceholders["launcherLabel"] = if (jituo) "@string/car_app_name" else "@string/app_name"
+        buildConfigField("boolean", "JITUO", jituo.toString())
         minSdk = 28
+    }
+    buildTypes {
+        release {
+            proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
+        }
     }
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
     }
-    buildFeatures { compose = true }
+    buildFeatures {
+        compose = true
+        buildConfig = true
+    }
+}
+
+composeCompiler {
+    stabilityConfigurationFiles.add(project.layout.projectDirectory.file("compose_stability.conf"))
 }
 
 kotlin { jvmToolchain(17) }

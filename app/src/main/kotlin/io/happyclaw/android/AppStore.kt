@@ -74,6 +74,7 @@ class AppStore(
     private var socket: AppSocket? = null
     private var activeCredentials: ServerCredentials? = null
     private var retryJob: Job? = null
+    private var wasSuspended = false
     private val refreshJobs = mutableMapOf<AppTab, Job>()
 
     private var vault: VaultStore? = null
@@ -91,15 +92,26 @@ class AppStore(
         unauthorized = { expire(R.string.login_expired) }, clock = streamClock, refreshWorkspaces = { refresh(AppTab.workspaces) })
 
     init {
-        networkMonitor?.let { monitor -> scope.launch {
-            monitor.available.distinctUntilChanged().collect { available ->
-                if (available && state.value.offline && activeCredentials != null) retrySavedSession()
-                else if (available && state.value.connection == ConnectionState.connected && !state.value.isDemo) {
-                    socket?.reconnect()
-                    workflows.loadSession()
+        networkMonitor?.let { monitor ->
+            scope.launch {
+                monitor.available.distinctUntilChanged().collect { available ->
+                    if (available && state.value.offline && activeCredentials != null) retrySavedSession()
+                    else if (available && state.value.connection == ConnectionState.connected && !state.value.isDemo) {
+                        socket?.reconnect()
+                        workflows.loadSession()
+                    }
                 }
             }
-        } }
+            scope.launch {
+                monitor.changes.collect {
+                    if (state.value.offline && activeCredentials != null) retrySavedSession()
+                    else if (state.value.connection == ConnectionState.connected && !state.value.isDemo) {
+                        socket?.reconnect()
+                        workflows.loadSession()
+                    }
+                }
+            }
+        }
 
         scope.launch {
             try {
@@ -129,6 +141,7 @@ class AppStore(
         socket = null
         refreshJobs.clear()
         retryJob = null
+        wasSuspended = false
         platforms.reset()
         workflows.reset()
         val old = service
@@ -311,6 +324,26 @@ class AppStore(
 
     fun reconnect() {
         if (!state.value.isDemo && !state.value.wsConnected) socket?.reconnect()
+    }
+
+    fun onBackground() {
+        if (state.value.connection == ConnectionState.connected && !state.value.isDemo) {
+            wasSuspended = true
+        }
+    }
+
+    /** Returning from background suspension (mirrors Apple's HCReconnectPlan): cycle half-open sockets or retry offline. */
+    fun onForeground() {
+        if (!wasSuspended) return
+        wasSuspended = false
+        val current = state.value
+        if (current.isDemo || current.connection != ConnectionState.connected) return
+        if (current.offline && activeCredentials != null) {
+            retrySavedSession()
+        } else {
+            socket?.reconnect()
+            if (!current.wsConnected) workflows.loadSession()
+        }
     }
 
     fun refresh(tab: AppTab = state.value.selectedTab, userInitiated: Boolean = false): Job? {

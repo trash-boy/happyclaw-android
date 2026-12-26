@@ -26,18 +26,21 @@ import io.happyclaw.domain.AppearancePreferences
 internal fun AppMessage.text(): String = if (detail == null) stringResource(resource) else stringResource(resource, detail)
 
 @Composable
-internal fun ServerLoginScreen(model: AppViewModel, state: AppState, appearance: AppearancePreferences, scan: () -> Unit, openAppearance: () -> Unit) {
-    LoginContent(state, scan, openAppearance, model::signIn, model::verify, model::cancelTwoFactor, model::enterDemo)
+internal fun ServerLoginScreen(model: AppViewModel, state: AppState, appearance: AppearancePreferences, scan: () -> Unit, openAppearance: () -> Unit, canScanQr: Boolean = true) {
+    LoginContent(state, scan, openAppearance, model::signIn, model::verify, model::cancelTwoFactor, model::enterDemo, canScanQr, model::incomingURL)
 }
 
 @Composable
 internal fun LoginContent(state: AppState, scan: () -> Unit, openAppearance: () -> Unit,
-    signIn: (String, String, String) -> Unit, verify: (String) -> Unit, cancelTwoFactor: () -> Unit, enterDemo: () -> Unit) {
+    signIn: (String, String, String) -> Unit, verify: (String) -> Unit, cancelTwoFactor: () -> Unit, enterDemo: () -> Unit,
+    canScanQr: Boolean = true, pastePairing: (String) -> Unit = {}) {
     var server by rememberSaveable { mutableStateOf(state.serverURL) }
     var username by rememberSaveable { mutableStateOf("") }
     // Secrets intentionally stay out of saved instance state and disk snapshots.
     var password by remember { mutableStateOf("") }
     var code by remember { mutableStateOf("") }
+    var showPastePair by remember { mutableStateOf(false) }
+    var pairLinkDraft by remember { mutableStateOf("") }
     LaunchedEffect(state.connection) { if (state.connection == ConnectionState.connected) password = "" }
     val busy = state.restoring || state.connection == ConnectionState.authenticating
     val usernameFocus = remember { FocusRequester() }
@@ -49,16 +52,16 @@ internal fun LoginContent(state: AppState, scan: () -> Unit, openAppearance: () 
     }
     LaunchedEffect(state.serverURL) { if (server.isBlank()) server = state.serverURL }
     var passwordVisible by remember { mutableStateOf(false) }
-    Box(Modifier.fillMaxSize().imePadding()) {
+    Box(Modifier.fillMaxSize()) {
         Box(Modifier.align(Alignment.TopEnd).padding(12.dp)) {
             ActionIcon(Icons.Rounded.Palette, stringResource(R.string.appearance), onClick = openAppearance)
         }
-        Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = 24.dp, vertical = 64.dp),
+        Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = 24.dp, vertical = if (BuildConfig.JITUO) 32.dp else 64.dp),
             horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.Center) {
         PaperCard(Modifier.widthIn(max = 440.dp).fillMaxWidth()) {
             Column(Modifier.fillMaxWidth().padding(vertical = 8.dp), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 BrandMark(Modifier.size(64.dp))
-                Text(stringResource(R.string.app_name), style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold)
+                Text(stringResource(if (BuildConfig.JITUO) R.string.car_app_name else R.string.app_name), style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold)
                 Text(stringResource(R.string.tagline), style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
             if (state.mfaChallenge == null) {
@@ -75,10 +78,17 @@ internal fun LoginContent(state: AppState, scan: () -> Unit, openAppearance: () 
                     trailingIcon = { ActionIcon(if (passwordVisible) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility, stringResource(if (passwordVisible) R.string.hide_password else R.string.show_password)) { passwordVisible = !passwordVisible } },
                     visualTransformation = if (passwordVisible) VisualTransformation.None else PasswordVisualTransformation(), keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, imeAction = ImeAction.Done),
                     keyboardActions = KeyboardActions(onDone = { submit() }))
-                Button(onClick = submit, Modifier.fillMaxWidth().height(48.dp), enabled = canSignIn) { Text(stringResource(R.string.login)) }
-                if (io.happyclaw.kit.ServerCapability.pairing !in state.workflow.unsupported ||
-                    runCatching { io.happyclaw.kit.ServerUrl.normalize(server) }.getOrNull() != state.serverURL) {
+                Button(onClick = submit, Modifier.fillMaxWidth().height(if (BuildConfig.JITUO) 54.dp else 48.dp), enabled = canSignIn) { Text(stringResource(R.string.login)) }
+                val pairingAvailable = io.happyclaw.kit.ServerCapability.pairing !in state.workflow.unsupported ||
+                    runCatching { io.happyclaw.kit.ServerUrl.normalize(server) }.getOrNull() != state.serverURL
+                if (pairingAvailable && canScanQr) {
                     OutlinedButton(onClick = scan, Modifier.fillMaxWidth(), enabled = !busy) { Icon(Icons.Rounded.QrCodeScanner, null, Modifier.size(18.dp)); Spacer(Modifier.width(8.dp)); Text(stringResource(R.string.scan_pair)) }
+                }
+                val showPasteFallback = !canScanQr || BuildConfig.JITUO || state.banner?.resource == R.string.scanner_failed
+                if (pairingAvailable && showPasteFallback) {
+                    OutlinedButton(onClick = { pairLinkDraft = ""; showPastePair = true }, Modifier.fillMaxWidth().height(if (BuildConfig.JITUO) 52.dp else 44.dp), enabled = !busy) {
+                        Icon(Icons.Rounded.ContentPaste, null, Modifier.size(18.dp)); Spacer(Modifier.width(8.dp)); Text(stringResource(R.string.paste_pair_link))
+                    }
                 }
             } else {
                 Text(stringResource(R.string.two_factor), style = MaterialTheme.typography.titleLarge)
@@ -86,7 +96,7 @@ internal fun LoginContent(state: AppState, scan: () -> Unit, openAppearance: () 
                 OutlinedTextField(code, { code = it }, Modifier.fillMaxWidth(), enabled = !busy,
                     label = { Text(stringResource(R.string.two_factor_code)) }, singleLine = true,
                     keyboardOptions = KeyboardOptions(autoCorrectEnabled = false), visualTransformation = PasswordVisualTransformation())
-                Button(onClick = { verify(code); code = "" }, Modifier.fillMaxWidth(), enabled = !busy && code.isNotBlank()) { Text(stringResource(R.string.verify)) }
+                Button(onClick = { verify(code); code = "" }, Modifier.fillMaxWidth().height(if (BuildConfig.JITUO) 54.dp else 48.dp), enabled = !busy && code.isNotBlank()) { Text(stringResource(R.string.verify)) }
                 TextButton(onClick = cancelTwoFactor, enabled = !busy) { Text(stringResource(R.string.back_to_login)) }
             }
             if (busy) {
@@ -97,5 +107,28 @@ internal fun LoginContent(state: AppState, scan: () -> Unit, openAppearance: () 
             TextButton(onClick = enterDemo, Modifier.fillMaxWidth()) { Text(stringResource(R.string.demo)) }
         }
         }
+    }
+    if (showPastePair) {
+        AppAlertDialog(
+            onDismissRequest = { showPastePair = false },
+            title = { Text(stringResource(R.string.paste_pair_link)) },
+            text = {
+                OutlinedTextField(
+                    value = pairLinkDraft,
+                    onValueChange = { pairLinkDraft = it },
+                    modifier = Modifier.fillMaxWidth(),
+                    label = { Text(stringResource(R.string.paste_pair_hint)) },
+                    singleLine = true,
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri, autoCorrectEnabled = false),
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = { showPastePair = false; pastePairing(pairLinkDraft.trim()) },
+                    enabled = pairLinkDraft.isNotBlank(),
+                ) { Text(stringResource(R.string.paste_pair_confirm)) }
+            },
+            dismissButton = { TextButton(onClick = { showPastePair = false }) { Text(stringResource(R.string.cancel)) } },
+        )
     }
 }
