@@ -8,6 +8,34 @@ plugins {
 
 // Opt in with -Pjituo=true; keep the phone launcher and controls unchanged.
 val jituo = providers.gradleProperty("jituo").orNull == "true"
+val jituoUpdateUrl = if (jituo) providers.gradleProperty("jituoUpdateUrl").orNull?.trim().orEmpty() else ""
+val jituoVersionCode = if (jituo) {
+    providers.gradleProperty("jituoVersionCode").orNull?.trim()
+        ?.takeIf { it.isNotEmpty() }
+        ?.let { raw ->
+            raw.toIntOrNull()?.takeIf { it > 0 }
+                ?: throw GradleException("Invalid -PjituoVersionCode='$raw': must be a positive integer")
+        }
+} else {
+    null
+}
+val jituoVersionName = if (jituo) {
+    providers.gradleProperty("jituoVersionName").orNull?.trim()?.takeIf { it.isNotEmpty() }
+} else {
+    null
+}
+
+fun escapeBuildConfigString(value: String): String = buildString(value.length) {
+    for (ch in value) {
+        when (ch) {
+            '\\' -> append("\\\\")
+            '"' -> append("\\\"")
+            '\n' -> append("\\n")
+            '\r' -> append("\\r")
+            else -> append(ch)
+        }
+    }
+}
 
 android {
     namespace = "io.happyclaw.android"
@@ -15,11 +43,20 @@ android {
     defaultConfig {
         applicationId = "io.happyclaw.android"
         targetSdk = 35
-        versionCode = if (jituo) 2 else 1
-        versionName = if (jituo) "0.1.1-jituo" else "0.1.0"
+        versionCode = if (jituo) (jituoVersionCode ?: 2) else 1
+        versionName = if (jituo) (jituoVersionName ?: "0.1.1-jituo") else "0.1.0"
         manifestPlaceholders["launcherLabel"] = if (jituo) "@string/car_app_name" else "@string/app_name"
         buildConfigField("boolean", "JITUO", jituo.toString())
+        buildConfigField("String", "JITUO_UPDATE_URL", "\"${escapeBuildConfigString(jituoUpdateUrl)}\"")
         minSdk = 28
+    }
+    if (jituo) {
+        sourceSets {
+            getByName("debug").manifest.srcFile("src/jituo/AndroidManifest.xml")
+            getByName("release").manifest.srcFile("src/jituo/AndroidManifest.xml")
+            getByName("debug").res.srcDir("src/jituo/res")
+            getByName("release").res.srcDir("src/jituo/res")
+        }
     }
     buildTypes {
         release {

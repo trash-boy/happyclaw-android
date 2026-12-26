@@ -42,6 +42,10 @@ class AppContainer(context: Context) {
         snapshots = DiskStateSnapshotStore(File(context.cacheDir, "state-v1")),
         networkMonitor = AndroidNetworkMonitor(context.applicationContext),
         socketFactory = { ApiAppSocket(HappyClawWebSocketClient(it.serverURL, it.sessionToken, client = http)) })
+    internal val jituoUpdater = JituoUpdateStore(
+        client = JituoUpdateClient(http, context.applicationContext.cacheDir),
+        installer = AndroidJituoPlatformInstaller(context.applicationContext),
+    )
 }
 
 class HappyClawApplication : Application() {

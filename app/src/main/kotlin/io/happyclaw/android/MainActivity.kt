@@ -2,13 +2,16 @@ package io.happyclaw.android
 
 import android.content.Context
 import android.content.Intent
+import android.net.Uri
 import android.os.Bundle
 import android.provider.Settings
 import android.view.WindowManager
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.SystemBarStyle
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.*
 import androidx.compose.material3.*
 import androidx.compose.material.icons.Icons
@@ -31,6 +34,8 @@ import com.google.mlkit.vision.codescanner.GmsBarcodeScanning
 import io.happyclaw.design.HappyClawTheme
 import io.happyclaw.design.LocalHappyClawTokens
 import io.happyclaw.domain.*
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
 
 /** Google Code Scanner requires enabled GMS and a camera; domestic car head-units (e.g., Zeekr Jituo) lack GMS. */
 internal fun Context.canUseGmsBarcodeScanner(): Boolean {
@@ -43,12 +48,19 @@ internal fun Context.canUseGmsBarcodeScanner(): Boolean {
     }.getOrDefault(false)
 }
 
-class AppViewModel(private val store: AppStore) : ViewModel() {
+class AppViewModel internal constructor(
+    private val store: AppStore,
+    private val jituoUpdater: JituoUpdateStore?,
+) : ViewModel() {
+    constructor(store: AppStore) : this(store, null)
+
     fun vaultStore() = store.vaultStore()
     val platforms = store.platforms
     val workflows = store.workflows
     val state = store.state
     val appearance = store.appearance
+    internal val jituoUpdate: StateFlow<JituoUpdateUiState> =
+        jituoUpdater?.state ?: MutableStateFlow(JituoUpdateUiState())
     fun signIn(server: String, username: String, password: String) { store.signIn(server, username, password) }
     fun verify(code: String) { store.submitTwoFactor(code) }
     fun cancelTwoFactor() = store.cancelTwoFactor()
@@ -64,11 +76,14 @@ class AppViewModel(private val store: AppStore) : ViewModel() {
     fun dismissPairing() = store.dismissPairing()
     fun scannerFailed() = store.showScannerError()
     fun dismissBanner() = store.dismissBanner()
+    internal fun checkJituoUpdate() { jituoUpdater?.checkManually() }
     // TODO: Implement Android Credential Manager passkeys through kit.PasskeyProvider.
 }
 
 class MainActivity : ComponentActivity() {
-    private val store get() = (application as HappyClawApplication).container.appStore
+    private val container get() = (application as HappyClawApplication).container
+    private val store get() = container.appStore
+    private val jituoUpdater get() = container.jituoUpdater
 
     override fun onStart() {
         super.onStart()
@@ -84,6 +99,7 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
         if (savedInstanceState == null) intent.dataString?.let(store::handleIncomingURL)
+        jituoUpdater.checkOnStartup()
         val reduceMotion = runCatching {
             Settings.Global.getFloat(contentResolver, Settings.Global.ANIMATOR_DURATION_SCALE, 1f) == 0f
         }.getOrDefault(false)
@@ -92,11 +108,12 @@ class MainActivity : ComponentActivity() {
                 override fun <T : ViewModel> create(modelClass: Class<T>): T {
                     require(modelClass.isAssignableFrom(AppViewModel::class.java))
                     @Suppress("UNCHECKED_CAST")
-                    return AppViewModel(store) as T
+                    return AppViewModel(store, jituoUpdater) as T
                 }
             })
             val state by model.state.collectAsStateWithLifecycle()
             val appearance by model.appearance.collectAsStateWithLifecycle()
+            val jituoUpdateState by model.jituoUpdate.collectAsStateWithLifecycle()
             val safeUriHandler = remember {
                 SafeUriHandler(this) { link ->
                     if (link.startsWith("happyclaw://pair", ignoreCase = true)) {
@@ -166,6 +183,55 @@ class MainActivity : ComponentActivity() {
                                 text = { Text(androidx.compose.ui.res.stringResource(R.string.pair_message, link.serverURL)) },
                                 confirmButton = { TextButton(onClick = model::confirmPairing) { Text(androidx.compose.ui.res.stringResource(R.string.pair_confirm)) } },
                                 dismissButton = { TextButton(onClick = model::dismissPairing) { Text(androidx.compose.ui.res.stringResource(R.string.cancel)) } })
+                        }
+                        if (jituoUpdateState.enabled) {
+                            val lifecycleOwner = androidx.lifecycle.compose.LocalLifecycleOwner.current
+                            DisposableEffect(lifecycleOwner) {
+                                val observer = androidx.lifecycle.LifecycleEventObserver { _, event ->
+                                    when (event) {
+                                        androidx.lifecycle.Lifecycle.Event.ON_RESUME -> jituoUpdater.setForegroundActive(true)
+                                        androidx.lifecycle.Lifecycle.Event.ON_PAUSE -> jituoUpdater.setForegroundActive(false)
+                                        else -> Unit
+                                    }
+                                }
+                                jituoUpdater.setForegroundActive(
+                                    lifecycleOwner.lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.RESUMED),
+                                )
+                                lifecycleOwner.lifecycle.addObserver(observer)
+                                onDispose {
+                                    lifecycleOwner.lifecycle.removeObserver(observer)
+                                    jituoUpdater.setForegroundActive(false)
+                                }
+                            }
+                            val installPermissionLauncher = rememberLauncherForActivityResult(
+                                ActivityResultContracts.StartActivityForResult(),
+                            ) {
+                                val granted = runCatching { packageManager.canRequestPackageInstalls() }.getOrDefault(false)
+                                jituoUpdater.onInstallPermissionResult(granted)
+                            }
+                            val awaiting = jituoUpdateState.phase as? JituoUpdatePhase.AwaitingInstallPermission
+                            var lastHandledPermissionRequest by remember { mutableLongStateOf(0L) }
+                            LaunchedEffect(awaiting?.requestId) {
+                                if (awaiting != null && awaiting.requestId != lastHandledPermissionRequest) {
+                                    lastHandledPermissionRequest = awaiting.requestId
+                                    val intent = Intent(
+                                        Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                                        Uri.parse("package:$packageName"),
+                                    )
+                                    try {
+                                        installPermissionLauncher.launch(intent)
+                                    } catch (_: Throwable) {
+                                        jituoUpdater.onInstallPermissionResult(false)
+                                    }
+                                }
+                            }
+                            JituoUpdateDialog(
+                                phase = jituoUpdateState.phase,
+                                onUpdate = { jituoUpdater.startUpdate() },
+                                onCancelDownload = { jituoUpdater.cancelDownload() },
+                                onRetryInstall = { jituoUpdater.retryInstall() },
+                                onDismiss = { jituoUpdater.dismissDialog() },
+                            )
                         }
                     }
                 }

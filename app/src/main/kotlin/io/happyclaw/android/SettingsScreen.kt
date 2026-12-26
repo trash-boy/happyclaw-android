@@ -142,7 +142,16 @@ private fun SettingSwitch(title: String, selected: Boolean, change: (Boolean) ->
 }
 
 @Composable
-internal fun AccountScreen(state: AppState, logout: () -> Unit, scan: () -> Unit, back: () -> Unit, canScanQr: Boolean = true, pastePairing: (String) -> Unit = {}) {
+internal fun AccountScreen(
+    state: AppState,
+    logout: () -> Unit,
+    scan: () -> Unit,
+    back: () -> Unit,
+    canScanQr: Boolean = true,
+    pastePairing: (String) -> Unit = {},
+    updateState: JituoUpdateUiState = JituoUpdateUiState(),
+    onCheckUpdate: () -> Unit = {},
+) {
     var confirmLogout by remember { mutableStateOf(false) }
     var showPastePair by remember { mutableStateOf(false) }
     var pairLinkDraft by remember { mutableStateOf("") }
@@ -158,6 +167,9 @@ internal fun AccountScreen(state: AppState, logout: () -> Unit, scan: () -> Unit
         if (!canScanQr || BuildConfig.JITUO || state.banner?.resource == R.string.scanner_failed) OutlinedButton(onClick = { pairLinkDraft = ""; showPastePair = true }) { Text(stringResource(R.string.paste_pair_link)) }
         state.platform.serverVersion?.display?.takeIf { it.isNotBlank() }?.let { AccountRow(R.string.server_version, it) }
         AccountRow(R.string.version, BuildConfig.VERSION_NAME)
+        if (updateState.enabled) {
+            JituoUpdateSettingsSection(updateState = updateState, onCheckUpdate = onCheckUpdate)
+        }
         Button(onClick = { confirmLogout = true }) { Text(stringResource(if (state.isDemo) R.string.exit_demo else R.string.logout)) }
     }
     if (showPastePair) AppAlertDialog(

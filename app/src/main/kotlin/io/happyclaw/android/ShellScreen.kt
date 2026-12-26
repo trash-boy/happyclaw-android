@@ -18,6 +18,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.navigation.NavDestination.Companion.hierarchy
 import androidx.navigation.NavDestination
 import androidx.navigation.NavGraph.Companion.findStartDestination
@@ -110,7 +111,20 @@ internal fun MainShell(model: AppViewModel, state: AppState, appearance: Appeara
                                     }
                                 }
                                 composable("appearance") { AppearanceScreen(appearance, model::updateAppearance, { nav.popBackStack() }) }
-                                composable("settings") { LaunchedEffect(Unit) { model.platforms.version() }; AccountScreen(state, model::signOut, scan, { nav.popBackStack() }, canScanQr, model::incomingURL) }
+                                composable("settings") {
+                                    LaunchedEffect(Unit) { model.platforms.version() }
+                                    val updateState by model.jituoUpdate.collectAsStateWithLifecycle()
+                                    AccountScreen(
+                                        state = state,
+                                        logout = model::signOut,
+                                        scan = scan,
+                                        back = { nav.popBackStack() },
+                                        canScanQr = canScanQr,
+                                        pastePairing = model::incomingURL,
+                                        updateState = updateState,
+                                        onCheckUpdate = model::checkJituoUpdate,
+                                    )
+                                }
                             }
                         }
                     }
