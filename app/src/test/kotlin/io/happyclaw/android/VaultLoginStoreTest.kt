@@ -10,18 +10,24 @@ import org.junit.Test
 @OptIn(ExperimentalCoroutinesApi::class)
 class VaultLoginStoreTest {
     private val app = CredentialApp("a", "Tools", "tools", login_helper = CredentialLoginHelper())
-    private class Service(val initial: CredentialApp) : VaultService {
+    private class Service(val initial: CredentialApp, val onCancel: suspend () -> Unit = {}) : VaultService {
         val pages = Channel<CredentialLoginPage>(Channel.UNLIMITED)
         val cursors = mutableListOf<Long>()
+        val cancellations = mutableListOf<Pair<String, String>>()
+        val cancelled get() = cancellations.isNotEmpty()
+        var sessionId = "session"
         var method: String? = null
-        var starts = 0; var cancelled = false; var answered: Pair<String, String>? = null
+        var starts = 0; var answered: Pair<String, String>? = null
         override suspend fun credentialApp(id: String) = initial.copy(expires_at = "2030-01-01T00:00:00Z", entries = listOf(
             CredentialEntry("cookie", "cookie", expires_at = "2031-01-01T00:00:00Z"),
             CredentialEntry("other", "OTHER", expires_at = "2030-01-01T00:00:00Z")))
-        override suspend fun startLogin(app: String, method: String?): String { starts++; this.method = method; return "session" }
+        override suspend fun startLogin(app: String, method: String?): String { starts++; this.method = method; return sessionId }
         override suspend fun pollLogin(app: String, session: String, after: Long): CredentialLoginPage { cursors += after; return pages.receive() }
         override suspend fun answerLogin(app: String, session: String, id: String, value: String) { answered = id to value }
-        override suspend fun cancelLogin(app: String, session: String) { cancelled = true }
+        override suspend fun cancelLogin(app: String, session: String) {
+            cancellations += app to session
+            onCancel()
+        }
     }
     private val methods = listOf(CredentialLoginMethod("sms", "短信验证码"), CredentialLoginMethod("qrcode", "扫码"), CredentialLoginMethod("cookie", "粘贴 Cookie"))
     @Test fun pickerRequiresConfirmationAndSendsOnlyConfiguredIdThenRetryReturnsToPicker() = runTest {
@@ -106,6 +112,142 @@ class VaultLoginStoreTest {
         store.select(initial); runCurrent(); store.startLogin(); runCurrent(); store.confirmLoginMethod(); runCurrent()
         store.retryLogin(); runCurrent()
         assertTrue(api.cancelled); assertTrue(store.state.value.login!!.choosingMethod); assertEquals(1, api.starts)
+        store.close()
+    }
+    @Test fun offlineCancelClearsNetworkErrorAndStopsPollBackoff() = runTest {
+        val api = Service(app) { throw java.io.IOException("offline") }
+        var polls = 0
+        val offline = object : VaultService by api {
+            override suspend fun pollLogin(app: String, session: String, after: Long): CredentialLoginPage {
+                polls++
+                throw java.io.IOException("offline")
+            }
+        }
+        val store = VaultStore(offline, backgroundScope)
+        store.select(app); runCurrent(); store.startLogin(); runCurrent()
+        assertTrue(store.state.value.loginNetworkError)
+        store.cancelLogin(); runCurrent()
+        assertNull(store.state.value.login)
+        assertFalse(store.state.value.loginWorking); assertFalse(store.state.value.loginNetworkError)
+        assertNull(store.state.value.error); assertEquals(app.id, store.state.value.selected?.id)
+        advanceTimeBy(6_000); runCurrent()
+        assertEquals(1, polls); assertEquals(listOf("a" to "session"), api.cancellations)
+        store.close()
+    }
+    @Test fun delayed404CancelExitsImmediatelyAndCannotAffectNewLogin() = runTest {
+        val release = CompletableDeferred<Unit>()
+        val api = Service(app) {
+            release.await()
+            throw HappyClawApiError.ServerError(404, "Session not found")
+        }
+        val store = VaultStore(api, backgroundScope)
+        store.select(app); runCurrent(); store.startLogin(); runCurrent()
+        val cleanup = store.cancelLogin()
+        assertNull(store.state.value.login)
+        store.cancelLogin(); runCurrent()
+        assertTrue(cleanup.isActive); assertFalse(store.state.value.loginWorking)
+        assertEquals(listOf("a" to "session"), api.cancellations)
+        api.sessionId = "new"
+        store.startLogin(); runCurrent()
+        api.pages.send(CredentialLoginPage(listOf(CredentialLoginEvent("status", 1, message = "Ready")), 1))
+        runCurrent()
+        assertEquals(listOf("Ready"), store.state.value.login!!.statuses)
+        release.complete(Unit); runCurrent()
+        assertTrue(cleanup.isCompleted); assertFalse(cleanup.isCancelled)
+        assertEquals("new", store.state.value.login?.sessionId)
+        assertFalse(store.state.value.loginNetworkError); assertFalse(store.state.value.loginUnsupported)
+        store.close()
+    }
+    @Test fun backDuringAnswerCancelsWorkAndLateCompletionCannotRemoveNewPrompt() = runTest {
+        val api = Service(app) { throw HappyClawApiError.ServerError(404, "Session not found") }
+        val service = object : VaultService by api {
+            override suspend fun answerLogin(app: String, session: String, id: String, value: String) {
+                withContext(NonCancellable) { delay(1_000) }
+            }
+        }
+        val store = VaultStore(service, backgroundScope)
+        store.select(app); runCurrent(); store.startLogin(); runCurrent()
+        val prompt = CredentialLoginEvent("prompt", 1, id = "sms", kind = "code")
+        store.handle(HappyClawSocketEvent.CredentialLogin("a", "session", prompt))
+        val answer = store.answerLogin("sms", "test-code"); runCurrent()
+        assertTrue(store.state.value.loginWorking)
+        store.cancelLogin(); runCurrent()
+        assertTrue(answer.isCancelled); assertNull(store.state.value.login)
+        assertFalse(store.state.value.loginWorking); assertFalse(store.state.value.loginNetworkError)
+        assertEquals(listOf("a" to "session"), api.cancellations)
+        api.sessionId = "new"
+        store.startLogin(); runCurrent()
+        store.handle(HappyClawSocketEvent.CredentialLogin("a", "new", prompt))
+        advanceTimeBy(1_000); runCurrent()
+        assertTrue(answer.isCompleted); assertEquals(listOf(prompt), store.state.value.login!!.prompts)
+        assertFalse(store.state.value.login!!.submitted)
+        store.close()
+    }
+    @Test fun cancelSkipsRemoteForDemoAndFinishedSessions() = runTest {
+        val api = Service(app)
+        for (demo in listOf(true, false)) {
+            val store = VaultStore(api, backgroundScope, demo = demo)
+            store.select(app); runCurrent(); store.startLogin(); runCurrent()
+            assertNotNull(store.state.value.login?.sessionId)
+            if (!demo) {
+                store.handle(HappyClawSocketEvent.CredentialLogin("a", "session", CredentialLoginEvent("error", 1, code = "EXPIRED")))
+                assertTrue(store.state.value.login!!.done)
+            }
+            store.cancelLogin(); runCurrent()
+            assertNull(store.state.value.login); assertFalse(api.cancelled)
+            store.close()
+        }
+    }
+    @Test fun remoteCancellationExceptionPropagatesAfterLocalExit() = runTest {
+        val api = Service(app) { throw CancellationException("cancelled") }
+        val store = VaultStore(api, backgroundScope)
+        store.select(app); runCurrent(); store.startLogin(); runCurrent()
+        val cleanup = store.cancelLogin(); runCurrent()
+        assertTrue(cleanup.isCancelled); assertNull(store.state.value.login)
+        assertFalse(store.state.value.loginNetworkError)
+        store.close()
+    }
+    @Test fun retryAfterCancel404StartsFreshSessionAndIgnoresOldEvents() = runTest {
+        val api = Service(app) { throw HappyClawApiError.ServerError(404, "Session not found") }
+        val store = VaultStore(api, backgroundScope)
+        store.select(app); runCurrent(); store.startLogin(); runCurrent()
+        val prompt = CredentialLoginEvent("prompt", 1, id = "sms", kind = "code")
+        store.handle(HappyClawSocketEvent.CredentialLogin("a", "session", prompt))
+        store.answerLogin("sms", "test-code"); runCurrent()
+        api.sessionId = "new"
+        store.retryLogin(); runCurrent()
+        assertEquals(listOf("a" to "session"), api.cancellations); assertEquals(2, api.starts)
+        assertEquals(VaultLoginState("a", "new"), store.state.value.login)
+        assertFalse(store.state.value.loginNetworkError); assertFalse(store.state.value.loginWorking)
+        assertEquals(listOf(0L, 0L), api.cursors)
+        store.handle(HappyClawSocketEvent.CredentialLogin("a", "session", prompt))
+        assertTrue(store.state.value.login!!.prompts.isEmpty())
+        store.handle(HappyClawSocketEvent.CredentialLogin("a", "new", CredentialLoginEvent("status", 1, message = "test-code")))
+        assertEquals(listOf("test-code"), store.state.value.login!!.statuses)
+        store.close()
+    }
+    @Test fun retryAfterCancel404KeepsMethodAndWaitsForConfirmation() = runTest {
+        val initial = app.copy(login_helper = CredentialLoginHelper(methods = methods))
+        val api = Service(initial) { throw HappyClawApiError.ServerError(404, "Session not found") }
+        val store = VaultStore(api, backgroundScope)
+        store.select(initial); runCurrent(); store.startLogin(); runCurrent()
+        store.selectLoginMethod("cookie"); store.confirmLoginMethod(); runCurrent()
+        store.retryLogin(); runCurrent()
+        assertTrue(store.state.value.login!!.choosingMethod); assertEquals("cookie", store.state.value.login!!.selectedMethod)
+        assertFalse(store.state.value.loginNetworkError); assertEquals(1, api.starts)
+        store.cancelLogin(); runCurrent()
+        assertNull(store.state.value.login); assertEquals(listOf("a" to "session"), api.cancellations)
+        store.close()
+    }
+    @Test fun retryOnOtherCancelFailureDoesNotStartACompetingSession() = runTest {
+        val api = Service(app) { throw HappyClawApiError.ServerError(500, "Failed") }
+        val store = VaultStore(api, backgroundScope)
+        store.select(app); runCurrent(); store.startLogin(); runCurrent()
+        store.retryLogin(); runCurrent()
+        assertEquals(1, api.starts); assertTrue(store.state.value.loginNetworkError)
+        assertEquals("session", store.state.value.login?.sessionId)
+        store.cancelLogin(); runCurrent()
+        assertNull(store.state.value.login); assertFalse(store.state.value.loginNetworkError)
         store.close()
     }
     @Test fun statusQrPromptAnswerResultAndDuplicatePush() = runTest {
