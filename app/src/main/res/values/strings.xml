@@ -306,6 +306,7 @@
     <string name="platform_category_capabilities">扩展能力中心</string>
     <string name="platform_category_observability">用量与运维监控</string>
     <string name="platform_category_personalization">外观与系统设置</string>
+    <string name="platform_developer_section">开发者与调试</string>
     <string name="platform_category_core">核心工作流</string>
     <string name="platform_feature_mapping">%1$s · %2$s</string>
     <string name="platform_refresh">刷新</string>
