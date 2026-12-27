@@ -349,6 +349,30 @@ class HappyClawApiClientTest {
     }
 
     @Test
+    fun evictionForcesTheNextWriteOntoAFreshConnection() = runBlocking {
+        val pool = ConnectionPool()
+        val transport = HappyClawApiClient.defaultClient.newBuilder().connectionPool(pool).build()
+        val api = client(transport = transport)
+        api.evictIdleConnections() // Empty pool on first use.
+        repeat(2) { enqueue("""{"user":$user}""") }
+        enqueue()
+        api.me()
+        api.me()
+        assertEquals(0, received().sequenceNumber)
+        assertEquals(1, received().sequenceNumber)
+        assertEquals(1, pool.idleConnectionCount())
+
+        api.evictIdleConnections()
+        assertEquals(0, pool.connectionCount())
+        api.logout()
+        val write = received()
+        assertEquals("POST", write.method)
+        assertEquals(0, write.sequenceNumber)
+        assertEquals("Bearer tok.sig", write.getHeader("Authorization"))
+        assertEquals(3, server.requestCount)
+    }
+
+    @Test
     fun ordinaryWritesNeverRetry() = runBlocking {
         val attempts = AtomicInteger()
         val transport =

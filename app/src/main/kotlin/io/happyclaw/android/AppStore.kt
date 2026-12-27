@@ -145,10 +145,29 @@ class AppStore(
 
     private fun onNetworkReady() {
         networkRevision++
-        if (state.value.offline && activeCredentials != null) retrySavedSession()
-        else if (state.value.connection == ConnectionState.connected && !state.value.isDemo) {
+        recoverConnection(networkChanged = true)
+    }
+
+    private fun recoverConnection(networkChanged: Boolean) {
+        if (state.value.connection != ConnectionState.connected || state.value.isDemo) return
+        val client = service ?: return
+        sessionScope.launch(start = CoroutineStart.UNDISPATCHED) {
+            // A socket close failure must not prevent redial or session validation.
+            optional { client.evictIdleConnections() }
+            ensureActive()
+            val current = state.value
+            if (current.offline) {
+                retrySavedSession()
+                return@launch
+            }
             socket?.reconnect()
-            workflows.loadSession()
+            if (current.refreshFailed) refresh()
+            // A workspace refresh already loads the selected session after updating its selection.
+            val refreshLoadsSession = current.refreshFailed && when (current.selectedTab) {
+                AppTab.chat, AppTab.workspaces, AppTab.platform -> true
+                AppTab.agents, AppTab.automations -> false
+            }
+            if (!refreshLoadsSession && (networkChanged || !current.wsConnected)) workflows.loadSession()
         }
     }
 
@@ -336,7 +355,7 @@ class AppStore(
     }
 
     fun reconnect() {
-        if (!state.value.isDemo && !state.value.wsConnected) socket?.reconnect()
+        if (state.value.showConnectionRecovery) socket?.reconnect()
     }
 
     fun onBackground() {
@@ -349,14 +368,7 @@ class AppStore(
     fun onForeground() {
         if (!wasSuspended) return
         wasSuspended = false
-        val current = state.value
-        if (current.isDemo || current.connection != ConnectionState.connected) return
-        if (current.offline && activeCredentials != null) {
-            retrySavedSession()
-        } else {
-            socket?.reconnect()
-            if (!current.wsConnected) workflows.loadSession()
-        }
+        recoverConnection(networkChanged = false)
     }
 
     fun refresh(tab: AppTab = state.value.selectedTab, userInitiated: Boolean = false): Job? {
@@ -366,6 +378,8 @@ class AppStore(
         val key = if (tab == AppTab.chat) AppTab.workspaces else tab
         refreshJobs[key]?.takeIf { it.isActive }?.let { job ->
             if (userInitiated) mutableState.update { it.copy(refreshingTabs = it.refreshingTabs + key) }
+            // Workspace sync may have failed after the overview started. Its own job coalesces retries.
+            if (key == AppTab.platform && state.value.refreshFailed) refresh(AppTab.workspaces)
             return job
         }
         val requestIdentity = identity
@@ -380,7 +394,8 @@ class AppStore(
             try {
                 when (key) {
                     AppTab.platform -> {
-                        val workspaces = if (userInitiated) refresh(AppTab.workspaces) else null
+                        // Overview reads have their own errors and cannot clear a failed workspace sync.
+                        val workspaces = if (userInitiated || state.value.refreshFailed) refresh(AppTab.workspaces) else null
                         try { workspaces?.join() } finally { if (!isActive) workspaces?.cancel() }
                         val overview = platforms.overview(userInitiated)
                         try { overview?.join() } finally { if (!isActive) overview?.cancel() }

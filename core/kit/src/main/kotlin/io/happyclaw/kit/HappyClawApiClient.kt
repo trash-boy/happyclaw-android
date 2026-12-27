@@ -102,6 +102,11 @@ class HappyClawApiClient(
         }
     }
 
+    /** Closing idle TLS sockets can perform I/O. Leave active requests and the response cache intact. */
+    suspend fun evictIdleConnections() = withContext(Dispatchers.IO) {
+        client.connectionPool.evictAll()
+    }
+
     override fun close() {
         scope.cancel()
         clearResponseCache()
