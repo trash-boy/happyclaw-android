@@ -4,10 +4,11 @@ package io.happyclaw.kit
 enum class ServerCapability {
     credentialSources, credentialLogin, credentials, serverVersion, sessions, sessionHydration, twoFactor, pairing, modelOptions, modelSelection, contextUsage, turnTraces, followUps,
     agentProfiles, automations, automationRuns, workItems, memory, skills,
-    mcpServers, plugins, channelAccounts, usage, monitor, billing, workItemDetails, workItemActions, memoryDetails, memoryVersions, pluginToggle, skillToggle, mcpToggle, memoryActions, automationRunActions;
+    mcpServers, plugins, channelAccounts, usage, monitor, billing, workItemDetails, workItemActions, memoryDetails, memoryVersions, pluginToggle, skillToggle, mcpToggle, memoryActions, automationRunActions, audioTranscribe;
 
     companion object {
         internal fun forRequest(method: String, path: String): ServerCapability? {
+            if (path == "/api/audio/transcribe" || path == "/api/audio/transcribe/status") return audioTranscribe
             if (path.matches(Regex("/api/credentials/apps/[^/]+/sources(?:/.*)?"))) return credentialSources
             if (path.matches(Regex("/api/credentials/apps/[^/]+/login(?:/.*)?"))) return credentialLogin
             if (path == "/api/credentials" || path.startsWith("/api/credentials/")) return credentials

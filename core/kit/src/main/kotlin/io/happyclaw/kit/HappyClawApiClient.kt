@@ -68,6 +68,7 @@ class HappyClawApiClient(
     private val etags = LinkedHashMap<String, Pair<String, Wire>>()
     private val inFlight = mutableMapOf<String, Deferred<Wire>>()
     private var cacheGeneration = 0L
+    private var authGeneration = 0L
     // Negative capability cache is client/account scoped, independent of response TTLs.
     private val unsupportedCapabilities = mutableSetOf<ServerCapability>()
 
@@ -79,8 +80,17 @@ class HappyClawApiClient(
     fun setSessionToken(value: String?) {
         synchronized(lock) {
             token = value
+            authGeneration++
             unsupportedCapabilities.clear()
             clearResponseCache()
+        }
+    }
+
+    private fun markUnsupported(capability: ServerCapability, requestAuthGeneration: Long) {
+        synchronized(lock) {
+            if (authGeneration == requestAuthGeneration) {
+                unsupportedCapabilities += capability
+            }
         }
     }
 
@@ -144,8 +154,13 @@ class HappyClawApiClient(
         headers: Map<String, String> = emptyMap(),
     ): Wire {
         val capability = ServerCapability.forRequest(method, path)
-        if (capability != null && isUnsupported(capability))
-            throw HappyClawApiError.UnsupportedEndpoint(capability)
+        val (authToken, requestAuthGeneration) =
+            synchronized(lock) {
+                if (capability != null && capability in unsupportedCapabilities) {
+                    throw HappyClawApiError.UnsupportedEndpoint(capability)
+                }
+                (if (authenticated) token else null) to authGeneration
+            }
         val url =
             baseUrl
                 .newBuilder()
@@ -157,7 +172,6 @@ class HappyClawApiClient(
                     }
                 }
                 .build()
-        val authToken = if (authenticated) token else null
         val key = "$method:$url:${authToken.orEmpty()}"
         val request =
             Request.Builder()
@@ -247,8 +261,12 @@ class HappyClawApiClient(
             // Hono's absent routes return a plain 404. A JSON resource/ACL 404
             // (e.g. "Agent not found") says nothing about route availability.
             if (result.code == 404 && capability != null && error == null) {
-                synchronized(lock) { unsupportedCapabilities += capability }
+                markUnsupported(capability, requestAuthGeneration)
                 throw HappyClawApiError.UnsupportedEndpoint(capability)
+            }
+            if (capability == ServerCapability.audioTranscribe && (result.code == 404 || result.code == 501)) {
+                markUnsupported(ServerCapability.audioTranscribe, requestAuthGeneration)
+                throw HappyClawApiError.UnsupportedEndpoint(ServerCapability.audioTranscribe)
             }
             throw HappyClawApiError.ServerError(
                 result.code,
@@ -263,12 +281,26 @@ class HappyClawApiClient(
         suspend fun once(): Wire = suspendCancellableCoroutine { continuation ->
             // Login event reads long-poll for 20 seconds on the server.
             val loginPoll = method == "GET" && request.url.encodedPath.contains("/login/") && request.url.queryParameter("after") != null
+            val audioTranscribe = method == "POST" && request.url.encodedPath.endsWith("/api/audio/transcribe")
             // A cancelled socket can postpone its address in OkHttp's route database.
             // Idempotent polls may try alternate addresses when reconnecting.
-            val pollClient = if (loginPoll) client.newBuilder().readTimeout(35, TimeUnit.SECONDS)
-                .retryOnConnectionFailure(true).build() else client
-            val call = pollClient.newCall(request)
-            call.timeout().timeout(if (loginPoll) 35 else if (method == "GET") 20 else 30, TimeUnit.SECONDS)
+            val requestClient = when {
+                loginPoll -> client.newBuilder().readTimeout(35, TimeUnit.SECONDS)
+                    .retryOnConnectionFailure(true).build()
+                audioTranscribe -> client.newBuilder().readTimeout(45, TimeUnit.SECONDS)
+                    .writeTimeout(45, TimeUnit.SECONDS).build()
+                else -> client
+            }
+            val call = requestClient.newCall(request)
+            call.timeout().timeout(
+                when {
+                    audioTranscribe -> 45L
+                    loginPoll -> 35L
+                    method == "GET" -> 20L
+                    else -> 30L
+                },
+                TimeUnit.SECONDS,
+            )
             continuation.invokeOnCancellation { call.cancel() }
             call.enqueue(
                 object : Callback {
@@ -606,6 +638,36 @@ class HappyClawApiClient(
                     data.size,
                 )
             )
+    }
+
+    suspend fun transcribeAudio(
+        audioBytes: ByteArray,
+        fileName: String = "dictation.wav",
+        mimeType: String = "audio/wav",
+        language: String? = null,
+        prompt: String? = null,
+    ): AudioTranscribeResponse {
+        val safeName =
+            fileName.replace('"', '_').replace("\r", "").replace("\n", "").ifBlank { "dictation.wav" }
+        val body =
+            MultipartBody.Builder()
+                .setType(MultipartBody.FORM)
+                .apply {
+                    addFormDataPart("response_format", "json")
+                    language?.trim()?.takeIf(String::isNotEmpty)?.let { addFormDataPart("language", it) }
+                    prompt?.trim()?.takeIf(String::isNotEmpty)?.let { addFormDataPart("prompt", it) }
+                    addFormDataPart("file", safeName, audioBytes.toRequestBody(mimeType.toMediaType()))
+                }
+                .build()
+        val result = wire("POST", "/api/audio/transcribe", body = body)
+        if (result.bytes.isEmpty()) return AudioTranscribeResponse()
+        val rawText = result.bytes.decodeToString()
+        val contentType = result.headers["Content-Type"].orEmpty()
+        if (contentType.startsWith("text/plain", ignoreCase = true) && !rawText.trimStart().startsWith("{")) {
+            return AudioTranscribeResponse(text = rawText.trim())
+        }
+        val decoded: AudioTranscribeResponse = decode(parseObject(result.bytes))
+        return decoded.copy(text = decoded.text.trim())
     }
 
     suspend fun stopSession(workspaceJid: String, sessionId: String) {

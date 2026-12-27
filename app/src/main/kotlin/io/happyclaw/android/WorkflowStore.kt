@@ -342,6 +342,57 @@ class WorkflowStore(
         edit(target) { it.copy(draft = if (it.draft.isBlank()) words else "${it.draft} $words") }
         return true
     }
+
+    internal val isDemo: Boolean
+        get() = state().isDemo
+
+    internal val isOffline: Boolean
+        get() = state().offline || (!state().isDemo && service() == null)
+
+    internal val isAudioTranscribeUnsupported: Boolean
+        get() = ServerCapability.audioTranscribe in state().workflow.unsupported
+
+    internal suspend fun transcribeDictationAudio(
+        audioBytes: ByteArray,
+        fileName: String = "dictation.wav",
+        mimeType: String = "audio/wav",
+        language: String? = null,
+        expectedGeneration: Long = generation,
+    ): AudioTranscribeResponse {
+        if (generation != expectedGeneration) throw CancellationException("Dictation session changed")
+        val requestGeneration = expectedGeneration
+        val requestIdentity = state().identity
+        val api = service() ?: throw HappyClawApiError.UnsupportedEndpoint(ServerCapability.audioTranscribe)
+        fun isCurrentRequest(): Boolean =
+            generation == requestGeneration && state().identity == requestIdentity && service() === api
+        val deferred = scope().async(start = CoroutineStart.UNDISPATCHED) {
+            api.transcribeAudio(audioBytes, fileName, mimeType, language)
+        }
+        return try {
+            val response = deferred.await()
+            if (!isCurrentRequest()) throw CancellationException("Dictation session changed")
+            response
+        } catch (e: CancellationException) {
+            deferred.cancel(e)
+            throw e
+        } catch (e: HappyClawApiError.UnsupportedEndpoint) {
+            if (isCurrentRequest()) {
+                unsupported(e)
+                throw e
+            }
+            throw CancellationException("Dictation session changed")
+        } catch (e: HappyClawApiError.Unauthorized) {
+            if (isCurrentRequest()) {
+                unauthorized()
+                throw e
+            }
+            throw CancellationException("Dictation session changed")
+        } catch (e: Exception) {
+            e.rethrowIfCancellation()
+            if (!isCurrentRequest()) throw CancellationException("Dictation session changed")
+            throw e
+        }
+    }
     fun mode(mode: FollowUpMode) { state().composerKey()?.let { key -> edit(key) { it.copy(mode = mode) } } }
     fun addImage(image: OutgoingImageAttachment, key: String? = state().composerKey()) { key?.let { edit(it) { c -> c.copy(images = (c.images + image).take(10)) } } }
     fun removeImage(id: String) { state().composerKey()?.let { key -> edit(key) { it.copy(images = it.images.filterNot { a -> a.id == id }) } } }
