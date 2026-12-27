@@ -51,6 +51,18 @@ internal fun ActionIcon(icon: ImageVector, label: String, enabled: Boolean = tru
 }
 
 @Composable
+internal fun CarDayNightButton(toggle: (Boolean) -> Unit) {
+    val dark = LocalHappyClawTokens.current.isDark
+    val systemDark = isSystemInDarkTheme()
+    IconButton(onClick = { toggle(systemDark) }, modifier = Modifier.size(48.dp)) {
+        Icon(
+            if (dark) Icons.Rounded.LightMode else Icons.Rounded.DarkMode,
+            contentDescription = stringResource(if (dark) R.string.car_switch_day else R.string.car_switch_night),
+        )
+    }
+}
+
+@Composable
 internal fun PinAction(pinned: Boolean, onClick: () -> Unit) {
     val haptic = LocalHapticFeedback.current
     ActionIcon(if (pinned) Icons.Rounded.PushPin else Icons.Outlined.PushPin,

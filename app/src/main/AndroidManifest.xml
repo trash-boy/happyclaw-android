@@ -18,7 +18,7 @@
         </intent>
     </queries>
     <application android:name=".HappyClawApplication" android:allowBackup="false"
-        android:icon="@mipmap/ic_launcher" android:roundIcon="@mipmap/ic_launcher" android:label="${launcherLabel}" android:supportsRtl="true" android:theme="@style/Theme.HappyClaw"
+        android:icon="@mipmap/ic_launcher" android:roundIcon="@mipmap/ic_launcher" android:label="${launcherLabel}" android:supportsRtl="true" android:theme="${launcherTheme}"
         android:usesCleartextTraffic="true"
         android:networkSecurityConfig="@xml/network_security_config"
         android:enableOnBackInvokedCallback="true">

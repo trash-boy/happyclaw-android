@@ -73,6 +73,29 @@ class PersistenceTest {
         } finally { directory.deleteRecursively() }
     }
 
+    @Test fun missingOrUnreadableAppearanceStartsDarkOnlyInTheCar() {
+        val car = defaultAppearance(carMode = true)
+        val phone = defaultAppearance(carMode = false)
+        assertEquals(AppearancePreferences(appearanceMode = HappyClawAppearanceMode.dark), car)
+        assertEquals(AppearancePreferences(), phone)
+        for (raw in listOf(null, "", "null", "{broken", "[]")) {
+            assertEquals(car, decodeAppearance(raw, car))
+            assertEquals(phone, decodeAppearance(raw, phone))
+        }
+    }
+
+    @Test fun savedModesIncludingSystemAndLegacyPreferencesOverrideCarDefault() {
+        val car = defaultAppearance(carMode = true)
+        for (mode in HappyClawAppearanceMode.entries) {
+            val saved = AppearancePreferences(appearanceMode = mode, colorScheme = HappyClawColorScheme.iris,
+                separateLightDarkThemes = true, darkColorScheme = HappyClawColorScheme.midnight, codeFontSize = 17.0)
+            assertEquals(saved, decodeAppearance(HappyClawJson.encodeToString(saved), car))
+        }
+        val legacy = decodeAppearance("""{"useAnthropicSerif":true}""", car)
+        assertEquals(HappyClawAppearanceMode.system, legacy.appearanceMode)
+        assertEquals(HCFontFamily.serif, legacy.fontFamily)
+    }
+
     @Test fun appearanceDecodingUsesDefaultsForCorruptionAndLegacySerif() {
         assertEquals(AppearancePreferences(), decodeAppearance("{broken"))
         assertEquals(AppearancePreferences(), decodeAppearance(null))

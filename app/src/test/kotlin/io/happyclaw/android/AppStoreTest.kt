@@ -27,8 +27,9 @@ class AppStoreTest {
     private var socketError: Exception? = null
     private val socketEvents = MutableSharedFlow<Boolean>()
 
-    private fun TestScope.store(autoRestore: Boolean = false, factory: ((String, String?) -> AppService)? = null, monitor: NetworkMonitor? = null) = AppStore(
-        credentials, appearance, factory ?: { _, _ -> creates++; service }, snapshots,
+    private fun TestScope.store(autoRestore: Boolean = false, factory: ((String, String?) -> AppService)? = null,
+        monitor: NetworkMonitor? = null, repository: AppearanceRepository = appearance) = AppStore(
+        credentials, repository, factory ?: { _, _ -> creates++; service }, snapshots,
         socketFactory = { sockets++; object : AppSocket {
             override val events = flow { socketError?.let { throw it }; emitAll(socketEvents.map { if (it) HappyClawSocketEvent.Connected else HappyClawSocketEvent.Disconnected(null) }) }
             override fun close() { socketCloses++ }
@@ -459,6 +460,80 @@ class AppStoreTest {
         assertEquals(0, creates)
     }
 
+    @Test fun carStartsDarkAndRestoresManualChoicesAcrossLaunches() = runTest {
+        val car = MemoryAppearance(defaultAppearance(carMode = true))
+        val first = store(repository = car)
+        assertEquals(HappyClawAppearanceMode.dark, first.appearance.value.appearanceMode)
+        runCurrent()
+        assertEquals(HappyClawAppearanceMode.dark, first.appearance.value.appearanceMode)
+        AppViewModel(first).toggleDayNight(systemDark = false)
+        assertEquals(HappyClawAppearanceMode.light, first.appearance.value.appearanceMode)
+        runCurrent()
+        val second = store(repository = car)
+        runCurrent()
+        assertEquals(HappyClawAppearanceMode.light, second.appearance.value.appearanceMode)
+        second.updateAppearance(second.appearance.value.copy(appearanceMode = HappyClawAppearanceMode.system))
+        runCurrent()
+        val third = store(repository = car)
+        runCurrent()
+        assertEquals(HappyClawAppearanceMode.system, third.appearance.value.appearanceMode)
+    }
+
+    @Test fun rapidDayNightTapsResolveSystemOnceAndPreserveOtherPreferences() = runTest {
+        val store = store()
+        runCurrent()
+        for (systemDark in listOf(false, true)) {
+            val saved = AppearancePreferences(separateLightDarkThemes = true, lightColorScheme = HappyClawColorScheme.paper,
+                darkColorScheme = HappyClawColorScheme.ocean, fontFamily = HCFontFamily.mono, codeFontSize = 16.0)
+            store.updateAppearance(saved)
+            store.toggleDayNight(systemDark)
+            val first = if (systemDark) HappyClawAppearanceMode.light else HappyClawAppearanceMode.dark
+            assertEquals(saved.copy(appearanceMode = first), store.appearance.value)
+            store.toggleDayNight(systemDark)
+            val last = if (systemDark) HappyClawAppearanceMode.dark else HappyClawAppearanceMode.light
+            runCurrent()
+            assertEquals(saved.copy(appearanceMode = last), appearance.preferences.value)
+            assertEquals(appearance.preferences.value, store.appearance.value)
+        }
+    }
+
+    @Test fun earlyToggleMergesWithDiskAndFullEditCanSupersedeIt() = runTest {
+        val car = MemoryAppearance(defaultAppearance(carMode = true))
+        val saved = AppearancePreferences(colorScheme = HappyClawColorScheme.iris, textSize = HCTextSizeScale.large)
+        car.preferences.value = saved
+        val first = store(repository = car)
+        first.toggleDayNight(systemDark = false)
+        assertEquals(HappyClawAppearanceMode.light, first.appearance.value.appearanceMode)
+        runCurrent()
+        assertEquals(saved.copy(appearanceMode = HappyClawAppearanceMode.light), car.preferences.value)
+        assertEquals(car.preferences.value, first.appearance.value)
+        val second = store(repository = car)
+        second.toggleDayNight(systemDark = true)
+        second.updateAppearance(saved)
+        runCurrent()
+        assertEquals(saved, car.preferences.value)
+        assertEquals(saved, second.appearance.value)
+    }
+
+    @Test fun failedAppearanceReadKeepsCarDefaultAndCancelledLoadNeverWrites() = runTest {
+        val repository = object : AppearanceRepository {
+            override val initialPreferences = defaultAppearance(carMode = true)
+            override val preferences = flow<AppearancePreferences> { throw IOException("read failed") }
+            val writes = mutableListOf<AppearancePreferences>()
+            override suspend fun save(value: AppearancePreferences) { writes += value }
+        }
+        val cancelled = store(repository = repository)
+        cancelled.toggleDayNight(systemDark = false)
+        cancelled.close()
+        val active = store(repository = repository)
+        runCurrent()
+        assertTrue(repository.writes.isEmpty())
+        assertEquals(HappyClawAppearanceMode.dark, active.appearance.value.appearanceMode)
+        active.toggleDayNight(systemDark = false)
+        runCurrent()
+        assertEquals(HappyClawAppearanceMode.light, repository.writes.single().appearanceMode)
+    }
+
     @Test fun settingsApplyImmediatelyPersistAndSurviveLogout() = runTest {
         val store = store(); runCurrent()
         val next = AppearancePreferences(colorScheme = HappyClawColorScheme.iris, appearanceMode = HappyClawAppearanceMode.dark,
@@ -601,8 +676,8 @@ internal class MemoryCredentials : CredentialStore {
     override suspend fun save(credentials: ServerCredentials) { value = credentials }
     override suspend fun clear() { clears++; value = null }
 }
-internal class MemoryAppearance : AppearanceRepository {
-    override val preferences = MutableStateFlow(AppearancePreferences())
+internal class MemoryAppearance(override val initialPreferences: AppearancePreferences = AppearancePreferences()) : AppearanceRepository {
+    override val preferences = MutableStateFlow(initialPreferences)
     override suspend fun save(value: AppearancePreferences) { preferences.value = value }
 }
 internal class MemorySnapshots : StateSnapshotStore {

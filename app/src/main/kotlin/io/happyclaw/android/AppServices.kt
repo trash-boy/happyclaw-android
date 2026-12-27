@@ -53,6 +53,7 @@ interface NetworkMonitor {
 interface VoiceDictation { fun cancel() }
 
 interface AppearanceRepository {
+    val initialPreferences: AppearancePreferences get() = AppearancePreferences()
     val preferences: Flow<AppearancePreferences>
     suspend fun save(value: AppearancePreferences)
 }

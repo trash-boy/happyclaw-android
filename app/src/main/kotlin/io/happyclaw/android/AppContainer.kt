@@ -6,6 +6,7 @@ import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import io.happyclaw.domain.AppearancePreferences
+import io.happyclaw.domain.HappyClawAppearanceMode
 import io.happyclaw.kit.*
 import java.io.File
 import java.io.IOException
@@ -17,18 +18,24 @@ private val Context.appearanceDataStore by preferencesDataStore("appearance")
 
 class AppearanceStore(private val context: Context) : AppearanceRepository {
     private val key = stringPreferencesKey("preferences")
+    override val initialPreferences = defaultAppearance(carMode = BuildConfig.JITUO)
     override val preferences = context.appearanceDataStore.data
         .catch { if (it is IOException) emit(androidx.datastore.preferences.core.emptyPreferences()) else throw it }
-        .map { values -> decodeAppearance(values[key]) }
+        .map { values -> decodeAppearance(values[key], initialPreferences) }
 
     override suspend fun save(value: AppearancePreferences) {
         context.appearanceDataStore.edit { it[key] = HappyClawJson.encodeToString(value) }
     }
 }
 
-internal fun decodeAppearance(raw: String?): AppearancePreferences =
+// Some head units never update Android's night flag. Use the same fallback before and after disk I/O.
+internal fun defaultAppearance(carMode: Boolean) = AppearancePreferences(
+    appearanceMode = if (carMode) HappyClawAppearanceMode.dark else HappyClawAppearanceMode.system,
+)
+
+internal fun decodeAppearance(raw: String?, fallback: AppearancePreferences = AppearancePreferences()): AppearancePreferences =
     raw?.let { runCatching { HappyClawJson.decodeFromString<AppearancePreferences>(it) }.getOrNull() }
-        ?: AppearancePreferences()
+        ?: fallback
 
 class AppContainer(context: Context) {
     // Authenticated snapshots are account-scoped above. Avoid a shared HTTP disk cache across logins.

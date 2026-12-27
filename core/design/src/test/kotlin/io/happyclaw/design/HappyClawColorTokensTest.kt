@@ -27,6 +27,25 @@ class HappyClawColorTokensTest {
     }
 
     @Test
+    fun darkTextAndOutlinesStayLegibleEvenOnLighterCardsAndBubbles() {
+        for (scheme in HappyClawColorScheme.entries) {
+            val t = HappyClawColorTokens.resolve(scheme, true)
+            assertTrue("$scheme muted on canvas", contrast(t.textMuted, t.canvas) >= 7.0)
+            assertTrue("$scheme muted hierarchy", t.textMuted.luminance() < t.textSecondary.luminance())
+            for (background in listOf(t.canvas, t.surface, t.elevated, t.userBubble, t.codeBackground)) {
+                for (text in listOf(t.textPrimary, t.textSecondary, t.textMuted)) {
+                    val ratio = contrast(text, background)
+                    assertTrue("$scheme $text on $background has contrast $ratio", ratio >= 4.5)
+                }
+                assertTrue("$scheme border on $background", contrast(t.border, background) >= 3.0)
+            }
+            val material = t.colorScheme()
+            assertEquals(t.border, material.outline)
+            assertEquals(t.border, material.outlineVariant)
+        }
+    }
+
+    @Test
     fun officialClaudePaperTokensAndMonochromeForeground() {
         val t = HappyClawColorTokens.resolve(HappyClawColorScheme.orange, false)
         assertEquals(Color(0xFFFAF9F5), t.canvas)

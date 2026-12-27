@@ -20,6 +20,7 @@ import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.input.*
 import androidx.compose.ui.unit.dp
+import io.happyclaw.design.LocalCarMode
 import io.happyclaw.domain.AppearancePreferences
 
 @Composable
@@ -27,13 +28,14 @@ internal fun AppMessage.text(): String = if (detail == null) stringResource(reso
 
 @Composable
 internal fun ServerLoginScreen(model: AppViewModel, state: AppState, appearance: AppearancePreferences, scan: () -> Unit, openAppearance: () -> Unit, canScanQr: Boolean = true) {
-    LoginContent(state, scan, openAppearance, model::signIn, model::verify, model::cancelTwoFactor, model::enterDemo, canScanQr, model::incomingURL)
+    LoginContent(state, scan, openAppearance, model::signIn, model::verify, model::cancelTwoFactor, model::enterDemo,
+        canScanQr, model::incomingURL, model::toggleDayNight)
 }
 
 @Composable
 internal fun LoginContent(state: AppState, scan: () -> Unit, openAppearance: () -> Unit,
     signIn: (String, String, String) -> Unit, verify: (String) -> Unit, cancelTwoFactor: () -> Unit, enterDemo: () -> Unit,
-    canScanQr: Boolean = true, pastePairing: (String) -> Unit = {}) {
+    canScanQr: Boolean = true, pastePairing: (String) -> Unit = {}, toggleDayNight: (Boolean) -> Unit = {}) {
     var server by rememberSaveable { mutableStateOf(state.serverURL) }
     var username by rememberSaveable { mutableStateOf("") }
     // Secrets intentionally stay out of saved instance state and disk snapshots.
@@ -52,11 +54,14 @@ internal fun LoginContent(state: AppState, scan: () -> Unit, openAppearance: () 
     }
     LaunchedEffect(state.serverURL) { if (server.isBlank()) server = state.serverURL }
     var passwordVisible by remember { mutableStateOf(false) }
+    val carMode = LocalCarMode.current
     Box(Modifier.fillMaxSize()) {
-        Box(Modifier.align(Alignment.TopEnd).padding(12.dp)) {
+        Row(Modifier.align(Alignment.TopEnd).padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
+            if (carMode) CarDayNightButton(toggleDayNight)
             ActionIcon(Icons.Rounded.Palette, stringResource(R.string.appearance), onClick = openAppearance)
         }
-        Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = 24.dp, vertical = if (BuildConfig.JITUO) 32.dp else 64.dp),
+        Column(Modifier.fillMaxSize().padding(top = if (carMode) 60.dp else 0.dp)
+            .verticalScroll(rememberScrollState()).padding(horizontal = 24.dp, vertical = if (carMode) 12.dp else 64.dp),
             horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.Center) {
         PaperCard(Modifier.widthIn(max = 440.dp).fillMaxWidth()) {
             Column(Modifier.fillMaxWidth().padding(vertical = 8.dp), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(12.dp)) {

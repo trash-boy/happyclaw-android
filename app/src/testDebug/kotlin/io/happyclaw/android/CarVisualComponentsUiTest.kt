@@ -49,6 +49,42 @@ class CarVisualComponentsUiTest(private val car: Boolean, private val wide: Bool
         textSize = if (wide) HCTextSizeScale.compact else HCTextSizeScale.standard,
     )
 
+    @Test fun dayNightShortcutWorksOnLoginAndChatOnlyInCarMode() {
+        var inChat by mutableStateOf(false)
+        val view = ComposeView(paparazzi.context).apply { setContent {
+            val scope = rememberCoroutineScope()
+            val model = remember {
+                AppViewModel(AppStore(MemoryCredentials(), MemoryAppearance(preferences), { _, _ -> error("offline") },
+                    MemorySnapshots(), scope = scope, autoRestore = false))
+            }
+            val current by model.appearance.collectAsState()
+            HappyClawTheme(current, carMode = car) {
+                if (inChat) CarChatBar(AppState(isDemo = true), {}, model::toggleDayNight, {})
+                else ServerLoginScreen(model, AppState(), current, {}, {}, canScanQr = false)
+            }
+        } }
+        var checks = 0
+        frames(view) { frame ->
+            if (frame !in listOf(3, 6, 9, 12)) return@frames
+            val day = "切换到日间模式"
+            val night = "切换到夜间模式"
+            val shortcuts = nodes(view).filter { node ->
+                node.config.getOrNull(SemanticsProperties.ContentDescription)?.any { it == day || it == night } == true
+            }
+            if (car) {
+                val icon = shortcuts.single()
+                val dark = if (frame == 6 || frame == 9) !wide else wide
+                assertEquals(if (dark) day else night, icon.config[SemanticsProperties.ContentDescription].single())
+                val button = generateSequence(icon) { it.parent }.first { it.config.contains(SemanticsActions.OnClick) }
+                assertTrue(button.boundsInRoot.width >= 48f && button.boundsInRoot.height >= 48f)
+                if (frame == 3 || frame == 9) assertTrue(button.config[SemanticsActions.OnClick].action!!.invoke())
+            } else assertTrue(shortcuts.isEmpty())
+            if (frame == 6) inChat = true
+            checks++
+        }
+        assertEquals(4, checks)
+    }
+
     @Test fun ringChipAndRenderedListMetadataRespectModeAndTextScale() {
         val ws = HappyClawFixtures.workspaces.first()
         val time = "2026-12-05T11:30:00Z"

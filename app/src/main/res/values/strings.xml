@@ -4,6 +4,8 @@
     <string name="car_app_name">小氪助手</string>
     <string name="car_settings">设置</string>
     <string name="car_appearance">外观</string>
+    <string name="car_switch_day">切换到日间模式</string>
+    <string name="car_switch_night">切换到夜间模式</string>
     <string name="car_voice_input">语音输入</string>
     <string name="car_message">输入消息</string>
     <string name="car_voice_prompt">请说出消息，确认后再发送</string>

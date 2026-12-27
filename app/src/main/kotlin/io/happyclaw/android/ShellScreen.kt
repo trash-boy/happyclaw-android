@@ -23,6 +23,7 @@ import androidx.navigation.NavDestination
 import androidx.navigation.NavGraph.Companion.findStartDestination
 import androidx.navigation.compose.*
 import androidx.navigation.navigation
+import io.happyclaw.design.LocalCarMode
 import io.happyclaw.domain.*
 import kotlinx.coroutines.delay
 
@@ -124,6 +125,30 @@ internal fun MainShell(model: AppViewModel, state: AppState, appearance: Appeara
 }
 
 @Composable
+internal fun CarChatBar(state: AppState, refresh: () -> Unit, toggleDayNight: (Boolean) -> Unit, open: (String) -> Unit) {
+    if (!LocalCarMode.current) return
+    Row(
+        Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+        Text(stringResource(R.string.car_app_name), Modifier.weight(1f), style = MaterialTheme.typography.titleMedium)
+        TextButton(
+            onClick = refresh,
+            enabled = !state.isDemo && AppTab.workspaces !in state.refreshingTabs,
+            modifier = Modifier.heightIn(min = 48.dp),
+        ) { Text(stringResource(R.string.platform_refresh)) }
+        CarDayNightButton(toggleDayNight)
+        TextButton(onClick = { open("appearance") }, modifier = Modifier.heightIn(min = 48.dp)) {
+            Text(stringResource(R.string.car_appearance))
+        }
+        TextButton(onClick = { open("settings") }, modifier = Modifier.heightIn(min = 48.dp)) {
+            Text(stringResource(R.string.car_settings))
+        }
+    }
+}
+
+@Composable
 @OptIn(ExperimentalMaterial3Api::class)
 private fun TabContent(tab: AppTab, state: AppState, model: AppViewModel, imeOpen: Boolean, open: (String) -> Unit, selectSession: (String, String) -> Unit) {
     // Grace period (inspired by Alma's ReconnectingNote) avoids transient startup/tunnel flicker;
@@ -140,25 +165,8 @@ private fun TabContent(tab: AppTab, state: AppState, model: AppViewModel, imeOpe
         }
     }
     Column(Modifier.fillMaxSize()) {
-        if (BuildConfig.JITUO && tab == AppTab.chat && !imeOpen) {
-            Row(
-                Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(4.dp),
-            ) {
-                Text(stringResource(R.string.car_app_name), Modifier.weight(1f), style = MaterialTheme.typography.titleMedium)
-                TextButton(
-                    onClick = model::refresh,
-                    enabled = !state.isDemo && AppTab.workspaces !in state.refreshingTabs,
-                    modifier = Modifier.heightIn(min = 48.dp),
-                ) { Text(stringResource(R.string.platform_refresh)) }
-                TextButton(onClick = { open("appearance") }, modifier = Modifier.heightIn(min = 48.dp)) {
-                    Text(stringResource(R.string.car_appearance))
-                }
-                TextButton(onClick = { open("settings") }, modifier = Modifier.heightIn(min = 48.dp)) {
-                    Text(stringResource(R.string.car_settings))
-                }
-            }
+        if (tab == AppTab.chat && !imeOpen) {
+            CarChatBar(state, model::refresh, model::toggleDayNight, open)
         }
         PullToRefreshBox(
             isRefreshing = (if (tab == AppTab.chat) AppTab.workspaces else tab) in state.refreshingTabs,

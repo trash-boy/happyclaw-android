@@ -18,6 +18,7 @@ android {
         versionCode = if (jituo) 2 else 1
         versionName = if (jituo) "0.1.1-jituo" else "0.1.0"
         manifestPlaceholders["launcherLabel"] = if (jituo) "@string/car_app_name" else "@string/app_name"
+        manifestPlaceholders["launcherTheme"] = if (jituo) "@style/Theme.HappyClaw.Car" else "@style/Theme.HappyClaw"
         buildConfigField("boolean", "JITUO", jituo.toString())
         minSdk = 28
     }

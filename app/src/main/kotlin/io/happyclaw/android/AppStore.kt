@@ -61,10 +61,11 @@ class AppStore(
 ) : Closeable {
     private val mutableState = MutableStateFlow(AppState(restoring = autoRestore))
     val state = mutableState.asStateFlow()
-    private val mutableAppearance = MutableStateFlow(AppearancePreferences())
+    private val mutableAppearance = MutableStateFlow(appearanceRepository.initialPreferences)
     val appearance = mutableAppearance.asStateFlow()
     private val appearanceWrites = Channel<AppearancePreferences>(Channel.CONFLATED)
-    private var appearanceEdited = false
+    private var awaitingAppearance = true
+    private var pendingMode: HappyClawAppearanceMode? = null
     // Disk mutation is serialized across identities, including cancelled IO finishing its write.
     private val persistence = Mutex()
     private var identity = 0L
@@ -114,11 +115,16 @@ class AppStore(
         }
 
         scope.launch {
-            try {
-                val saved = appearanceRepository.preferences.first()
-                if (!appearanceEdited) mutableAppearance.value = saved
+            val saved = try {
+                appearanceRepository.preferences.first()
             } catch (e: CancellationException) { throw e }
-            catch (_: Exception) { /* Malformed/missing preferences use defaults. */ }
+            catch (_: Exception) { appearanceRepository.initialPreferences }
+            if (awaitingAppearance) {
+                awaitingAppearance = false
+                val mode = pendingMode
+                if (mode == null) mutableAppearance.value = saved
+                else updateAppearance(saved.copy(appearanceMode = mode))
+            }
             for (value in appearanceWrites) {
                 try { appearanceRepository.save(value) }
                 catch (e: CancellationException) { throw e }
@@ -128,8 +134,25 @@ class AppStore(
         if (autoRestore) restoreSavedSession()
     }
 
+    fun toggleDayNight(systemDark: Boolean) {
+        val current = mutableAppearance.value
+        val dark = when (current.appearanceMode) {
+            HappyClawAppearanceMode.system -> systemDark
+            HappyClawAppearanceMode.dark -> true
+            HappyClawAppearanceMode.light -> false
+        }
+        val mode = if (dark) HappyClawAppearanceMode.light else HappyClawAppearanceMode.dark
+        val next = current.copy(appearanceMode = mode)
+        if (awaitingAppearance) {
+            // Apply immediately, but merge only the mode into any saved palette and font on read.
+            pendingMode = mode
+            mutableAppearance.value = next
+        } else updateAppearance(next)
+    }
+
     fun updateAppearance(value: AppearancePreferences) {
-        appearanceEdited = true
+        awaitingAppearance = false
+        pendingMode = null
         mutableAppearance.value = value.copy(codeFontSize = value.codeFontSize.coerceIn(AppearancePreferences.codeFontSizeRange))
         appearanceWrites.trySend(mutableAppearance.value)
     }
