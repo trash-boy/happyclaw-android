@@ -726,6 +726,162 @@ class AppStoreTest {
         assertEquals(ConnectionState.connected, store.state.value.connection)
     }
 
+    private val pairingLink = "happyclaw://pair?server=https%3A%2F%2Fother.example&code=0123456789abcdef"
+
+    @Test fun failedPairingKeepsSignedInSessionAndClosesOnlyTemporaryClient() = runTest {
+        val candidates = mutableListOf<FakeService>()
+        val store = store(factory = { server, token ->
+            if (server == saved.serverURL) service else {
+                assertEquals("https://other.example", server)
+                assertNull(token)
+                candidates.removeAt(0)
+            }
+        })
+        store.signIn(saved.serverURL, saved.username, "password"); advanceUntilIdle()
+        socketEvents.emit(true); runCurrent()
+        val original = store.state.value
+        val vault = store.vaultStore()
+        for ((error, banner) in listOf(
+            HappyClawApiError.Unauthorized() to AppMessage(R.string.pairing_rejected),
+            HappyClawApiError.ServerError(410, "配对码已过期") to AppMessage(R.string.server_error, "配对码已过期"),
+            IOException("offline") to AppMessage(R.string.network_error),
+            HappyClawApiError.UnsupportedEndpoint(ServerCapability.pairing) to AppMessage(R.string.server_unsupported),
+            HappyClawApiError.MissingSessionToken() to AppMessage(R.string.request_failed),
+        )) {
+            val candidate = FakeService().apply { pairError = error }
+            candidates += candidate
+            store.handleIncomingURL(pairingLink)
+            store.confirmPairing(); advanceUntilIdle()
+            assertEquals("0123456789abcdef", candidate.pairCode)
+            assertEquals(1, candidate.closes)
+            assertEquals(original.copy(banner = banner), store.state.value)
+            assertSame(vault, store.vaultStore())
+            assertEquals(saved, credentials.value)
+            assertEquals(0, credentials.clears)
+            assertEquals(0, service.closes)
+            assertEquals(0, socketCloses)
+            assertEquals(1, sockets)
+        }
+        store.refresh(AppTab.agents); advanceUntilIdle()
+        assertEquals(1, service.agentCalls)
+    }
+
+    @Test fun signedInPairingSwitchesOnlyAfterRedemptionAndUsesPairedClient() = runTest {
+        val gate = CompletableDeferred<Unit>()
+        val other = UserPublic("other-id", "bob")
+        val candidate = FakeService().apply {
+            beforePair = { gate.await() }
+            pairResult = LoginOutcome.Authenticated(other, "new-token")
+            workspaceResult = HappyClawApiClient.WorkspacesWithSessions(emptyList(), emptyMap())
+        }
+        val store = store(factory = { server, _ -> if (server == saved.serverURL) service else candidate })
+        store.signIn(saved.serverURL, saved.username, "password"); advanceUntilIdle()
+        val original = store.state.value
+        store.handleIncomingURL(pairingLink)
+        val request = store.confirmPairing()!!
+        assertNull(store.confirmPairing())
+        runCurrent()
+        assertEquals("0123456789abcdef", candidate.pairCode)
+        assertEquals(original, store.state.value)
+        assertEquals(saved, credentials.value)
+        assertEquals(0, socketCloses)
+        assertEquals(0, service.closes)
+
+        gate.complete(Unit); advanceUntilIdle()
+        assertFalse(request.isCancelled)
+        assertEquals(original.identity + 1, store.state.value.identity)
+        assertEquals(ConnectionState.connected, store.state.value.connection)
+        assertEquals(other, store.state.value.currentUser)
+        assertEquals("https://other.example", store.state.value.serverURL)
+        assertEquals(ServerCredentials("https://other.example", "bob", "new-token"), credentials.value)
+        assertTrue(store.state.value.data.workspaces.isEmpty())
+        assertNull(store.state.value.banner)
+        assertEquals(1, service.closes)
+        assertEquals(0, candidate.closes)
+        assertEquals(1, socketCloses)
+        assertEquals(2, sockets)
+        store.refresh(AppTab.agents); advanceUntilIdle()
+        assertEquals(1, candidate.agentCalls)
+    }
+
+    @Test fun latePairingCannotReplaceNewerConfirmationOrResurrectLoggedOutSession() = runTest {
+        val gate = CompletableDeferred<Unit>()
+        val first = FakeService().apply { beforePair = { withContext(NonCancellable) { gate.await() } } }
+        val second = FakeService().apply {
+            beforePair = { withContext(NonCancellable) { gate.await() } }
+            pairError = IOException("offline")
+        }
+        val clients = listOf(service, first, second).iterator()
+        val store = store(factory = { _, _ -> clients.next() })
+        store.signIn(saved.serverURL, saved.username, "password"); advanceUntilIdle()
+        store.handleIncomingURL(pairingLink)
+        val old = store.confirmPairing()!!; runCurrent()
+        store.handleIncomingURL(pairingLink + "1")
+        val latest = store.confirmPairing()!!; runCurrent()
+        assertTrue(old.isCancelled)
+        assertTrue(latest.isActive)
+        store.signOut(); runCurrent()
+        assertTrue(latest.isCancelled)
+        gate.complete(Unit); advanceUntilIdle()
+        assertEquals(1, first.closes)
+        assertEquals(1, second.closes)
+        assertEquals(ConnectionState.signedOut, store.state.value.connection)
+        assertNull(store.state.value.banner)
+        assertNull(credentials.value)
+        assertEquals(1, sockets)
+    }
+
+    @Test fun cancelledPairingWriteRestoresPreviousCredentialsAndLeavesSessionUsable() = runTest {
+        val gate = CompletableDeferred<Unit>()
+        val candidate = FakeService()
+        val store = store(factory = { server, _ -> if (server == saved.serverURL) service else candidate })
+        store.signIn(saved.serverURL, saved.username, "password"); advanceUntilIdle()
+        val original = store.state.value
+        credentials.beforeSave = { withContext(NonCancellable) { gate.await() } }
+        store.handleIncomingURL(pairingLink)
+        val request = store.confirmPairing()!!; runCurrent()
+        assertEquals(original, store.state.value)
+        request.cancel()
+        gate.complete(Unit); advanceUntilIdle()
+        assertEquals(original, store.state.value)
+        assertEquals(saved, credentials.value)
+        assertEquals(1, candidate.closes)
+        assertEquals(0, service.closes)
+        assertEquals(0, socketCloses)
+    }
+
+    @Test fun pairingSaveFailureKeepsRestoredSessionEvenBeforeUserIsAvailable() = runTest {
+        credentials.value = saved
+        snapshots.values[saved] = initial
+        service.meError = IOException("offline")
+        val candidate = FakeService()
+        val store = store(autoRestore = true, factory = { _, token -> if (token == null) candidate else service })
+        advanceUntilIdle()
+        val original = store.state.value
+        assertTrue(original.offline)
+        assertNull(original.currentUser)
+        credentials.beforeSave = { error("storage unavailable") }
+        store.handleIncomingURL(pairingLink)
+        store.confirmPairing(); advanceUntilIdle()
+        assertEquals(original.copy(banner = AppMessage(R.string.request_failed)), store.state.value)
+        assertEquals(saved, credentials.value)
+        assertEquals(1, candidate.closes)
+        assertEquals(0, service.closes)
+    }
+
+    @Test fun signedOutPairingFailureStillUsesLoginError() = runTest {
+        service.pairError = HappyClawApiError.Unauthorized()
+        val store = store()
+        store.handleIncomingURL(pairingLink)
+        store.confirmPairing(); advanceUntilIdle()
+        assertEquals(ConnectionState.signedOut, store.state.value.connection)
+        assertEquals(AppMessage(R.string.auth_rejected), store.state.value.authError)
+        assertNull(store.state.value.banner)
+        assertNull(store.state.value.pendingPairing)
+        assertNull(credentials.value)
+        assertEquals(0, sockets)
+    }
+
     @Test fun missingPairingCapabilityKeepsPasswordLoginAvailable() = runTest {
         val store = store()
         service.pairError = HappyClawApiError.UnsupportedEndpoint(ServerCapability.pairing)
@@ -848,6 +1004,8 @@ class AppStoreTest {
         var loginError: Exception? = null
         var mfaError: Exception? = null
         var pairError: Exception? = null
+        var pairResult = LoginOutcome.Authenticated(user, "secret")
+        var beforePair: suspend () -> Unit = {}
         var meError: Exception? = null
         var logoutError: Exception? = null
         var workspaceError: Exception? = null
@@ -875,7 +1033,9 @@ class AppStoreTest {
         override suspend fun verifyTwoFactor(challenge: String, code: String): LoginOutcome.Authenticated {
             mfaArguments = challenge to code; mfaError?.let { throw it }; return LoginOutcome.Authenticated(user, "secret")
         }
-        override suspend fun pair(code: String): LoginOutcome.Authenticated { pairCode = code; pairError?.let { throw it }; return LoginOutcome.Authenticated(user, "secret") }
+        override suspend fun pair(code: String): LoginOutcome.Authenticated {
+            pairCode = code; beforePair(); pairError?.let { throw it }; return pairResult
+        }
         override suspend fun me(): UserPublic { beforeMe(); meError?.let { throw it }; return meUser }
         override suspend fun logout() { logouts++; logoutError?.let { throw it } }
         override suspend fun evictIdleConnections() { evictions++; onEviction() }
@@ -890,7 +1050,8 @@ internal class MemoryCredentials : CredentialStore {
     var value: ServerCredentials? = null
     var clears = 0
     override suspend fun read() = value
-    override suspend fun save(credentials: ServerCredentials) { value = credentials }
+    var beforeSave: suspend () -> Unit = {}
+    override suspend fun save(credentials: ServerCredentials) { beforeSave(); value = credentials }
     override suspend fun clear() { clears++; value = null }
 }
 internal class MemoryAppearance : AppearanceRepository {

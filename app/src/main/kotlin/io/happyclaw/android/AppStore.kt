@@ -74,6 +74,7 @@ class AppStore(
     private var socket: AppSocket? = null
     private var activeCredentials: ServerCredentials? = null
     private var retryJob: Job? = null
+    private var pairingJob: Job? = null
     private var networkRevision = 0L
     private var wasSuspended = false
     private val refreshJobs = mutableMapOf<AppTab, Job>()
@@ -124,6 +125,8 @@ class AppStore(
     }
 
     private fun retire(): AppService? {
+        pairingJob?.cancel()
+        pairingJob = null
         vault?.close(); vault = null
         lifetime.cancel()
         socket?.close()
@@ -303,6 +306,7 @@ class AppStore(
 
     fun confirmPairing(): Job? {
         val link = state.value.pendingPairing ?: return null
+        if (state.value.connection == ConnectionState.connected) return switchByPairing(link)
         retire()?.close()
         return sessionScope.launch {
             try {
@@ -315,13 +319,69 @@ class AppStore(
         }
     }
 
+    private fun switchByPairing(link: HCPairingLink): Job {
+        dismissPairing()
+        pairingJob?.cancel()
+        // The handoff must survive retiring the old session. Until then retire() cancels this job.
+        return scope.launch(start = CoroutineStart.LAZY) {
+            var candidate: AppService? = null
+            try {
+                candidate = serviceFactory(link.serverURL, null)
+                val outcome = candidate.pair(link.code)
+                val saved = ServerCredentials(link.serverURL, outcome.user.username, outcome.sessionToken)
+                savePairingCredentials(saved)
+                pairingJob = null
+                val old = retire()
+                service = candidate
+                candidate = null
+                if (old !== service) optional { old?.close() }
+                connect(saved, outcome.user)
+            } catch (e: Exception) {
+                e.rethrowIfCancellation()
+                ensureActive()
+                val message = when (e) {
+                    is HappyClawApiError.Unauthorized -> AppMessage(R.string.pairing_rejected)
+                    is HappyClawApiError.UnsupportedEndpoint -> AppMessage(R.string.server_unsupported)
+                    else -> errorMessage(e)
+                }
+                mutableState.update { it.copy(banner = message) }
+            } finally {
+                if (candidate !== service) candidate?.close()
+                if (pairingJob === coroutineContext[Job]) pairingJob = null
+            }
+        }.also { job -> pairingJob = job; job.start() }
+    }
+
+    private suspend fun savePairingCredentials(saved: ServerCredentials) {
+        currentCoroutineContext().ensureActive()
+        persistence.withLock {
+            // Demo mode can have a saved account without active credentials.
+            val previous = activeCredentials ?: credentials.read()
+            try {
+                credentials.save(saved)
+                currentCoroutineContext().ensureActive()
+            } catch (e: CancellationException) {
+                // Disk IO can finish after cancellation. Roll back before another writer runs.
+                withContext(NonCancellable) {
+                    if (previous == null) credentials.clear() else credentials.save(previous)
+                }
+                throw e
+            }
+        }
+    }
+
     private suspend fun authenticated(outcome: LoginOutcome.Authenticated) {
         currentCoroutineContext().ensureActive()
         val saved = ServerCredentials(state.value.serverURL, outcome.user.username, outcome.sessionToken)
         persistence.withLock { credentials.save(saved) }
         currentCoroutineContext().ensureActive()
+        connect(saved, outcome.user)
+    }
+
+    private fun connect(saved: ServerCredentials, user: UserPublic) {
         activeCredentials = saved
-        mutableState.update { it.copy(connection = ConnectionState.connected, currentUser = outcome.user, mfaChallenge = null, authError = null) }
+        mutableState.update { it.copy(serverURL = saved.serverURL, connection = ConnectionState.connected,
+            currentUser = user, mfaChallenge = null, authError = null) }
         bootstrap(saved)
     }
 
