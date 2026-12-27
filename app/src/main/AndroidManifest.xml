@@ -1,8 +1,11 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
     <!-- Only the optional Google QR scanner requests portrait; the app also works on landscape-only displays. -->
     <uses-feature android:name="android.hardware.screen.portrait" android:required="false" />
+    <!-- Microphone is optional; requested dynamically only when in-app car voice dictation is used. -->
+    <uses-feature android:name="android.hardware.microphone" android:required="false" />
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <uses-permission android:name="android.permission.RECORD_AUDIO" />
     <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" android:maxSdkVersion="28" />
     <!-- Android 11+ hides other apps' services/packages unless queried here (speech dictation + GMS QR detection). -->
     <queries>

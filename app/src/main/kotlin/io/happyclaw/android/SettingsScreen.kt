@@ -12,6 +12,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
@@ -156,6 +157,14 @@ internal fun AccountScreen(state: AppState, logout: () -> Unit, scan: () -> Unit
         if (!state.isDemo) AccountRow(R.string.websocket, stringResource(if (state.wsConnected) R.string.connected else R.string.reconnecting))
         if (canScanQr) OutlinedButton(onClick = scan) { Text(stringResource(R.string.scan_pair)) }
         if (!canScanQr || BuildConfig.JITUO || state.banner?.resource == R.string.scanner_failed) OutlinedButton(onClick = { pairLinkDraft = ""; showPastePair = true }) { Text(stringResource(R.string.paste_pair_link)) }
+        if (BuildConfig.JITUO) {
+            val context = LocalContext.current
+            var preferBuiltIn by remember { mutableStateOf(CarDictationPreferences.preferBuiltInRecording(context)) }
+            SettingSwitch(stringResource(R.string.car_voice_prefer_builtin), preferBuiltIn) { enabled ->
+                preferBuiltIn = enabled
+                CarDictationPreferences.setPreferBuiltInRecording(context, enabled)
+            }
+        }
         state.platform.serverVersion?.display?.takeIf { it.isNotBlank() }?.let { AccountRow(R.string.server_version, it) }
         AccountRow(R.string.version, BuildConfig.VERSION_NAME)
         Button(onClick = { confirmLogout = true }) { Text(stringResource(if (state.isDemo) R.string.exit_demo else R.string.logout)) }
