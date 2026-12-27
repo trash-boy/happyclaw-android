@@ -104,13 +104,44 @@ class ConversationOrganizationUiTest {
         assertEquals(2, checks)
     }
 
-    private fun nodes(view: ComposeView): List<SemanticsNode> {
-        fun walk(node: SemanticsNode): List<SemanticsNode> = listOf(node) + node.children.flatMap(::walk)
-        return walk((view.getChildAt(0) as ViewRootForTest).semanticsOwner.unmergedRootSemanticsNode)
+    @Test fun workspaceSectionsDeduplicateHeadersAndSessionAvatarsHandleRunningAndEmoji() {
+        val state = designPreviewState()
+        val view = ComposeView(paparazzi.context).apply { setContent {
+            val scope = rememberCoroutineScope()
+            val store = remember { WorkflowStore({ null }, { scope }, { state }, {}, {}) }
+            CompositionLocalProvider(LocalVisualTime provides java.time.Instant.parse("2026-12-05T11:32:00Z").toEpochMilli()) {
+                HappyClawTheme(AppearancePreferences()) { WorkspacesScreen(state, store, { _, _ -> }, compact = true) }
+            }
+        } }
+        var checks = 0
+        frames(view) { frame -> when (frame) {
+            5 -> {
+                assertFalse("Workspace bucket sticky headers must not repeat workspace name", hasTextContaining(view, "HappyClaw Home · "))
+                assertNotNull(textNode(view, "置顶"))
+                assertNotNull(textNode(view, "今天"))
+                assertNotNull(textNode(view, "📋"))
+                assertNotNull(textNode(view, "今日计划"))
+                assertFalse("Leading emoji must not be repeated in title", hasText(view, "📋 今日计划"))
+                // The pinned session is also running, so check both properties on this row.
+                val title = textNode(view, "暖纸与悬浮控件视觉验收")
+                val row = generateSequence(title) { it.parent }.first { it.config.contains(SemanticsActions.OnClick) }
+                val rowNodes = descendants(row)
+                assertTrue("Running session must retain its monogram", rowNodes.any { hasText(it, "暖") })
+                assertTrue("暖纸 session must show its own running badge", rowNodes.any {
+                    it.config.getOrNull(SemanticsProperties.ContentDescription)?.contains("执行中") == true
+                })
+                checks++
+            }
+        } }
+        assertEquals(1, checks)
     }
+
+    private fun descendants(node: SemanticsNode): List<SemanticsNode> = listOf(node) + node.children.flatMap(::descendants)
+    private fun nodes(view: ComposeView) = descendants((view.getChildAt(0) as ViewRootForTest).semanticsOwner.unmergedRootSemanticsNode)
     private fun hasText(node: SemanticsNode, text: String, exact: Boolean = true) = node.config.getOrNull(SemanticsProperties.Text)?.any {
         if (exact) it.text == text else text in it.text
     } == true
+    private fun hasText(view: ComposeView, text: String) = nodes(view).any { hasText(it, text, true) }
     private fun textNode(view: ComposeView, text: String) = nodes(view).first { hasText(it, text) }
     private fun textNodeContaining(view: ComposeView, text: String) = nodes(view).first { hasText(it, text, false) }
     private fun hasTextContaining(view: ComposeView, text: String) = nodes(view).any { hasText(it, text, false) }

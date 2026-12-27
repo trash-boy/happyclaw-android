@@ -14,6 +14,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.compositeOver
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalHapticFeedback
@@ -124,14 +126,27 @@ internal fun SearchField(value: String, onChange: (String) -> Unit, label: Strin
 
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
-internal fun SessionRow(ws: WorkspaceGroup, session: SessionInfo, selected: Boolean, select: () -> Unit, pin: () -> Unit, rename: (String) -> Unit = {}, messages: List<ChatMessage> = emptyList()) {
+internal fun SessionRow(
+    ws: WorkspaceGroup,
+    session: SessionInfo,
+    selected: Boolean,
+    select: () -> Unit,
+    pin: () -> Unit,
+    rename: (String) -> Unit = {},
+    messages: List<ChatMessage> = emptyList(),
+    containerColor: Color = MaterialTheme.colorScheme.surfaceContainerLow,
+) {
     var menu by remember { mutableStateOf(false) }
     var renaming by remember { mutableStateOf(false) }
     var name by remember { mutableStateOf("") }
     val haptic = LocalHapticFeedback.current
     val menuLabel = stringResource(R.string.session_actions)
+    val tokens = LocalHappyClawTokens.current
+    val isAutomation = session.latestIsAutomation(messages)
+    val (avatarText, displayTitle) = sessionAvatarAndTitle(session.name, avatarShowsMonogram = !isAutomation)
+    val rowBackground = if (selected) tokens.accentSoft.compositeOver(containerColor) else containerColor
     Box {
-        Surface(color = if (selected) LocalHappyClawTokens.current.accentSoft else androidx.compose.ui.graphics.Color.Transparent,
+        Surface(color = if (selected) tokens.accentSoft else Color.Transparent,
             shape = RoundedCornerShape(12.dp), modifier = Modifier.fillMaxWidth().semantics { this.selected = selected }
                 .combinedClickable(onClick = select, onLongClickLabel = menuLabel, onLongClick = {
                     haptic.performHapticFeedback(HapticFeedbackType.LongPress); menu = true
@@ -139,20 +154,19 @@ internal fun SessionRow(ws: WorkspaceGroup, session: SessionInfo, selected: Bool
             Row(Modifier.padding(12.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                 val colors = listOf(MaterialTheme.colorScheme.primary, MaterialTheme.colorScheme.secondary, MaterialTheme.colorScheme.tertiary)
                 val color = colors[Math.floorMod(session.name.hashCode(), colors.size)]
-                Surface(Modifier.size(32.dp), shape = CircleShape, color = color.copy(alpha = .12f), contentColor = color) {
-                    Box(contentAlignment = Alignment.Center) {
-                        when {
-                            session.isRunning -> StatusDot(true)
-                            session.latestIsAutomation(messages) -> Icon(Icons.Rounded.Bolt, stringResource(R.string.automation_only), Modifier.size(20.dp))
-                            else -> Text(sessionMonogram(session.name), style = MaterialTheme.typography.titleSmall)
-                        }
-                    }
-                }
+                SessionAvatar(
+                    avatarText = avatarText,
+                    isAutomation = isAutomation,
+                    isRunning = session.isRunning,
+                    selected = selected,
+                    tint = color,
+                    badgeCutoutColor = rowBackground,
+                )
                 Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                     Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        Text(session.name.ifBlank { stringResource(R.string.new_session) }, modifier = Modifier.weight(1f).alignByBaseline(), style = MaterialTheme.typography.titleSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                        if (session.isPinned) Icon(Icons.Rounded.PushPin, stringResource(R.string.pinned), Modifier.size(14.dp).align(Alignment.CenterVertically), tint = LocalHappyClawTokens.current.accent)
-                        Text(relativeTime(session.lastActiveAt), modifier = Modifier.alignByBaseline(), style = MaterialTheme.typography.labelSmall, color = LocalHappyClawTokens.current.textMuted)
+                        Text(displayTitle.ifBlank { stringResource(R.string.new_session) }, modifier = Modifier.weight(1f).alignByBaseline(), style = MaterialTheme.typography.titleSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        if (session.isPinned) Icon(Icons.Rounded.PushPin, stringResource(R.string.pinned), Modifier.size(14.dp).align(Alignment.CenterVertically), tint = tokens.accent)
+                        Text(relativeTime(session.lastActiveAt), modifier = Modifier.alignByBaseline(), style = MaterialTheme.typography.labelSmall, color = tokens.textMuted)
                     }
                     val latest = session.latestActivityMessage(messages)
                     val preview = plainTextPreview(latest?.content ?: session.lastMessagePreview.orEmpty())
@@ -175,6 +189,61 @@ internal fun SessionRow(ws: WorkspaceGroup, session: SessionInfo, selected: Bool
         text = { OutlinedTextField(name, { name = it.take(40) }, singleLine = true, label = { Text(stringResource(R.string.name)) }) },
         confirmButton = { TextButton(onClick = { rename(name); renaming = false }, enabled = name.isNotBlank()) { Text(stringResource(R.string.save)) } },
         dismissButton = { TextButton(onClick = { renaming = false }) { Text(stringResource(R.string.cancel)) } })
+}
+
+@Composable
+private fun SessionAvatar(
+    avatarText: String,
+    isAutomation: Boolean,
+    isRunning: Boolean,
+    selected: Boolean,
+    tint: Color,
+    badgeCutoutColor: Color,
+) {
+    val tokens = LocalHappyClawTokens.current
+    val avatarBackground = when {
+        isRunning && selected -> tokens.elevated
+        isRunning -> tokens.accentSoft
+        else -> tint.copy(alpha = .12f)
+    }
+    val avatarContentColor = if (isRunning) tokens.accent else tint
+    val avatarBorder = if (isRunning) BorderStroke(1.5.dp, tokens.accent.copy(alpha = .75f)) else null
+    Box(Modifier.size(32.dp)) {
+        Surface(
+            modifier = Modifier.fillMaxSize(),
+            shape = CircleShape,
+            color = avatarBackground,
+            contentColor = avatarContentColor,
+            border = avatarBorder,
+        ) {
+            Box(contentAlignment = Alignment.Center) {
+                if (isAutomation) {
+                    Icon(Icons.Rounded.Bolt, stringResource(R.string.automation_only), Modifier.size(20.dp))
+                } else {
+                    Text(avatarText, style = MaterialTheme.typography.titleSmall)
+                }
+            }
+        }
+        if (isRunning) {
+            val reduceMotion = LocalReduceMotion.current
+            val pulse = if (!reduceMotion) {
+                val transition = rememberInfiniteTransition(label = "session-running")
+                transition.animateFloat(1f, .45f, infiniteRepeatable(tween(900), RepeatMode.Reverse), label = "session-running-pulse").value
+            } else 1f
+            val runningLabel = stringResource(R.string.status_running)
+            Box(
+                modifier = Modifier
+                    .align(Alignment.BottomEnd)
+                    .size(11.dp)
+                    .background(badgeCutoutColor, CircleShape)
+                    .padding(2.dp)
+                    .semantics { contentDescription = runningLabel },
+                contentAlignment = Alignment.Center,
+            ) {
+                Box(Modifier.fillMaxSize().alpha(pulse).background(tokens.accent, CircleShape))
+            }
+        }
+    }
 }
 
 @Composable

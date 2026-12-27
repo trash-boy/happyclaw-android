@@ -874,7 +874,7 @@ internal fun WorkspacesScreen(state: AppState, store: WorkflowStore, select: (St
                 groups.forEach { (bucket, sessions) ->
                     stickyHeader(key = "${ws.jid}:bucket:$bucket") {
                         Surface(Modifier.fillMaxWidth(), color = headerColor) {
-                            Text(if (multipleWorkspaces) "${ws.name} · ${recencyLabel(bucket)}" else recencyLabel(bucket),
+                            Text(sessionBucketHeader(recencyLabel(bucket), ws.name, crossWorkspaceMixed = false),
                                 Modifier.padding(horizontal = 12.dp, vertical = 8.dp), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 maxLines = 1, overflow = TextOverflow.Ellipsis)
                         }
@@ -882,7 +882,8 @@ internal fun WorkspacesScreen(state: AppState, store: WorkflowStore, select: (St
                     items(sessions, key = { "${ws.jid}:${it.id}" }) { sid ->
                         val messages = state.workflow.chats[SessionAddress.runtimeJid(ws.jid, sid.id)]?.messages.orEmpty()
                         SessionRow(ws, sid, ws.jid == state.data.selectedWorkspaceJid && sid.id == state.data.selectedSessionId,
-                            { select(ws.jid, sid.id) }, { store.pin(ws.jid, sid) }, { store.renameSession(ws.jid, sid, it) }, messages)
+                            { select(ws.jid, sid.id) }, { store.pin(ws.jid, sid) }, { store.renameSession(ws.jid, sid, it) }, messages,
+                            containerColor = headerColor)
                     }
                 }
             }
