@@ -234,27 +234,40 @@ class VaultStore(private val api: VaultService, parent: CoroutineScope, private 
     private var socketConnected = false
     private var lastPush = 0L
     private var needsReplay = true
+    private var loginJob: Job? = null
     private fun loginCommand(block: suspend () -> Unit): Job = scope.launch {
         if (state.value.loginWorking) return@launch
+        loginJob = coroutineContext.job
         mutable.update { it.copy(loginWorking = true, loginNetworkError = false, error = null) }
         try { block() }
         catch (e: CancellationException) { throw e }
-        catch (e: HappyClawApiError.UnsupportedEndpoint) { unsupported(e.capability) }
+        catch (e: HappyClawApiError.UnsupportedEndpoint) { ensureActive(); unsupported(e.capability) }
         catch (e: Exception) {
             e.rethrowIfCancellation(); ensureActive()
             if (e is HappyClawApiError.Unauthorized) unauthorized()
+            ensureActive()
             mutable.update { it.copy(loginNetworkError = true) }
-        } finally { mutable.update { it.copy(loginWorking = false) } }
+        } finally {
+            // A cancelled command may finish after another login has started.
+            if (loginJob === coroutineContext.job) {
+                loginJob = null
+                mutable.update { it.copy(loginWorking = false) }
+            }
+        }
     }
     private val answerRedactions = mutableMapOf<String, String>()
+    private fun clearLoginSession() {
+        pollJob?.cancel(); pollJob = null
+        answerRedactions.clear()
+    }
     fun startLogin() = loginCommand {
         val app = checkNotNull(state.value.selected)
         val previous = state.value.login
         if (previous?.sessionId != null && !previous.done) return@loginCommand
-        pollJob?.cancel(); pollJob = null
-        answerRedactions.clear()
+        clearLoginSession()
         val methods = app.login_helper?.methods.orEmpty()
         val saved = if (methods.isEmpty()) null else loginMethods.lastMethod(loginMethodOwner, app.id)
+        currentCoroutineContext().ensureActive()
         mutable.update { it.copy(login = VaultLoginState(app.id, methods = methods,
             selectedMethod = methods.firstOrNull { m -> m.id == saved }?.id ?: methods.firstOrNull()?.id,
             choosingMethod = methods.isNotEmpty())) }
@@ -275,21 +288,24 @@ class VaultStore(private val api: VaultService, parent: CoroutineScope, private 
         val login = checkNotNull(state.value.login)
         mutable.update { it.copy(login = login.copy(choosingMethod = false)) }
         val id = if (demo) "demo-login" else api.startLogin(login.appId, login.selectedMethod)
+        currentCoroutineContext().ensureActive()
         mutable.update { it.copy(login = login.copy(sessionId = id, choosingMethod = false)) }
         // Only method IDs are persisted, after a successful start; answers never enter DataStore.
         login.selectedMethod?.let { method ->
             try { loginMethods.saveMethod(loginMethodOwner, login.appId, method) }
             catch (e: java.io.IOException) { /* A preference write must not lose an active login. */ }
         }
+        currentCoroutineContext().ensureActive()
         if (demo) accept(HappyClawFixtures.loginQrEvents) else if (foreground) resumeLogin()
     }
     fun answerLogin(id: String, value: String) = loginCommand {
-        val login = checkNotNull(state.value.login)
+        val login = state.value.login ?: return@loginCommand
         val prompt = login.prompts.firstOrNull { it.id == id } ?: return@loginCommand
         if (login.done) return@loginCommand
         if (value.isNotEmpty() && (prompt.kind in listOf("password", "code") || prompt.id == "phone")) answerRedactions[value] = if (prompt.id == "phone") maskLoginPhone(value) else "[已隐藏]"
         mutable.update { it.copy(login = it.login?.redactDisplay(::redactLoginText)) }
         if (!demo) api.answerLogin(login.appId, checkNotNull(login.sessionId), id, value)
+        currentCoroutineContext().ensureActive()
         mutable.update { state -> state.copy(login = state.login?.let { current ->
             current.copy(prompts = current.prompts.filterNot { p -> p.id == id && p.seq == prompt.seq },
                 submitted = !current.done && current.prompts.none { it.seq > prompt.seq })
@@ -298,16 +314,27 @@ class VaultStore(private val api: VaultService, parent: CoroutineScope, private 
             accept(listOf(CredentialLoginEvent("result", login.seq + 1, keys = listOf("API_KEY"))))
         }
     }
-    fun cancelLogin() = loginCommand {
-        val login = state.value.login ?: return@loginCommand
-        if (!login.done && login.sessionId != null && !demo) api.cancelLogin(login.appId, login.sessionId)
-        pollJob?.cancel()
-        answerRedactions.clear()
-        mutable.update { it.copy(login = null) }
+    fun cancelLogin(): Job {
+        val login = state.value.login
+        val appId = login?.appId
+        val sessionId = login?.takeUnless { it.done || demo }?.sessionId
+        clearLoginSession()
+        loginJob?.cancel(); loginJob = null
+        mutable.update { it.copy(login = null, loginWorking = false, loginNetworkError = false) }
+
+        // Keep only the identifiers while cleanup runs, without locking the next login.
+        return scope.launch {
+            if (appId == null || sessionId == null) return@launch
+            try { api.cancelLogin(appId, sessionId) }
+            catch (e: Exception) {
+                e.rethrowIfCancellation(); ensureActive()
+                if (e is HappyClawApiError.Unauthorized) unauthorized()
+            }
+        }
     }
     fun dismissLogin() {
         if (!state.value.loginWorking && (state.value.login?.done == true || state.value.login?.sessionId == null)) {
-            answerRedactions.clear()
+            clearLoginSession()
             mutable.update { it.copy(login = null, loginNetworkError = false) }
         }
     }
@@ -372,7 +399,7 @@ class VaultStore(private val api: VaultService, parent: CoroutineScope, private 
                     }
                     delay(250)
                 } catch (e: CancellationException) { throw e }
-                catch (e: HappyClawApiError.UnsupportedEndpoint) { unsupported(e.capability); break }
+                catch (e: HappyClawApiError.UnsupportedEndpoint) { ensureActive(); unsupported(e.capability); break }
                 catch (e: Exception) {
                     e.rethrowIfCancellation(); ensureActive()
                     if (e is HappyClawApiError.Unauthorized) { unauthorized(); break }
@@ -386,12 +413,15 @@ class VaultStore(private val api: VaultService, parent: CoroutineScope, private 
     }
     fun retryLogin() = loginCommand {
         val login = state.value.login ?: return@loginCommand
-        // Cancel an active session before offering another method (server permits one per app).
-        if (!login.done && login.sessionId != null && !demo) api.cancelLogin(login.appId, login.sessionId)
-        pollJob?.cancel(); pollJob = null
-        answerRedactions.clear()
+        // The server permits one session per app. A missing session is already gone.
+        if (!login.done && login.sessionId != null && !demo) {
+            try { api.cancelLogin(login.appId, login.sessionId) }
+            catch (e: HappyClawApiError.ServerError) { if (e.status != 404) throw e }
+            currentCoroutineContext().ensureActive()
+        }
+        clearLoginSession()
         val methods = state.value.selected?.login_helper?.methods.orEmpty()
-        mutable.update { it.copy(login = VaultLoginState(login.appId, methods = methods,
+        mutable.update { it.copy(loginNetworkError = false, login = VaultLoginState(login.appId, methods = methods,
             selectedMethod = methods.firstOrNull { m -> m.id == login.selectedMethod }?.id ?: methods.firstOrNull()?.id,
             choosingMethod = methods.isNotEmpty())) }
         if (methods.isEmpty()) beginLogin()
