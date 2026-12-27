@@ -63,14 +63,17 @@ internal fun MainShell(model: AppViewModel, state: AppState, appearance: Appeara
         val imeOpen = WindowInsets.isImeVisible
         val safeInsets = appSystemInsets
         Row(Modifier.fillMaxSize()) {
-            if (wide) NavigationRail(containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
-                windowInsets = safeInsets.only(WindowInsetsSides.Vertical + WindowInsetsSides.Start), header = {
-                BrandMark(Modifier.padding(top = 12.dp, bottom = 24.dp).size(40.dp))
-            }) {
-                AppTab.entries.forEach { item ->
-                    NavigationRailItem(selected = item == tab, onClick = { navigate(item) },
-                        icon = { Icon(item.icon(), contentDescription = null) }, label = { Text(stringResource(item.label())) })
+            if (wide) {
+                NavigationRail(containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
+                    windowInsets = safeInsets.only(WindowInsetsSides.Vertical + WindowInsetsSides.Start), header = {
+                    BrandMark(Modifier.padding(top = 12.dp, bottom = 24.dp).size(40.dp))
+                }) {
+                    AppTab.entries.forEach { item ->
+                        NavigationRailItem(selected = item == tab, onClick = { navigate(item) },
+                            icon = { Icon(item.icon(), contentDescription = null) }, label = { Text(stringResource(item.label())) })
+                    }
                 }
+                VerticalDivider()
             }
             Scaffold(Modifier.weight(1f),
                 // One safe viewport for every destination: headers, lists, composers and FABs.
