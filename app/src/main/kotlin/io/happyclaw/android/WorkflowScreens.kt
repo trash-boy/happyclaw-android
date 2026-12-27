@@ -6,6 +6,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.animateContentSize
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.*
@@ -26,6 +27,7 @@ import androidx.compose.ui.platform.LocalDensity
 import io.happyclaw.domain.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.selection.SelectionContainer
@@ -34,6 +36,7 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalInspectionMode
@@ -187,10 +190,24 @@ internal fun ColumnScope.ChatConversation(state: AppState, store: WorkflowStore,
         }
     }
     if (hasAutomations) {
-        Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            ConversationFilter.entries.forEach { filter ->
-                FilterChip(selected = conversationFilter == filter, onClick = { conversationFilter = filter }, label = { Text(conversationFilterLabel(filter)) })
+        Column(modifier = Modifier.fillMaxWidth().padding(top = 4.dp)) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState())
+                    .padding(bottom = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                ConversationFilter.entries.forEach { filter ->
+                    FilterChip(
+                        selected = conversationFilter == filter,
+                        onClick = { conversationFilter = filter },
+                        label = { Text(conversationFilterLabel(filter)) },
+                    )
+                }
             }
+            HorizontalDivider(color = LocalHappyClawTokens.current.border.copy(alpha = 0.6f))
         }
     }
     if (sessions) InsetBottomSheet(onDismissRequest = { sessions = false }) {
@@ -299,11 +316,30 @@ internal fun ColumnScope.ChatConversation(state: AppState, store: WorkflowStore,
             chat.error?.let { error -> item { Text(error, color = MaterialTheme.colorScheme.error) } }
             item(key = "conversation-bottom") { Spacer(Modifier.height(1.dp)) }
         }
+        if (listState.canScrollBackward) {
+            Box(
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .fillMaxWidth()
+                    .height(12.dp)
+                    .background(
+                        Brush.verticalGradient(
+                            listOf(
+                                MaterialTheme.colorScheme.background,
+                                MaterialTheme.colorScheme.background.copy(alpha = 0f),
+                            ),
+                        ),
+                    ),
+            )
+        }
         if (!initialScroll && ChatScrollPolicy.showsJumpToBottom(distance, chat.streaming, follow.isFollowing, chat.messages.isNotEmpty() || chat.partial.isNotEmpty())) {
-            SmallFloatingActionButton(onClick = {
-                follow = ChatScrollPolicy.resolveFollow(follow, ChatScrollPolicy.Event.Reset)
-                scrollScope.launch { listState.scrollToItem((listState.layoutInfo.totalItemsCount - 1).coerceAtLeast(0)) }
-            }, modifier = Modifier.align(Alignment.BottomEnd).padding(8.dp)) { Text(stringResource(R.string.new_messages), Modifier.padding(horizontal = 12.dp)) }
+            JumpToBottomButton(
+                onClick = {
+                    follow = ChatScrollPolicy.resolveFollow(follow, ChatScrollPolicy.Event.Reset)
+                    scrollScope.launch { listState.scrollToItem((listState.layoutInfo.totalItemsCount - 1).coerceAtLeast(0)) }
+                },
+                modifier = Modifier.align(Alignment.BottomEnd).padding(8.dp),
+            )
         }
     }
     // Insets are owned by the shell NavHost (and preview root), avoiding double IME consumption.
@@ -798,10 +834,85 @@ internal fun autocompleteMatches(text: String, state: AppState): Pair<ComposerTr
 }
 
 @Composable
-private fun Autocomplete(match: Pair<ComposerTrigger, List<Pair<String, String>>>?, text: String, apply: (String) -> Unit) {
+internal fun JumpToBottomButton(onClick: () -> Unit, modifier: Modifier = Modifier) {
+    val tokens = LocalHappyClawTokens.current
+    Surface(
+        onClick = onClick,
+        modifier = modifier,
+        shape = CircleShape,
+        color = tokens.elevated,
+        contentColor = tokens.textPrimary,
+        shadowElevation = if (tokens.isDark) 2.dp else 3.dp,
+        border = BorderStroke(1.dp, tokens.border.copy(alpha = 0.75f)),
+    ) {
+        Row(
+            modifier = Modifier.padding(start = 10.dp, end = 14.dp, top = 8.dp, bottom = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            Icon(
+                imageVector = Icons.Rounded.KeyboardArrowDown,
+                contentDescription = null,
+                modifier = Modifier.size(18.dp),
+                tint = tokens.accent,
+            )
+            Text(
+                text = stringResource(R.string.new_messages),
+                style = MaterialTheme.typography.labelMedium,
+                color = tokens.textPrimary,
+                maxLines = 1,
+            )
+        }
+    }
+}
+
+@Composable
+internal fun Autocomplete(match: Pair<ComposerTrigger, List<Pair<String, String>>>?, text: String, apply: (String) -> Unit) {
     val (trigger, options) = match ?: return
-    LazyColumn(Modifier.heightIn(max = 130.dp).fillMaxWidth()) {
-        items(options, key = { it.second }) { (label, replacement) -> TextButton(onClick = { apply(text.take(trigger.start) + replacement) }) { Text(label) } }
+    val tokens = LocalHappyClawTokens.current
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(16.dp),
+        color = tokens.elevated,
+        shadowElevation = if (tokens.isDark) 0.dp else 2.dp,
+        border = BorderStroke(1.dp, tokens.border.copy(alpha = 0.7f)),
+    ) {
+        LazyColumn(
+            modifier = Modifier.heightIn(max = 156.dp).fillMaxWidth(),
+            contentPadding = PaddingValues(vertical = 4.dp),
+        ) {
+            itemsIndexed(options, key = { _, item -> item.second }) { index, (label, replacement) ->
+                if (index > 0) {
+                    HorizontalDivider(
+                        modifier = Modifier.padding(horizontal = 12.dp),
+                        color = tokens.border.copy(alpha = 0.4f),
+                    )
+                }
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable { apply(text.take(trigger.start) + replacement) }
+                        .padding(horizontal = 14.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Icon(
+                        imageVector = if (trigger.slash) Icons.Rounded.AutoAwesome else Icons.Rounded.Description,
+                        contentDescription = null,
+                        modifier = Modifier.size(16.dp),
+                        tint = if (trigger.slash) tokens.accent else MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Text(
+                        text = label,
+                        modifier = Modifier.weight(1f),
+                        style = if (trigger.slash) MaterialTheme.typography.bodyMedium.copy(fontFamily = FontFamily.Monospace) else MaterialTheme.typography.bodyMedium,
+                        color = tokens.textPrimary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+        }
     }
 }
 

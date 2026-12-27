@@ -3,6 +3,7 @@ package io.happyclaw.android
 import androidx.compose.animation.animateContentSize
 import androidx.compose.foundation.*
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.shape.*
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material.icons.Icons
@@ -12,8 +13,10 @@ import io.happyclaw.design.HappyClawSwitch
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.KeyEventType
@@ -118,8 +121,14 @@ internal fun FloatingComposer(chat: ChatSessionState, store: WorkflowStore, targ
     if (fieldValue.text != chat.draft) {
         fieldValue = TextFieldValue(chat.draft, TextRange(chat.draft.length))
     }
-    Surface(Modifier.fillMaxWidth(), shape = RoundedCornerShape(24.dp), color = tokens.elevated, tonalElevation = 3.dp, shadowElevation = 6.dp,
-        border = BorderStroke(1.dp, tokens.border.copy(alpha = .7f))) {
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(24.dp),
+        color = tokens.elevated,
+        tonalElevation = 0.dp,
+        shadowElevation = if (tokens.isDark) 0.dp else 1.dp,
+        border = BorderStroke(1.dp, tokens.border.copy(alpha = 0.75f)),
+    ) {
         BoxWithConstraints(Modifier.fillMaxWidth()) {
             // In narrow Jituo split-screen windows, place secondary controls on a bottom row
             // (inspired by Alma's ComposerBarLayout) so the text field always retains full width.
@@ -231,12 +240,50 @@ internal fun FloatingComposer(chat: ChatSessionState, store: WorkflowStore, targ
                     }
                 }
                 if (chat.streaming && followUpsSupported) {
-                    Surface(shape = CircleShape, color = tokens.surface) {
-                        Row(Modifier.padding(2.dp)) {
-                            listOf(FollowUpMode.queue to R.string.queue, FollowUpMode.steer to R.string.steer).forEach { (value, label) ->
-                                Surface(onClick = { mode(value) }, shape = CircleShape, color = if (chat.mode == value) tokens.elevated else tokens.surface) {
-                                    Text(stringResource(label), Modifier.padding(horizontal = if (BuildConfig.JITUO) 14.dp else 8.dp, vertical = if (BuildConfig.JITUO) 10.dp else 8.dp),
-                                        style = MaterialTheme.typography.labelSmall, color = if (chat.mode == value) tokens.textPrimary else tokens.textSecondary)
+                    HorizontalDivider(
+                        modifier = Modifier.padding(horizontal = 4.dp),
+                        color = tokens.border.copy(alpha = 0.45f),
+                    )
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 4.dp, vertical = 2.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Surface(
+                            shape = CircleShape,
+                            color = tokens.surface,
+                            border = BorderStroke(1.dp, tokens.border.copy(alpha = 0.55f)),
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(3.dp),
+                                horizontalArrangement = Arrangement.spacedBy(2.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                listOf(FollowUpMode.queue to R.string.queue, FollowUpMode.steer to R.string.steer).forEach { (value, label) ->
+                                    val selected = chat.mode == value
+                                    Surface(
+                                        modifier = Modifier
+                                            .clip(CircleShape)
+                                            .selectable(
+                                                selected = selected,
+                                                role = Role.RadioButton,
+                                                onClick = { mode(value) },
+                                            ),
+                                        shape = CircleShape,
+                                        color = if (selected) tokens.elevated else Color.Transparent,
+                                        border = if (selected) BorderStroke(0.5.dp, tokens.border.copy(alpha = 0.6f)) else null,
+                                    ) {
+                                        Text(
+                                            stringResource(label),
+                                            modifier = Modifier.padding(
+                                                horizontal = if (BuildConfig.JITUO) 14.dp else 12.dp,
+                                                vertical = if (BuildConfig.JITUO) 10.dp else 6.dp,
+                                            ),
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = if (selected) tokens.textPrimary else tokens.textSecondary,
+                                        )
+                                    }
                                 }
                             }
                         }
