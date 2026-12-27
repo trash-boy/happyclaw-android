@@ -33,9 +33,31 @@ class ConversationOrganizationUiTest {
         var checks = 0
         frames(view) { frame ->
             when (frame) {
-                5 -> { collapsedHeight = textNode(view, message.content).boundsInRoot.height; clickText(view, "展开"); checks++ }
-                10 -> { assertTrue(textNode(view, message.content).boundsInRoot.height > collapsedHeight); clickText(view, "收起"); checks++ }
-                15 -> { assertEquals(collapsedHeight, textNode(view, message.content).boundsInRoot.height, .1f); assertNotNull(textNode(view, "展开")); checks++ }
+                5 -> {
+                    val contentBounds = textNode(view, message.content).boundsInRoot
+                    val expandBounds = textNode(view, "展开").boundsInRoot
+                    val toggleBounds = clickableTextNode(view, "展开").boundsInRoot
+                    collapsedHeight = contentBounds.height
+                    assertEquals("Expand label must align left with message content", contentBounds.left, expandBounds.left, 1f)
+                    val density = view.resources.displayMetrics.density
+                    assertTrue("Expand toggle must stay below 36 dp", toggleBounds.height < 36f * density)
+                    assertTrue("Gap between collapsed text and expand label must stay within 12 dp", expandBounds.top - contentBounds.bottom <= 12f * density)
+                    clickText(view, "展开")
+                    checks++
+                }
+                10 -> {
+                    val contentBounds = textNode(view, message.content).boundsInRoot
+                    val collapseBounds = textNode(view, "收起").boundsInRoot
+                    assertTrue(contentBounds.height > collapsedHeight)
+                    assertEquals("Collapse label must align left with message content", contentBounds.left, collapseBounds.left, 1f)
+                    clickText(view, "收起")
+                    checks++
+                }
+                15 -> {
+                    assertEquals(collapsedHeight, textNode(view, message.content).boundsInRoot.height, .1f)
+                    assertNotNull(textNode(view, "展开"))
+                    checks++
+                }
             }
         }
         assertEquals(3, checks)
@@ -145,9 +167,12 @@ class ConversationOrganizationUiTest {
     private fun textNode(view: ComposeView, text: String) = nodes(view).first { hasText(it, text) }
     private fun textNodeContaining(view: ComposeView, text: String) = nodes(view).first { hasText(it, text, false) }
     private fun hasTextContaining(view: ComposeView, text: String) = nodes(view).any { hasText(it, text, false) }
-    private fun clickText(view: ComposeView, text: String) {
+    private fun clickableTextNode(view: ComposeView, text: String): SemanticsNode {
         fun contains(node: SemanticsNode): Boolean = hasText(node, text) || node.children.any(::contains)
-        val action = nodes(view).last { it.config.contains(SemanticsActions.OnClick) && contains(it) }.config[SemanticsActions.OnClick]
+        return nodes(view).last { it.config.contains(SemanticsActions.OnClick) && contains(it) }
+    }
+    private fun clickText(view: ComposeView, text: String) {
+        val action = clickableTextNode(view, text).config[SemanticsActions.OnClick]
         assertTrue(action.action!!.invoke())
     }
     private fun frames(view: ComposeView, onFrame: (Int) -> Unit) {
