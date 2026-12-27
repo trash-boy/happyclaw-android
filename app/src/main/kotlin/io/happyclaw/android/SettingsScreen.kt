@@ -1,19 +1,25 @@
 package io.happyclaw.android
 
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import io.happyclaw.design.HappyClawSwitch
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.*
 import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import io.happyclaw.design.*
@@ -55,16 +61,110 @@ private fun HCBrandAccentPreset.label() = when (this) {
     HCBrandAccentPreset.emerald -> R.string.accent_emerald
 }
 
+internal const val CHOICE_PICKER_INLINE_LIMIT = 4
+
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun <T> ChoicePicker(title: String, selected: T, choices: List<T>, label: @Composable (T) -> String, select: (T) -> Unit) {
-    var expanded by remember { mutableStateOf(false) }
-    Column {
+    val tokens = LocalHappyClawTokens.current
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
         Text(title, style = MaterialTheme.typography.labelLarge)
-        Box {
-            OutlinedButton(onClick = { expanded = true }, Modifier.fillMaxWidth()) { Text(label(selected)) }
-            DropdownMenu(expanded, { expanded = false }) {
+        if (choices.size <= CHOICE_PICKER_INLINE_LIMIT) {
+            FlowRow(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
                 choices.forEach { option ->
-                    DropdownMenuItem(text = { Text(label(option)) }, onClick = { expanded = false; select(option) })
+                    val isSelected = option == selected
+                    FilterChip(
+                        selected = isSelected,
+                        onClick = { select(option) },
+                        label = { Text(label(option), maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                        leadingIcon = if (isSelected) {
+                            {
+                                Icon(
+                                    imageVector = Icons.Rounded.Check,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(FilterChipDefaults.IconSize),
+                                )
+                            }
+                        } else null,
+                        colors = FilterChipDefaults.filterChipColors(
+                            containerColor = tokens.elevated,
+                            labelColor = tokens.textSecondary,
+                            selectedContainerColor = tokens.accentSoft,
+                            selectedLabelColor = tokens.textPrimary,
+                            selectedLeadingIconColor = tokens.accent,
+                        ),
+                        border = FilterChipDefaults.filterChipBorder(
+                            enabled = true,
+                            selected = isSelected,
+                            borderColor = tokens.border.copy(alpha = 0.8f),
+                            selectedBorderColor = tokens.accent.copy(alpha = 0.6f),
+                        ),
+                    )
+                }
+            }
+        } else {
+            var expanded by remember { mutableStateOf(false) }
+            Box {
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = tokens.elevated,
+                    border = BorderStroke(
+                        1.dp,
+                        if (expanded) tokens.accent.copy(alpha = 0.7f) else tokens.border.copy(alpha = 0.8f),
+                    ),
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .clickable(role = Role.DropdownList, onClick = { expanded = true })
+                            .widthIn(min = 180.dp, max = 320.dp)
+                            .heightIn(min = 44.dp)
+                            .padding(horizontal = 14.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Text(
+                            text = label(selected),
+                            modifier = Modifier.weight(1f, fill = false).padding(end = 8.dp),
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = tokens.textPrimary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        Icon(
+                            imageVector = if (expanded) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
+                            contentDescription = null,
+                            modifier = Modifier.size(20.dp),
+                            tint = tokens.textSecondary,
+                        )
+                    }
+                }
+                DropdownMenu(expanded, { expanded = false }) {
+                    choices.forEach { option ->
+                        val isSelected = option == selected
+                        DropdownMenuItem(
+                            text = {
+                                Text(
+                                    text = label(option),
+                                    color = if (isSelected) tokens.accent else tokens.textPrimary,
+                                )
+                            },
+                            trailingIcon = if (isSelected) {
+                                {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Check,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(18.dp),
+                                        tint = tokens.accent,
+                                    )
+                                }
+                            } else null,
+                            onClick = { expanded = false; select(option) },
+                        )
+                    }
                 }
             }
         }

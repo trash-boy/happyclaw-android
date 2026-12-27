@@ -14,6 +14,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalHapticFeedback
@@ -118,8 +119,48 @@ internal fun ShimmerBadge() {
 
 @Composable
 internal fun SearchField(value: String, onChange: (String) -> Unit, label: String) {
-    OutlinedTextField(value, onChange, Modifier.fillMaxWidth(), placeholder = { Text(label) },
-        leadingIcon = { Icon(Icons.Rounded.Search, null) }, singleLine = true, shape = RoundedCornerShape(12.dp))
+    val tokens = LocalHappyClawTokens.current
+    val fillColor = tokens.textPrimary.copy(alpha = if (tokens.isDark) 0.08f else 0.06f)
+    val focusedFillColor = tokens.textPrimary.copy(alpha = if (tokens.isDark) 0.11f else 0.08f)
+    val clearLabel = stringResource(R.string.clear_search)
+    TextField(
+        value = value,
+        onValueChange = onChange,
+        modifier = Modifier.fillMaxWidth(),
+        placeholder = { Text(label, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+        leadingIcon = { Icon(Icons.Rounded.Search, contentDescription = null) },
+        trailingIcon = if (value.isNotEmpty()) {
+            {
+                IconButton(onClick = { onChange("") }) {
+                    Icon(
+                        imageVector = Icons.Rounded.Close,
+                        contentDescription = clearLabel,
+                        modifier = Modifier.size(18.dp),
+                    )
+                }
+            }
+        } else null,
+        singleLine = true,
+        shape = RoundedCornerShape(12.dp),
+        colors = TextFieldDefaults.colors(
+            focusedTextColor = tokens.textPrimary,
+            unfocusedTextColor = tokens.textPrimary,
+            focusedContainerColor = focusedFillColor,
+            unfocusedContainerColor = fillColor,
+            disabledContainerColor = fillColor,
+            cursorColor = tokens.accent,
+            focusedIndicatorColor = Color.Transparent,
+            unfocusedIndicatorColor = Color.Transparent,
+            disabledIndicatorColor = Color.Transparent,
+            errorIndicatorColor = Color.Transparent,
+            focusedLeadingIconColor = tokens.textMuted,
+            unfocusedLeadingIconColor = tokens.textMuted,
+            focusedTrailingIconColor = tokens.textSecondary,
+            unfocusedTrailingIconColor = tokens.textMuted,
+            focusedPlaceholderColor = tokens.textMuted,
+            unfocusedPlaceholderColor = tokens.textMuted,
+        ),
+    )
 }
 
 @OptIn(ExperimentalFoundationApi::class)

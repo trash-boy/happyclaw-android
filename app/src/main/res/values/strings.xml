@@ -164,6 +164,7 @@
     <string name="scheduled">定时自动化</string>
     <string name="work_items">工作项队列</string>
     <string name="search">搜索名称或指令</string>
+    <string name="clear_search">清空搜索</string>
     <string name="waiting_human">等待确认</string>
     <string name="silent_mode">安静模式</string>
     <string name="run_now">立即运行</string>
