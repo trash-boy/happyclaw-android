@@ -329,6 +329,125 @@ class AppStoreTest {
         assertEquals(user, store.state.value.currentUser)
     }
 
+    private class WakeMonitor : NetworkMonitor {
+        override val available = MutableStateFlow(false)
+        override val changes = MutableSharedFlow<Unit>(extraBufferCapacity = 1)
+        val tracker = DefaultNetworkTracker<String>(
+            availability = { available.value = it },
+            change = { check(changes.tryEmit(Unit)) },
+        )
+    }
+
+    @Test fun validationAfterFailedHotspotWakeRecoversAndRouteChangeRedialsOnce() = runTest {
+        val monitor = WakeMonitor()
+        credentials.value = saved
+        var attempts = 0
+        service.beforeMe = { attempts++ }
+        service.meError = IOException("not routed yet")
+        val store = store(autoRestore = true, monitor = monitor)
+        advanceUntilIdle()
+        monitor.tracker.onAvailable(1)
+        monitor.tracker.onValidation(1, false)
+        val initialLink = LinkSnapshot<String>(emptySet(), emptyList(), emptySet())
+        monitor.tracker.onLink(1, initialLink)
+        advanceUntilIdle()
+        assertEquals(2, attempts)
+        assertTrue(store.state.value.offline)
+        assertEquals(0, sockets)
+
+        service.meError = null
+        monitor.tracker.onValidation(1, true)
+        advanceUntilIdle()
+        assertEquals(3, attempts)
+        assertFalse(store.state.value.offline)
+        assertEquals(1, sockets)
+        monitor.tracker.onValidation(1, true)
+        monitor.tracker.onLink(1, initialLink)
+        advanceUntilIdle()
+        assertEquals(0, socketReconnects)
+        val routed = initialLink.copy(routes = setOf("default"))
+        monitor.tracker.onLink(1, routed)
+        advanceUntilIdle()
+        monitor.tracker.onLink(1, routed)
+        advanceUntilIdle()
+        assertEquals(1, socketReconnects)
+    }
+
+    @Test fun changesDuringFailedRetryCoalesceWithoutParallelSessionChecks() = runTest {
+        val monitor = WakeMonitor()
+        credentials.value = saved
+        service.meError = IOException("offline")
+        val store = store(autoRestore = true, monitor = monitor)
+        advanceUntilIdle()
+        val gate = CompletableDeferred<Unit>()
+        var attempts = 0
+        service.meError = null
+        service.beforeMe = {
+            if (++attempts == 1) {
+                gate.await()
+                throw IOException("previous path")
+            }
+        }
+        monitor.tracker.onAvailable(1)
+        runCurrent()
+        monitor.tracker.onValidation(1, true)
+        runCurrent()
+        monitor.tracker.onLink(1, LinkSnapshot(emptySet(), emptyList(), emptySet()))
+        monitor.tracker.onLink(1, LinkSnapshot(emptySet(), emptyList(), setOf("default")))
+        runCurrent()
+        assertEquals(1, attempts)
+        assertTrue(store.state.value.offline)
+        gate.complete(Unit)
+        advanceUntilIdle()
+        assertEquals(2, attempts)
+        assertFalse(store.state.value.offline)
+        assertEquals(1, sockets)
+    }
+
+    @Test fun validationDuringRestoreCannotRetryAnExpiredSession() = runTest {
+        val monitor = WakeMonitor()
+        credentials.value = saved
+        val gate = CompletableDeferred<Unit>()
+        var attempts = 0
+        service.beforeMe = { attempts++; gate.await() }
+        service.meError = HappyClawApiError.Unauthorized()
+        val store = store(autoRestore = true, monitor = monitor)
+        runCurrent()
+        monitor.tracker.onAvailable(1)
+        monitor.tracker.onValidation(1, true)
+        runCurrent()
+        gate.complete(Unit)
+        advanceUntilIdle()
+        assertEquals(1, attempts)
+        assertEquals(ConnectionState.signedOut, store.state.value.connection)
+        assertNull(credentials.value)
+        assertEquals(0, sockets)
+    }
+
+    @Test fun networkChangeCannotReviveCancelledRestoreAfterEnteringDemo() = runTest {
+        val monitor = WakeMonitor()
+        credentials.value = saved
+        val gate = CompletableDeferred<Unit>()
+        var attempts = 0
+        service.beforeMe = {
+            attempts++
+            withContext(NonCancellable) { gate.await() }
+            throw IOException("old network")
+        }
+        val store = store(autoRestore = true, monitor = monitor)
+        runCurrent()
+        monitor.tracker.onAvailable(1)
+        monitor.tracker.onValidation(1, true)
+        runCurrent()
+        store.enterDemoMode()
+        gate.complete(Unit)
+        advanceUntilIdle()
+        assertEquals(1, attempts)
+        assertTrue(store.state.value.isDemo)
+        assertEquals(HappyClawFixtures.demoUser, store.state.value.currentUser)
+        assertEquals(0, sockets)
+    }
+
     @Test fun refreshFailureKeepsRecoveryVisibleAfterBannerDismiss() = runTest {
         val store = store()
         store.signIn(saved.serverURL, "alice", "password"); advanceUntilIdle()

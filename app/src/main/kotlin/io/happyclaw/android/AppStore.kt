@@ -74,6 +74,7 @@ class AppStore(
     private var socket: AppSocket? = null
     private var activeCredentials: ServerCredentials? = null
     private var retryJob: Job? = null
+    private var networkRevision = 0L
     private var wasSuspended = false
     private val refreshJobs = mutableMapOf<AppTab, Job>()
 
@@ -95,22 +96,10 @@ class AppStore(
         networkMonitor?.let { monitor ->
             scope.launch {
                 monitor.available.distinctUntilChanged().collect { available ->
-                    if (available && state.value.offline && activeCredentials != null) retrySavedSession()
-                    else if (available && state.value.connection == ConnectionState.connected && !state.value.isDemo) {
-                        socket?.reconnect()
-                        workflows.loadSession()
-                    }
+                    if (available) onNetworkReady()
                 }
             }
-            scope.launch {
-                monitor.changes.collect {
-                    if (state.value.offline && activeCredentials != null) retrySavedSession()
-                    else if (state.value.connection == ConnectionState.connected && !state.value.isDemo) {
-                        socket?.reconnect()
-                        workflows.loadSession()
-                    }
-                }
-            }
+            scope.launch { monitor.changes.collect { onNetworkReady() } }
         }
 
         scope.launch {
@@ -154,6 +143,30 @@ class AppStore(
         return old
     }
 
+    private fun onNetworkReady() {
+        networkRevision++
+        if (state.value.offline && activeCredentials != null) retrySavedSession()
+        else if (state.value.connection == ConnectionState.connected && !state.value.isDemo) {
+            socket?.reconnect()
+            workflows.loadSession()
+        }
+    }
+
+    // A validation or link change can arrive while the previous path's request is still
+    // running. Coalesce those signals into one new attempt only if that request fails.
+    private suspend fun validateSavedSession(client: AppService): UserPublic {
+        while (true) {
+            val revision = networkRevision
+            try {
+                return client.me()
+            } catch (e: Exception) {
+                e.rethrowIfCancellation()
+                currentCoroutineContext().ensureActive()
+                if (revision == networkRevision || e is HappyClawApiError.Unauthorized) throw e
+            }
+        }
+    }
+
     fun restoreSavedSession(): Job {
         retire()?.close()
         mutableState.update { it.copy(restoring = true) }
@@ -173,7 +186,7 @@ class AppStore(
                 mutableState.update { it.copy(serverURL = saved.serverURL, restoring = false,
                     connection = ConnectionState.connected,
                     data = cached ?: StateSnapshot()) }
-                val user = client.me()
+                val user = validateSavedSession(client)
                 ensureActive()
                 if (user.username != saved.username) {
                     persistence.withLock { snapshots.clear(saved) }
@@ -204,7 +217,7 @@ class AppStore(
         val client = service ?: return null
         return sessionScope.launch {
             try {
-                val user = client.me()
+                val user = validateSavedSession(client)
                 ensureActive()
                 if (user.username != saved.username) {
                     persistence.withLock { snapshots.clear(saved) }
