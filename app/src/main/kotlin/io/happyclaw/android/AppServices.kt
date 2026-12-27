@@ -45,7 +45,7 @@ class ApiAppSocket(private val socket: HappyClawWebSocketClient) : AppSocket {
 
 interface NetworkMonitor {
     val available: Flow<Boolean>
-    /** Emits when the active default network switches (e.g., car hotspot <-> 5G handoff). */
+    /** Signals a default network handoff, successful validation, or an IP, DNS or route change. */
     val changes: Flow<Unit> get() = kotlinx.coroutines.flow.emptyFlow()
 }
 
