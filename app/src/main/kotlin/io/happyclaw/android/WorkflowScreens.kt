@@ -296,8 +296,16 @@ internal fun ColumnScope.ChatConversation(state: AppState, store: WorkflowStore,
         (if (showStandaloneStream) 1 else 0) + (if (chat.error != null) 1 else 0)
     ChatBottomPositioning(key, listState, chat, itemCount, initialScroll, follow.isFollowing,
         freshPageReady = chat.latestPageLoaded || state.isDemo) { initialScroll = false }
-    Box(Modifier.weight(1f).fillMaxWidth()) {
-        LazyColumn(Modifier.fillMaxSize(), state = listState, verticalArrangement = Arrangement.spacedBy(10.dp), contentPadding = PaddingValues(vertical = 12.dp)) {
+    // Content padding scrolls away. Keep the top inset outside the viewport below the filters.
+    val timelineInset = 12.dp
+    val filterGap = if (hasAutomations) timelineInset else 0.dp
+    Box(Modifier.weight(1f).fillMaxWidth().padding(top = filterGap)) {
+        LazyColumn(
+            modifier = Modifier.fillMaxSize(),
+            state = listState,
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+            contentPadding = PaddingValues(top = timelineInset - filterGap, bottom = timelineInset),
+        ) {
             if (chat.hasMore) item(key = "load-older") { TextButton(onClick = {
                 // Anchor the first visible message, including when the pagination button disappears.
                 val ids = chat.messages.map { it.id }.toSet()
@@ -328,7 +336,7 @@ internal fun ColumnScope.ChatConversation(state: AppState, store: WorkflowStore,
                 modifier = Modifier
                     .align(Alignment.TopCenter)
                     .fillMaxWidth()
-                    .height(12.dp)
+                    .height(if (hasAutomations) 24.dp else 12.dp)
                     .background(
                         Brush.verticalGradient(
                             listOf(
