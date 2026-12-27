@@ -93,6 +93,104 @@ class WorkflowStoreTest {
         assertFalse(s.chat().loading)
     }
 
+    @Test fun slowFilesCoalesceRunFinishedDelayedCheckAndGapsIntoOneLatestPage() = runTest {
+        val s = live()
+        val before = api.messageCalls
+        val files = CompletableDeferred<Unit>()
+        var fileCalls = 0
+        api.beforeFiles = { fileCalls++; files.await() }
+        api.beforeSkills = { throw IOException("skills unavailable") }
+        val prompt = msg("prompt", 1)
+        api.page = HappyClawApiClient.MessagesPage(listOf(prompt), false)
+        s.event(HappyClawSocketEvent.Connected)
+        assertEquals(listOf(prompt), s.chat().messages)
+        assertTrue(s.chat().loading)
+        assertEquals(1, fileCalls)
+
+        s.event(HappyClawSocketEvent.RunStarted(key, "r"))
+        s.delta("text_delta", "answer")
+        s.event(HappyClawSocketEvent.RunFinished(key, "r"))
+        assertEquals("reply-r", s.chat().messages.last().id)
+        repeat(12) {
+            s.event(HappyClawSocketEvent.Resumed(it, true))
+            s.event(HappyClawSocketEvent.RunFinished(key, "r"))
+        }
+        advanceTimeBy(1_000); runCurrent()
+        assertEquals(before + 1, api.messageCalls)
+        val reply = msg("db", 2, "answer", true, "r", "sdk_final")
+        api.page = HappyClawApiClient.MessagesPage(listOf(prompt, reply), false)
+        files.complete(Unit); advanceUntilIdle()
+
+        assertEquals(before + 2, api.messageCalls)
+        assertEquals(1, fileCalls)
+        assertEquals("skills unavailable", s.chat().error)
+        assertEquals(listOf("prompt", "db"), s.chat().messages.map { it.id })
+        assertEquals(1, s.chat().messages.count { it.content == "answer" })
+        assertFalse(s.chat().loading)
+        advanceTimeBy(10_000); runCurrent()
+        assertEquals(before + 2, api.messageCalls)
+    }
+
+    @Test fun duplicateLoadsAndIdleSnapshotsDoNotEnqueueHistory() = runTest {
+        val s = live()
+        val before = api.messageCalls
+        val gate = CompletableDeferred<Unit>()
+        api.beforeMessages = { gate.await() }
+        s.workflows.loadSession()
+        repeat(5) {
+            assertNull(s.workflows.loadSession())
+            assertNull(s.workflows.loadSession(older = true))
+            s.event(HappyClawSocketEvent.Connected)
+            s.event(HappyClawSocketEvent.Resumed(it, false))
+            s.event(HappyClawSocketEvent.ActiveRunSnapshot(emptyList(), emptyList()))
+        }
+        gate.complete(Unit); advanceUntilIdle()
+        assertEquals(before + 1, api.messageCalls)
+        assertFalse(s.chat().loading)
+        s.event(HappyClawSocketEvent.Resumed(0, true)); advanceUntilIdle()
+        assertEquals(before + 2, api.messageCalls)
+    }
+
+    @Test fun delayedRunCheckStillFindsReplyWhenImmediateRefreshWasTooEarly() = runTest {
+        val s = live()
+        val before = api.messageCalls
+        val skills = CompletableDeferred<Unit>()
+        api.beforeSkills = { skills.await() }
+        s.event(HappyClawSocketEvent.RunFinished(key, "run"))
+        advanceTimeBy(701); runCurrent()
+        assertEquals(before + 1, api.messageCalls)
+        assertTrue(s.chat().messages.isEmpty())
+        api.page = HappyClawApiClient.MessagesPage(listOf(msg("persisted", 2, assistant = true)), false)
+        skills.complete(Unit); advanceUntilIdle()
+        assertEquals("persisted", s.chat().messages.single().id)
+        assertEquals(before + 2, api.messageCalls)
+    }
+
+    @Test fun failedLoadDrainsOnceAndGapsDuringThatRequestGetOneMorePage() = runTest {
+        val s = live()
+        val before = api.messageCalls
+        val first = CompletableDeferred<Unit>()
+        val second = CompletableDeferred<Unit>()
+        api.beforeMessages = {
+            when (api.messageCalls - before) {
+                1 -> { first.await(); throw IOException("first page failed") }
+                2 -> second.await()
+                else -> Unit
+            }
+        }
+        s.workflows.loadSession()
+        repeat(4) { s.event(HappyClawSocketEvent.Resumed(0, true)) }
+        first.complete(Unit); runCurrent()
+        assertTrue(s.chat().loading)
+        assertEquals(before + 2, api.messageCalls)
+        repeat(4) { s.event(HappyClawSocketEvent.Resumed(0, true)) }
+        second.complete(Unit); advanceUntilIdle()
+        assertEquals(before + 3, api.messageCalls)
+        assertFalse(s.chat().loading)
+        assertNull(s.chat().error)
+        assertTrue(s.chat().messages.isEmpty())
+    }
+
     @Test fun renameSessionMirrorsSwiftTrimmingLimitAndOnlyCommitsAfterSuccess() = runTest {
         val s = live()
         val session = s.state.value.data.sessionsByWorkspace[ws]!!.first()
@@ -379,6 +477,72 @@ class WorkflowStoreTest {
         assertNotEquals(session.id, s.state.value.data.selectedSessionId)
     }
 
+    @Test fun compensationDuringPaginationKeepsTheAnchorAndOldestPageCursor() = runTest {
+        val anchor = msg("anchor", 3).copy(ingestSequence = 100)
+        val tail = msg("tail", 3).copy(ingestSequence = 101)
+        val older = msg("older", 1).copy(ingestSequence = 99)
+        val reply = msg("final", 4, assistant = true, turn = "run").copy(ingestSequence = 102)
+        for (event in listOf(HappyClawSocketEvent.Resumed(1, true), HappyClawSocketEvent.RunFinished(key, "run"),
+            HappyClawSocketEvent.ActiveRunSnapshot(emptyList(), emptyList()))) {
+            api.page = HappyClawApiClient.MessagesPage(listOf(anchor, tail), true)
+            api.older = HappyClawApiClient.MessagesPage(listOf(older, anchor), false)
+            val s = live()
+            val before = api.messageCalls
+            val gate = CompletableDeferred<Unit>()
+            api.beforeMessages = { gate.await() }
+            s.workflows.loadSession(older = true)
+            assertEquals(anchor.timestamp, api.before)
+            assertEquals(100L, api.beforeSequence)
+            if (event is HappyClawSocketEvent.ActiveRunSnapshot) {
+                s.event(HappyClawSocketEvent.RunStarted(key, "run"))
+                s.delta("text_delta", "unfinished")
+            }
+            s.event(event)
+            advanceTimeBy(750); runCurrent()
+            assertEquals(before + 1, api.messageCalls)
+            api.page = HappyClawApiClient.MessagesPage(listOf(tail, reply), true)
+            gate.complete(Unit); advanceUntilIdle()
+            assertEquals(before + 2, api.messageCalls)
+            assertNull(api.before); assertNull(api.beforeSequence)
+            assertEquals(listOf(older, anchor, tail, reply), s.chat().messages)
+            assertEquals(1, conversationRows(s.chat().messages).indexOfFirst { it.contains(anchor.id) })
+            assertFalse(s.chat().hasMore)
+            assertNull(s.workflows.loadSession(older = true))
+            assertFalse(s.chat().loading)
+            assertFalse(s.chat().streaming)
+            assertTrue(s.chat().latestPageLoaded)
+        }
+    }
+
+    @Test fun onlyPaginatedHistoryPreservesAnAmbiguousTimestampBoundary() {
+        val anchor = msg("anchor", 1)
+        val tail = msg("tail", 1)
+        assertEquals(listOf(tail), mergeMessageLists(listOf(tail), listOf(anchor)))
+        assertEquals(listOf(anchor, tail), mergeMessageLists(listOf(tail), listOf(anchor), paginated = true))
+        val first = tail.copy(ingestSequence = 100)
+        val missingInsidePage = anchor.copy(ingestSequence = 101)
+        val last = msg("last", 2).copy(ingestSequence = 102)
+        assertEquals(listOf(first, last), mergeMessageLists(listOf(first, last), listOf(missingInsidePage), paginated = true))
+    }
+
+    @Test fun pendingHydrationFollowsItsSessionAcrossSelectionChanges() = runTest {
+        val s = live()
+        val gate = CompletableDeferred<Unit>()
+        api.hydrationRequests.clear()
+        api.hydration = SessionHydrationPayload(listOf(msg("old", 1)), false, null, emptyList(), null)
+        api.beforeFiles = { gate.await(); throw IOException("files unavailable") }
+        s.workflows.loadSession()
+        s.event(HappyClawSocketEvent.Resumed(1, true))
+        s.selectSession(ws, "s2")
+        assertEquals(listOf("s1", "s2"), api.hydrationRequests)
+        api.hydration = SessionHydrationPayload(listOf(msg("new", 2)), false, null, emptyList(), null)
+        gate.complete(Unit); advanceUntilIdle()
+        assertEquals(listOf("s1", "s2", "s1"), api.hydrationRequests)
+        assertEquals(listOf("old", "new"), s.chat().messages.map { it.id })
+        assertEquals("old", s.chat("$ws#agent:s2").messages.single().id)
+        assertEquals("s2", s.state.value.data.selectedSessionId)
+    }
+
     @Test fun reconnectTailPreservesPaginatedHistoryAndRacingWebsocketMessages() = runTest {
         api.page = HappyClawApiClient.MessagesPage(listOf(msg("m2", 2), msg("m3", 3)), true)
         api.older = HappyClawApiClient.MessagesPage(listOf(msg("m1", 1)), false)
@@ -451,6 +615,31 @@ class WorkflowStoreTest {
         assertEquals("live-77", api.expectedRun); assertEquals("当前轮次已结束", s.state.value.workflow.error); assertEquals(api.queue, s.chat().followUps)
         api.followError = IOException("offline"); api.queue = emptyList(); s.workflows.followUp("q1", FollowUpQueueAction.cancel); advanceUntilIdle(); assertTrue(s.chat().followUps.isEmpty())
     }
+    @Test fun onlyMissingReleasedMessagesQueueHistoryAndAFailedRefreshDoesNotLoop() = runTest {
+        val s = live()
+        val before = api.messageCalls
+        val gate = CompletableDeferred<Unit>()
+        api.page = HappyClawApiClient.MessagesPage(listOf(msg("known", 1)), false)
+        api.beforeFiles = { gate.await() }
+        s.workflows.loadSession()
+        fun release(id: String) = s.event(HappyClawSocketEvent.FollowUpUpdate(key, emptyList(),
+            FollowUpTransition(id, "released", "2026-12-06T01:00:00Z", "run")))
+        release("known")
+        gate.complete(Unit); advanceUntilIdle()
+        assertEquals(before + 1, api.messageCalls)
+
+        val second = CompletableDeferred<Unit>()
+        api.beforeFiles = { second.await() }
+        s.workflows.loadSession()
+        repeat(3) { release("missing") }
+        api.beforeMessages = { throw IOException("history unavailable") }
+        second.complete(Unit); advanceUntilIdle()
+        assertEquals(before + 3, api.messageCalls)
+        assertEquals("history unavailable", s.chat().error)
+        assertEquals("known", s.chat().messages.single().id)
+        assertFalse(s.chat().loading)
+    }
+
     @Test fun followUpUpdatesContentDeliveryAndDeletionInTimeline() = runTest {
         val s = live(); s.event(HappyClawSocketEvent.NewMessage(key, msg("q1", 1)))
         s.event(HappyClawSocketEvent.FollowUpUpdate(key, listOf(api.queue.single().copy(content = "edited")), FollowUpTransition("q1", "released", "2026-12-06T01:00:00Z", "run")))
@@ -475,6 +664,74 @@ class WorkflowStoreTest {
         api.meError = null; network.value = true; advanceUntilIdle(); assertFalse(s.state.value.offline); assertEquals("alice", s.state.value.currentUser!!.username)
         api.meError = HappyClawApiError.Unauthorized(); s.restoreSavedSession(); advanceUntilIdle(); assertEquals(ConnectionState.signedOut, s.state.value.connection); assertNull(credentials.value)
     }
+    @Test fun workspaceRefreshDroppingTheLastSessionInvalidatesQueuedAndDelayedHistory() = runTest {
+        val s = live()
+        val before = api.messageCalls
+        val gate = CompletableDeferred<Unit>()
+        api.beforeFiles = { gate.await() }
+        s.workflows.loadSession()
+        s.event(HappyClawSocketEvent.RunFinished(key, "run"))
+        s.event(HappyClawSocketEvent.Resumed(1, true))
+        api.workspaceList = emptyList()
+        s.refresh(AppTab.workspaces)!!.join()
+        assertNull(s.state.value.activeKey())
+        gate.complete(Unit); advanceUntilIdle()
+        assertEquals(before + 1, api.messageCalls)
+        assertFalse(s.chat().loading)
+    }
+
+    @Test fun removalOrResetCancelsPendingAndDelayedHistoryEvenIfTheKeyIsReused() = runTest {
+        for (remove in listOf(true, false)) {
+            val s = live()
+            val before = api.messageCalls
+            val retired = CompletableDeferred<Unit>()
+            api.beforeMessages = { withContext(NonCancellable) { retired.await() } }
+            val job = s.workflows.loadSession()!!
+            s.event(HappyClawSocketEvent.RunFinished(key, "run"))
+            s.event(HappyClawSocketEvent.Resumed(1, true)); runCurrent()
+            if (remove) {
+                s.event(HappyClawSocketEvent.SessionUpdated(ws, "s1", "one", "idle", "conversation", true))
+                s.event(HappyClawSocketEvent.SessionUpdated(ws, "s1", "one", "idle", "conversation", false))
+            } else s.workflows.reset()
+            assertTrue(job.isCancelled)
+            assertFalse(s.chat().loading)
+
+            val current = CompletableDeferred<Unit>()
+            api.beforeMessages = { current.await() }
+            api.page = HappyClawApiClient.MessagesPage(listOf(msg("retired", 1)), false)
+            s.workflows.loadSession(key)
+            retired.complete(Unit); advanceTimeBy(1_000); runCurrent()
+            assertTrue(s.chat().loading)
+            assertTrue(s.chat().messages.isEmpty())
+            api.page = HappyClawApiClient.MessagesPage(listOf(msg("current", 2)), false)
+            current.complete(Unit); advanceUntilIdle()
+            assertEquals(before + 2, api.messageCalls)
+            assertEquals("current", s.chat().messages.single().id)
+            assertFalse(s.chat().loading)
+            api.page = HappyClawApiClient.MessagesPage(emptyList(), false)
+        }
+    }
+
+    @Test fun logoutAndNewIdentityDiscardBothImmediateAndDelayedCompensation() = runTest {
+        val s = live()
+        val before = api.messageCalls
+        val gate = CompletableDeferred<Unit>()
+        api.beforeFiles = { withContext(NonCancellable) { gate.await() } }
+        s.workflows.loadSession()
+        s.event(HappyClawSocketEvent.Resumed(1, true))
+        s.event(HappyClawSocketEvent.RunFinished(key, "old")); runCurrent()
+        s.signOut().join()
+        assertTrue(s.state.value.workflow.chats.isEmpty())
+        api.beforeFiles = {}
+        api.page = HappyClawApiClient.MessagesPage(listOf(msg("new-account", 2)), false)
+        s.signIn("https://other.example", "bob", "pw"); runCurrent()
+        assertEquals("bob", s.state.value.currentUser?.username)
+        gate.complete(Unit); advanceUntilIdle()
+        assertEquals(before + 2, api.messageCalls)
+        assertEquals("new-account", s.chat().messages.single().id)
+        assertFalse(s.chat().loading)
+    }
+
     @Test fun logoutCancelsNonCooperativeLoadsAndCannotLeakIntoDemo() = runTest {
         val s = live(); val gate = CompletableDeferred<Unit>(); api.beforeMessages = { withContext(NonCancellable) { gate.await() } }
         s.workflows.loadSession(); runCurrent(); s.enterDemoMode(); gate.complete(Unit); advanceUntilIdle()
@@ -627,7 +884,13 @@ class WorkflowStoreTest {
 
     private inner class WorkflowFake : AppService {
         var hydration: SessionHydrationPayload? = null
-        override suspend fun hydrate(ws: String, sid: String) = hydration
+        val hydrationRequests = mutableListOf<String>()
+        override suspend fun hydrate(ws: String, sid: String): SessionHydrationPayload? {
+            hydrationRequests += sid
+            return hydration
+        }
+        var beforeFiles: suspend () -> Unit = {}
+        var beforeSkills: suspend () -> Unit = {}
         var sessionList = listOf(SessionInfo("s1", "one"), SessionInfo("s2", "two"))
         var bundled = true; var sessionFetches = 0
         var workspaceList = listOf(WorkspaceGroup(ws, "Main", "main"))
@@ -645,7 +908,7 @@ class WorkflowStoreTest {
         var modelError: Exception? = null; var queueError: Exception? = null
         var traceError: Exception? = null; var traceCalls = 0; var modelValue: SessionModelSelectionState? = null
         var fileList = listOf(WorkspaceFileEntry("src", "src", "directory")); var uploadPath: String? = null; var ran: String? = null
-        override suspend fun login(username: String, password: String) = LoginOutcome.Authenticated(UserPublic("u", "alice"), "token")
+        override suspend fun login(username: String, password: String) = LoginOutcome.Authenticated(UserPublic("u", username), "token")
         override suspend fun verifyTwoFactor(challenge: String, code: String) = LoginOutcome.Authenticated(UserPublic("u", "alice"), "token")
         override suspend fun pair(code: String) = LoginOutcome.Authenticated(UserPublic("u", "alice"), "token")
         override suspend fun me(): UserPublic { beforeMe(); meError?.let { throw it }; return UserPublic("u", "alice") }
@@ -665,7 +928,14 @@ class WorkflowStoreTest {
         override suspend fun pinSession(ws: String, sid: String, pinned: Boolean) = if (pinned) "2026-12-06T00:00:00Z" else null
         override suspend fun renameSession(ws: String, sid: String, name: String) { mutationError?.let { throw it }; renamed = name }
         override suspend fun createSession(ws: String, name: String) = SessionInfo("created", name, createdAt = "2026-12-06T00:00:00Z")
-        override suspend fun files(ws: String, sid: String, path: String) = fileList
+        override suspend fun files(ws: String, sid: String, path: String): List<WorkspaceFileEntry> {
+            beforeFiles()
+            return fileList
+        }
+        override suspend fun skills(): List<SkillItem> {
+            beforeSkills()
+            return emptyList()
+        }
         override suspend fun upload(ws: String, name: String, data: ByteArray, mime: String, path: String, sid: String): List<UploadedFileResult> { uploadPath = path; fileList = fileList + WorkspaceFileEntry(name, "$path/$name", "file", data.size); return listOf(UploadedFileResult(name, "$path/$name", data.size)) }
         override suspend fun original(key: String, id: String, index: Int) = byteArrayOf(9)
         override suspend fun agents(): List<AgentProfile> { agentError?.let { throw it }; return listOf(AgentProfile("agent", "Agent", identityPrompt = "identity", soulPrompt = "soul", agentsPrompt = "agents", toolsPrompt = "tools")) }
