@@ -1,6 +1,9 @@
 package io.happyclaw.android
 
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.selected
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.animateContentSize
@@ -52,7 +55,11 @@ import kotlinx.coroutines.*
 internal fun WorkflowContent(tab: io.happyclaw.domain.AppTab, state: AppState, model: AppViewModel, select: (String, String) -> Unit) {
     val workflows = model.workflows
     Column(Modifier.fillMaxSize().padding(horizontal = if (tab == io.happyclaw.domain.AppTab.chat) 0.dp else 16.dp)) {
-        if (tab != io.happyclaw.domain.AppTab.chat) Text(stringResource(tab.label()), Modifier.padding(vertical = 16.dp), style = MaterialTheme.typography.titleLarge)
+        if (tab != io.happyclaw.domain.AppTab.chat) Text(
+            stringResource(tab.label()),
+            Modifier.centeredListWidth(tab == io.happyclaw.domain.AppTab.automations).padding(vertical = 16.dp),
+            style = MaterialTheme.typography.titleLarge,
+        )
         if (state.offline) Text(stringResource(R.string.offline_retry))
         state.workflow.error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
         val empty = when (tab) {
@@ -1209,29 +1216,75 @@ internal fun FilesBrowserContent(
     }
 }
 
+internal fun agentsTwoPane(widthDp: Float) = widthDp >= 760f
+
 @Composable
 internal fun AgentsScreen(state: AppState) {
     var search by rememberSaveable { mutableStateOf("") }
-    var selected by remember { mutableStateOf<AgentProfile?>(null) }
-    val profile = selected
-    if (profile != null) {
-        TextButton(onClick = { selected = null }) { Text(stringResource(R.string.back)) }
-        LazyColumn(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-            item { Text("${profile.avatarEmoji.orEmpty()} ${profile.name}", style = MaterialTheme.typography.titleLarge); Text("${profile.modelSummary.orEmpty()} · ${profile.workspaceCount}"); Text(profile.tags.joinToString(" · ")) }
-            listOf(R.string.identity_prompt to profile.identityPrompt, R.string.soul_prompt to profile.soulPrompt, R.string.agents_prompt to profile.agentsPrompt, R.string.tools_prompt to profile.toolsPrompt).forEach { (title, content) ->
-                item { Text(stringResource(title), style = MaterialTheme.typography.titleMedium); SelectionContainer { ChatMarkdown(content?.takeIf { it.isNotEmpty() } ?: stringResource(R.string.inherited_prompt)) } }
+    var selectedId by rememberSaveable { mutableStateOf<String?>(null) }
+    val selected = state.data.agents.firstOrNull { it.id == selectedId }
+    val listState = rememberLazyListState()
+    BackHandler(enabled = selected != null) { selectedId = null }
+
+    BoxWithConstraints(Modifier.fillMaxSize()) {
+        val wide = agentsTwoPane(maxWidth.value) && state.data.agents.isNotEmpty()
+        val listWidth = (maxWidth * .38f).coerceIn(300.dp, 400.dp)
+        Row(Modifier.fillMaxSize(), horizontalArrangement = Arrangement.spacedBy(16.dp)) {
+            if (wide || selected == null) {
+                Column(if (wide) Modifier.width(listWidth) else Modifier.fillMaxWidth()) {
+                    SearchField(search, { search = it }, stringResource(R.string.search_agents))
+                    LazyColumn(state = listState, verticalArrangement = Arrangement.spacedBy(10.dp), contentPadding = PaddingValues(vertical = 12.dp)) {
+                        val profiles = state.data.agents.filter { it.name.contains(search, true) || it.identityPrompt.orEmpty().contains(search, true) || it.modelSummary.orEmpty().contains(search, true) }
+                        if (profiles.isEmpty()) item { EmptyState(Icons.Rounded.SmartToy, stringResource(R.string.no_agents), stringResource(R.string.search), { search = "" }) }
+                        items(profiles, key = { it.id }) { profile ->
+                            val isSelected = profile.id == selectedId
+                            PaperCard(
+                                Modifier.fillMaxWidth().semantics { this.selected = isSelected },
+                                selected = isSelected, onClick = { selectedId = profile.id },
+                                contentPadding = PaddingValues(12.dp), verticalArrangement = Arrangement.Top,
+                            ) {
+                                Text("${profile.avatarEmoji.orEmpty()} ${profile.name}", style = MaterialTheme.typography.titleMedium)
+                                if (profile.isBuiltIn) Text(stringResource(R.string.builtin_agent))
+                                Text(profile.identityPrompt.orEmpty(), maxLines = 2, overflow = TextOverflow.Ellipsis)
+                                Text("${profile.modelSummary.orEmpty()} · ${profile.workspaceCount}")
+                            }
+                        }
+                    }
+                }
+            }
+            if (wide) VerticalDivider()
+            if (selected != null) {
+                key(selected.id) { AgentDetail(selected) { selectedId = null } }
+            } else if (wide) {
+                Box(Modifier.weight(1f).fillMaxHeight(), contentAlignment = Alignment.Center) {
+                    Text(stringResource(R.string.select_agent_detail), color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
             }
         }
-    } else {
-        SearchField(search, { search = it }, stringResource(R.string.search_agents))
-        LazyColumn(verticalArrangement = Arrangement.spacedBy(10.dp), contentPadding = PaddingValues(vertical = 12.dp)) {
-            val profiles = state.data.agents.filter { it.name.contains(search, true) || it.identityPrompt.orEmpty().contains(search, true) || it.modelSummary.orEmpty().contains(search, true) }
-            if (profiles.isEmpty()) item { EmptyState(Icons.Rounded.SmartToy, stringResource(R.string.no_agents), stringResource(R.string.search), { search = "" }) }
-            items(profiles, key = { it.id }) { p -> Card(onClick = { selected = p }, Modifier.fillMaxWidth(), colors = CardDefaults.cardColors(containerColor = LocalHappyClawTokens.current.elevated)) { Column(Modifier.padding(12.dp)) {
-                Text("${p.avatarEmoji.orEmpty()} ${p.name}", style = MaterialTheme.typography.titleMedium)
-                if (p.isBuiltIn) Text(stringResource(R.string.builtin_agent))
-                Text(p.identityPrompt.orEmpty(), maxLines = 2); Text("${p.modelSummary.orEmpty()} · ${p.workspaceCount}")
-            } } }
+    }
+}
+
+@Composable
+private fun AgentDetail(profile: AgentProfile, back: () -> Unit) {
+    Column(Modifier.fillMaxHeight().centeredListWidth()) {
+        TextButton(onClick = back) { Text(stringResource(R.string.back)) }
+        LazyColumn(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            item {
+                Text("${profile.avatarEmoji.orEmpty()} ${profile.name}", style = MaterialTheme.typography.titleLarge)
+                Text("${profile.modelSummary.orEmpty()} · ${profile.workspaceCount}")
+                Text(profile.tags.joinToString(" · "))
+            }
+            listOf(
+                R.string.identity_prompt to profile.identityPrompt,
+                R.string.soul_prompt to profile.soulPrompt,
+                R.string.agents_prompt to profile.agentsPrompt,
+                R.string.tools_prompt to profile.toolsPrompt,
+            ).forEach { (title, content) ->
+                item {
+                    Text(stringResource(title), style = MaterialTheme.typography.titleMedium)
+                    SelectionContainer { ChatMarkdown(content?.takeIf { it.isNotEmpty() } ?: stringResource(R.string.inherited_prompt)) }
+                }
+            }
         }
     }
 }
@@ -1244,23 +1297,33 @@ internal fun AutomationsScreen(state: AppState, store: WorkflowStore) {
     val editing = state.data.automations.firstOrNull { it.id == editingId }
     var create by rememberSaveable { mutableStateOf(false) }
     var deleting by remember { mutableStateOf<AutomationItem?>(null) }
-    Row {
-        FilterChip(!workItems, { workItems = false }, label = { Text(stringResource(R.string.scheduled)) })
-        FilterChip(workItems, { workItems = true }, label = { Text(stringResource(R.string.work_items)) })
-        if (ServerCapability.automations !in state.workflow.unsupported) ActionIcon(Icons.Rounded.Add, stringResource(R.string.create), enabled = state.data.workspaces.isNotEmpty()) { create = true }
-    }
-    SearchField(search, { search = it }, stringResource(R.string.search))
-    LazyColumn(verticalArrangement = Arrangement.spacedBy(10.dp), contentPadding = PaddingValues(vertical = 12.dp)) {
-        if ((workItems && ServerCapability.workItems in state.workflow.unsupported) || (!workItems && ServerCapability.automations in state.workflow.unsupported)) {
-            item { Text(stringResource(R.string.server_unsupported)) }
-        } else if (workItems) {
-            items(state.workflow.workItems.filter { it.title.contains(search, true) || it.summary.orEmpty().contains(search, true) || it.workspaceName.orEmpty().contains(search, true) }, key = { it.id }) { item -> Card(Modifier.fillMaxWidth()) { Column(Modifier.padding(12.dp)) { Text(item.title, style = MaterialTheme.typography.titleMedium); Text(if (item.status == "waiting_human") stringResource(R.string.waiting_human) else workflowStatus(item.status)); Text(item.summary.orEmpty()); Text("${item.workspaceName.orEmpty()} · ${item.updatedAt.orEmpty()}") } } }
-        } else {
-            val values = state.data.automations.filter { it.name.contains(search, true) || it.prompt.orEmpty().contains(search, true) }
-            if (values.isEmpty()) item { EmptyState(Icons.Rounded.Schedule, stringResource(R.string.empty_list), stringResource(R.string.create), { create = true }) }
-            items(values, key = { it.id }) { item -> AutomationCard(item, "automation:${item.id}" !in state.workflow.busy,
-                { store.toggle(item) }, { store.run(item) }, { editingId = item.id }, { deleting = item }) }
-
+    Column(Modifier.centeredListWidth()) {
+        Row {
+            FilterChip(!workItems, { workItems = false }, label = { Text(stringResource(R.string.scheduled)) })
+            FilterChip(workItems, { workItems = true }, label = { Text(stringResource(R.string.work_items)) })
+            if (ServerCapability.automations !in state.workflow.unsupported) ActionIcon(Icons.Rounded.Add, stringResource(R.string.create), enabled = state.data.workspaces.isNotEmpty()) { create = true }
+        }
+        SearchField(search, { search = it }, stringResource(R.string.search))
+        LazyColumn(verticalArrangement = Arrangement.spacedBy(10.dp), contentPadding = PaddingValues(vertical = 12.dp)) {
+            if ((workItems && ServerCapability.workItems in state.workflow.unsupported) || (!workItems && ServerCapability.automations in state.workflow.unsupported)) {
+                item { Text(stringResource(R.string.server_unsupported)) }
+            } else if (workItems) {
+                items(state.workflow.workItems.filter { it.title.contains(search, true) || it.summary.orEmpty().contains(search, true) || it.workspaceName.orEmpty().contains(search, true) }, key = { it.id }) { item ->
+                    Card(Modifier.fillMaxWidth()) {
+                        Column(Modifier.padding(12.dp)) {
+                            Text(item.title, style = MaterialTheme.typography.titleMedium)
+                            Text(if (item.status == "waiting_human") stringResource(R.string.waiting_human) else workflowStatus(item.status))
+                            Text(item.summary.orEmpty())
+                            Text("${item.workspaceName.orEmpty()} · ${item.updatedAt.orEmpty()}")
+                        }
+                    }
+                }
+            } else {
+                val values = state.data.automations.filter { it.name.contains(search, true) || it.prompt.orEmpty().contains(search, true) }
+                if (values.isEmpty()) item { EmptyState(Icons.Rounded.Schedule, stringResource(R.string.empty_list), stringResource(R.string.create), { create = true }) }
+                items(values, key = { it.id }) { item -> AutomationCard(item, "automation:${item.id}" !in state.workflow.busy,
+                    { store.toggle(item) }, { store.run(item) }, { editingId = item.id }, { deleting = item }) }
+            }
         }
     }
     if (create || editing != null) AutomationEditor(editing, state, store) { create = false; editingId = null }

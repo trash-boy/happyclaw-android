@@ -40,8 +40,8 @@ internal fun PlatformHub(state: AppState, store: PlatformStore, open: (String) -
 @Composable
 internal fun PlatformHubContent(state: AppState, query: String, search: (String) -> Unit, refresh: () -> Unit, open: (String) -> Unit) {
     val diagnosticsTitle = stringResource(R.string.platform_diagnostics)
-    Box(Modifier.fillMaxSize()) {
-    LazyVerticalGrid(columns = GridCells.Fixed(if (androidx.compose.ui.platform.LocalConfiguration.current.screenWidthDp >= 840) 2 else 1), modifier = Modifier.fillMaxSize(),
+    BoxWithConstraints(Modifier.fillMaxSize()) {
+    LazyVerticalGrid(columns = GridCells.Fixed(platformHubColumns(maxWidth.value)), modifier = Modifier.fillMaxSize(),
         contentPadding = PaddingValues(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
         item(span = { GridItemSpan(maxLineSpan) }) {
             Row(verticalAlignment = Alignment.CenterVertically) {
@@ -154,7 +154,11 @@ internal fun PlatformPage(destination: PlatformDestination?, inbox: Boolean, sta
         return
     }
     val cap = destination?.capability()
-    Column(Modifier.fillMaxSize().padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+    val limitWidth = inbox || when (destination) {
+        PlatformDestination.skills, PlatformDestination.mcpServers, PlatformDestination.channels -> true
+        else -> false
+    }
+    Column(Modifier.fillMaxSize().padding(16.dp).centeredListWidth(limitWidth), verticalArrangement = Arrangement.spacedBy(8.dp)) {
         Row { ActionIcon(Icons.Rounded.ArrowBack, stringResource(R.string.back), onClick = back); Spacer(Modifier.weight(1f)); ActionIcon(Icons.Rounded.Refresh, stringResource(R.string.platform_refresh)) { if (inbox) store.inbox(true) else destination?.let { store.load(it, true) } } }
         Text(stringResource(if (inbox) R.string.platform_inbox else FeatureRegistry.descriptor(destination!!)!!.titleResource()), style = MaterialTheme.typography.titleLarge)
         DomainMessages(state, cap?.name ?: "workItems", "inbox")
@@ -217,19 +221,41 @@ internal fun PlatformPage(destination: PlatformDestination?, inbox: Boolean, sta
                         PlatformDestination.channels -> {
                             val values = state.platform.channels.filter { it.name.contains(query, true) || it.provider.contains(query, true) }
                             if (values.isEmpty()) item { EmptyState(destination?.icon() ?: Icons.Rounded.Inbox, stringResource(R.string.platform_empty), stringResource(R.string.platform_refresh), { destination?.let { store.load(it, true) } }) }
-                            items(values, key = { it.id }) { item -> InfoCard(item.name, (item.pairedCount?.let { stringResource(R.string.platform_channel, item.provider, item.status, it) } ?: stringResource(R.string.platform_channel_without_count, item.provider, item.status)) + "\n" + stringResource(if (item.enabled) R.string.platform_enabled else R.string.platform_disabled)) }
+                            items(values, key = { it.id }) { channel ->
+                                val connection = channel.connectionStatus()
+                                val status = if (channel.enabled) connection else PlatformStatus.Disabled
+                                val subtitle = listOfNotNull(
+                                    channel.provider,
+                                    when {
+                                        connection == PlatformStatus.Disabled -> null
+                                        channel.enabled -> stringResource(R.string.platform_enabled)
+                                        // A missing wire status defaults to connected, even for disabled accounts.
+                                        connection == PlatformStatus.Connected -> null
+                                        else -> stringResource(connection.label)
+                                    },
+                                    channel.pairedCount?.let { stringResource(R.string.platform_channel_paired, it) },
+                                ).joinToString(" · ")
+                                PlatformStatusCard(channel.name, subtitle, status)
+                            }
                         }
                         else -> {
                             if (inbox) {
                                 val pending = state.inboxItems().filter { it.title.orEmpty().contains(query, true) || it.subtitle.contains(query, true) }
                                 if (pending.isEmpty()) item { Text(stringResource(R.string.platform_empty)) }
-                                items(pending, key = { it.id }) { pendingItem -> PaperCard(Modifier.fillMaxWidth(), onClick = {
-                                    when (pendingItem.target) {
-                                        InboxTarget.session -> SessionAddress.split(pendingItem.key).let { (ws, sid) -> if (sid != null) selectSession(ws, sid) }
-                                        InboxTarget.workItem -> { state.workflow.workItems.firstOrNull { it.id == pendingItem.key }?.let { store.workItem(it) }; detail = pendingItem.key }
-                                        InboxTarget.automation -> automationDetail = pendingItem.key
+                                items(pending, key = { it.id }) { pendingItem ->
+                                    val title = pendingItem.title?.takeIf { it.isNotBlank() }
+                                    PlatformStatusCard(
+                                        title ?: pendingItem.subtitle.ifBlank { stringResource(R.string.platform_pending_running) },
+                                        if (title == null) "" else pendingItem.subtitle,
+                                        pendingItem.kind.badgeStatus(),
+                                    ) {
+                                        when (pendingItem.target) {
+                                            InboxTarget.session -> SessionAddress.split(pendingItem.key).let { (ws, sid) -> if (sid != null) selectSession(ws, sid) }
+                                            InboxTarget.workItem -> { state.workflow.workItems.firstOrNull { it.id == pendingItem.key }?.let { store.workItem(it) }; detail = pendingItem.key }
+                                            InboxTarget.automation -> automationDetail = pendingItem.key
+                                        }
                                     }
-                                }, verticalArrangement = Arrangement.spacedBy(4.dp)) { Text(pendingItem.title ?: stringResource(R.string.platform_pending_running), style = MaterialTheme.typography.titleMedium); Text(pendingItem.subtitle) } }
+                                }
                             } else {
                             val values = state.workflow.workItems.filter { (!inbox || !it.isEnded) && (it.title.contains(query, true) || it.summary.orEmpty().contains(query, true) || it.workspaceName.orEmpty().contains(query, true)) }
                             if (values.isEmpty()) item { EmptyState(destination?.icon() ?: Icons.Rounded.Inbox, stringResource(R.string.platform_empty), stringResource(R.string.platform_refresh), { destination?.let { store.load(it, true) } }) }
@@ -245,6 +271,36 @@ internal fun PlatformPage(destination: PlatformDestination?, inbox: Boolean, sta
     forget?.let { id -> ConfirmAction(R.string.memory_forget_confirm, R.string.memory_forget_message, { forget = null }) {
         state.platform.memories.firstOrNull { it.id == id }?.let { item -> ws?.let { store.forget(item, it) } }; forget = null
     } }
+}
+
+@Composable
+private fun PlatformStatusCard(title: String, subtitle: String, status: PlatformStatus, onClick: (() -> Unit)? = null) {
+    val tokens = io.happyclaw.design.LocalHappyClawTokens.current
+    val (icon, color) = when (status) {
+        PlatformStatus.Question -> Icons.Rounded.HelpOutline to tokens.warning
+        PlatformStatus.Approval -> Icons.Rounded.AssignmentTurnedIn to tokens.warning
+        PlatformStatus.Failure, PlatformStatus.Error -> Icons.Rounded.ErrorOutline to tokens.danger
+        PlatformStatus.Running -> Icons.Rounded.PlayCircle to tokens.accent
+        PlatformStatus.Connected -> Icons.Rounded.CheckCircle to tokens.success
+        PlatformStatus.Connecting, PlatformStatus.Reconnecting -> Icons.Rounded.Sync to tokens.accent
+        PlatformStatus.Disconnected -> Icons.Rounded.CloudOff to tokens.warning
+        PlatformStatus.Idle -> Icons.Rounded.Schedule to tokens.textSecondary
+        PlatformStatus.Disabled -> Icons.Rounded.PauseCircle to tokens.textSecondary
+        PlatformStatus.Unknown -> Icons.Rounded.HelpOutline to tokens.textSecondary
+    }
+    PaperCard(Modifier.fillMaxWidth(), onClick = onClick, verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+            Text(title, Modifier.weight(1f), style = MaterialTheme.typography.titleMedium)
+            Surface(shape = MaterialTheme.shapes.large, color = color.copy(alpha = .12f), contentColor = color) {
+                Row(Modifier.padding(horizontal = 8.dp, vertical = 4.dp), verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Icon(icon, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Text(stringResource(status.label), style = MaterialTheme.typography.labelMedium)
+                }
+            }
+        }
+        if (subtitle.isNotBlank()) Text(subtitle, style = MaterialTheme.typography.bodyMedium, color = tokens.textSecondary)
+    }
 }
 
 @Composable

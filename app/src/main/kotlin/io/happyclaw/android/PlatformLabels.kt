@@ -1,6 +1,48 @@
 package io.happyclaw.android
 
 import io.happyclaw.domain.*
+import io.happyclaw.kit.ChannelAccountItem
+
+internal fun platformHubColumns(widthDp: Float): Int = when {
+    widthDp >= 1100f -> 3
+    widthDp >= 600f -> 2
+    else -> 1
+}
+
+internal enum class PlatformStatus(val label: Int) {
+    Question(R.string.platform_stage_answer),
+    Approval(R.string.platform_stage_approval),
+    Failure(R.string.platform_stage_failed),
+    Running(R.string.status_running),
+    Connected(R.string.connected),
+    Connecting(R.string.platform_channel_connecting),
+    Reconnecting(R.string.reconnecting),
+    Disconnected(R.string.platform_channel_disconnected),
+    Idle(R.string.platform_channel_idle),
+    Disabled(R.string.platform_disabled),
+    Error(R.string.platform_channel_error),
+    Unknown(R.string.platform_channel_unknown),
+}
+
+internal fun InboxKind.badgeStatus() = when (this) {
+    InboxKind.question -> PlatformStatus.Question
+    InboxKind.approval -> PlatformStatus.Approval
+    InboxKind.failure -> PlatformStatus.Failure
+    InboxKind.running -> PlatformStatus.Running
+}
+
+internal fun ChannelAccountItem.connectionStatus(): PlatformStatus {
+    return when (status.trim().lowercase()) {
+        "connected", "online", "active", "ready", "running" -> PlatformStatus.Connected
+        "connecting", "pending", "starting" -> PlatformStatus.Connecting
+        "reconnecting" -> PlatformStatus.Reconnecting
+        "disconnected", "offline", "stopped" -> PlatformStatus.Disconnected
+        "idle" -> PlatformStatus.Idle
+        "disabled" -> PlatformStatus.Disabled
+        "failed", "error" -> PlatformStatus.Error
+        else -> PlatformStatus.Unknown
+    }
+}
 
 internal fun WebFeatureDescriptor.titleResource(): Int = when (id) {
     "credentials" -> R.string.vault_title

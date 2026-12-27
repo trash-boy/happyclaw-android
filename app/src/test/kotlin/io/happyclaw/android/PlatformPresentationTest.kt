@@ -1,6 +1,7 @@
 package io.happyclaw.android
 
 import io.happyclaw.domain.HappyClawFixtures
+import io.happyclaw.kit.ChannelAccountItem
 import io.happyclaw.kit.HCDiagnosticEvent
 import io.happyclaw.kit.UsageSummary
 import java.time.Instant
@@ -29,6 +30,41 @@ class PlatformPresentationTest {
         val time = "2026-12-05T11:32:00.123Z"
         val instant = event.copy(timestamp = Instant.parse(time), durationMs = 0, statusCode = 0)
         assertEquals("$time · 0 · 0 ms", instant.logMetadata())
+    }
+
+    @Test fun hubUsesFractionalPaneWidthAtBothBreakpoints() {
+        for (width in listOf(0f, 393f, 599.99f)) assertEquals(1, platformHubColumns(width))
+        for (width in listOf(600f, 840f, 1099.99f)) assertEquals(2, platformHubColumns(width))
+        for (width in listOf(1100f, 1280f, 1920f)) assertEquals(3, platformHubColumns(width))
+    }
+
+    @Test fun agentPanesFitTheRemainingWidthAfterTheRail() {
+        assertFalse(agentsTwoPane(393f))
+        assertFalse(agentsTwoPane(759.99f))
+        assertTrue(agentsTwoPane(760f))
+        assertTrue(agentsTwoPane(1920f))
+    }
+
+    @Test fun inboxBadgesDistinguishActionsFromFailuresAndRunningSessions() {
+        assertEquals(R.string.platform_stage_answer, InboxKind.question.badgeStatus().label)
+        assertEquals(R.string.platform_stage_approval, InboxKind.approval.badgeStatus().label)
+        assertEquals(R.string.platform_stage_failed, InboxKind.failure.badgeStatus().label)
+        assertEquals(R.string.status_running, InboxKind.running.badgeStatus().label)
+    }
+
+    @Test fun channelStatusNormalizesWireValuesAndUsesAnUnknownLabelForUnexpectedInput() {
+        fun label(value: String) = ChannelAccountItem("id", "im", "name", status = value).connectionStatus().label
+        assertEquals(R.string.connected, label(" CONNECTED "))
+        assertEquals(R.string.platform_channel_idle, label("idle"))
+        assertEquals(R.string.platform_channel_connecting, label("connecting"))
+        assertEquals(R.string.reconnecting, label("reconnecting"))
+        assertEquals(R.string.platform_channel_disconnected, label("offline"))
+        assertEquals(R.string.platform_channel_disconnected, label("disconnected"))
+        assertEquals(R.string.platform_disabled, label("disabled"))
+        assertEquals(R.string.platform_channel_error, label("error"))
+        assertEquals(R.string.platform_channel_error, label("failed"))
+        assertEquals(R.string.platform_channel_unknown, label("  "))
+        assertEquals(R.string.platform_channel_unknown, label("future-server-state"))
     }
 
     @Test fun metricCardsUseAvailableWidthEvenInLandscapeOrSplitScreen() {
