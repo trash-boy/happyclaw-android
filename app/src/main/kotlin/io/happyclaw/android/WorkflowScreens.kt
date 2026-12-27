@@ -492,7 +492,7 @@ internal fun StepsDisclosure(steps: List<StreamingStep>, initiallyExpanded: Bool
             TraceHeader(steps.size, expanded) { expanded = !expanded }
             if (expanded) { Steps(steps, answer, includeQuestions = false) }
             val questions = steps.flatMap { it.questions.orEmpty() }
-            if (questions.isNotEmpty()) PaperCard { ApprovalQuestions(questions, answer) }
+            if (questions.isNotEmpty()) ApprovalCard(questions, answer)
         }
     }
 }
@@ -523,21 +523,35 @@ private fun Steps(steps: List<StreamingStep>, answer: (String) -> Unit, includeQ
         }
     }
     val questions = steps.flatMap { it.questions.orEmpty() }
-    if (includeQuestions && questions.isNotEmpty()) PaperCard { ApprovalQuestions(questions, answer) }
+    if (includeQuestions && questions.isNotEmpty()) ApprovalCard(questions, answer)
+}
+
+@Composable
+private fun ApprovalCard(questions: List<StepQuestion>, answer: (String) -> Unit) {
+    PaperCard(verticalArrangement = Arrangement.spacedBy(maxOf(8.dp, LocalCockpitMetrics.current.actionGap))) {
+        ApprovalQuestions(questions, answer)
+    }
 }
 
 @Composable
 private fun ApprovalQuestions(questions: List<StepQuestion>, answer: (String) -> Unit) {
+    val metrics = LocalCockpitMetrics.current
+    val cockpit = metrics == CockpitMetrics.Cockpit
     var picks by rememberSaveable(questions) { mutableStateOf(mapOf<Int, Set<Int>>()) }
     var custom by rememberSaveable(questions) { mutableStateOf(mapOf<Int, String>()) }
     questions.forEachIndexed { index, question ->
         Text(question.question, style = MaterialTheme.typography.titleSmall)
         question.options.forEachIndexed { optionIndex, option ->
-            Row(Modifier.fillMaxWidth().clickable {
+            val optionModifier = Modifier.fillMaxWidth().clickable {
                 val current = picks[index].orEmpty()
                 picks = picks + (index to if (question.multiSelect) if (optionIndex in current) current - optionIndex else current + optionIndex else setOf(optionIndex))
                 if (!question.multiSelect) custom = custom + (index to "")
-            }) {
+            }
+            Row(
+                if (cockpit) optionModifier.cockpitTarget().padding(vertical = 8.dp) else optionModifier,
+                verticalAlignment = if (cockpit) Alignment.CenterVertically else Alignment.Top,
+                horizontalArrangement = if (cockpit) Arrangement.spacedBy(metrics.actionGap) else Arrangement.Start,
+            ) {
                 Checkbox(optionIndex in picks[index].orEmpty(), onCheckedChange = null)
                 Column {
                     Text(option)
@@ -550,7 +564,8 @@ private fun ApprovalQuestions(questions: List<StepQuestion>, answer: (String) ->
             if (!question.multiSelect && it.isNotBlank()) picks = picks + (index to emptySet())
         }, Modifier.fillMaxWidth(), label = { Text(stringResource(R.string.custom_answer)) })
     }
-    Button(onClick = { answer(formatApprovalAnswers(questions, picks, custom)) }, enabled = questions.indices.all { picks[it].orEmpty().isNotEmpty() || custom[it].orEmpty().isNotBlank() }) { Text(stringResource(R.string.submit_answer)) }
+    Button(onClick = { answer(formatApprovalAnswers(questions, picks, custom)) }, modifier = Modifier.cockpitTarget(),
+        enabled = questions.indices.all { picks[it].orEmpty().isNotEmpty() || custom[it].orEmpty().isNotBlank() }) { Text(stringResource(R.string.submit_answer)) }
 }
 
 @Composable

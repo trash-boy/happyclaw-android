@@ -43,8 +43,8 @@ internal fun BrandMark(modifier: Modifier = Modifier.size(40.dp)) {
 @Composable
 internal fun ActionIcon(icon: ImageVector, label: String, enabled: Boolean = true, selected: Boolean = false, onClick: () -> Unit) {
     TooltipBox(positionProvider = TooltipDefaults.rememberPlainTooltipPositionProvider(), tooltip = { PlainTooltip { Text(label) } }, state = rememberTooltipState()) {
-        IconButton(onClick, enabled = enabled) {
-            Icon(icon, label, Modifier.size(20.dp), tint = if (selected) MaterialTheme.colorScheme.primary else LocalContentColor.current)
+        IconButton(onClick, modifier = Modifier.cockpitTarget(), enabled = enabled) {
+            Icon(icon, label, Modifier.size(LocalCockpitMetrics.current.iconSize), tint = if (selected) MaterialTheme.colorScheme.primary else LocalContentColor.current)
         }
     }
 }
@@ -203,7 +203,8 @@ internal fun SessionRow(
                 .combinedClickable(onClick = select, onLongClickLabel = menuLabel, onLongClick = {
                     haptic.performHapticFeedback(HapticFeedbackType.LongPress); menu = true
                 })) {
-            Row(Modifier.padding(12.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+            Row(Modifier.heightIn(min = LocalCockpitMetrics.current.sessionMinHeight).padding(12.dp),
+                verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                 val colors = listOf(MaterialTheme.colorScheme.primary, MaterialTheme.colorScheme.secondary, MaterialTheme.colorScheme.tertiary)
                 val color = colors[Math.floorMod(session.name.hashCode(), colors.size)]
                 SessionAvatar(
@@ -260,7 +261,7 @@ private fun SessionAvatar(
     }
     val avatarContentColor = if (isRunning) tokens.accent else tint
     val avatarBorder = if (isRunning) BorderStroke(1.5.dp, tokens.accent.copy(alpha = .75f)) else null
-    Box(Modifier.size(32.dp)) {
+    Box(Modifier.size(LocalCockpitMetrics.current.avatarSize)) {
         Surface(
             modifier = Modifier.fillMaxSize(),
             shape = CircleShape,

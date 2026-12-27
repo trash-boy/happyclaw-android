@@ -63,7 +63,7 @@ internal fun VaultSources(sources: List<CredentialSource>, busy: Boolean, sync: 
                 Text(source.format, style = MaterialTheme.typography.labelMedium)
                 Text(source.last_synced_at?.let { stringResource(R.string.vault_source_synced, relativeTime(it)) } ?: stringResource(R.string.vault_source_never), style = MaterialTheme.typography.bodySmall)
                 source.last_error?.let { Text(stringResource(R.string.vault_source_error, it), color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall) }
-                TextButton(onClick = { sync(source) }, enabled = !busy) { Text(stringResource(R.string.vault_source_sync)) }
+                TextButton(modifier = Modifier.cockpitTarget(), onClick = { sync(source) }, enabled = !busy) { Text(stringResource(R.string.vault_source_sync)) }
             }
         }
     }
@@ -81,16 +81,16 @@ internal fun VaultLoginContent(state: VaultState, answer: (String, String) -> Un
             state.selected?.name?.let { Text(it, style = MaterialTheme.typography.titleMedium) }
             if (login.choosingMethod) {
                 LoginMethodPicker(login.methods, login.selectedMethod, !state.loginWorking, selectMethod)
-                Button(onClick = start, enabled = !state.loginWorking && login.methods.any { it.id == login.selectedMethod }) { Text(stringResource(R.string.vault_login_start)) }
+                Button(modifier = Modifier.cockpitTarget(), onClick = start, enabled = !state.loginWorking && login.methods.any { it.id == login.selectedMethod }) { Text(stringResource(R.string.vault_login_start)) }
             } else if (login.sessionId == null && !state.loginNetworkError && !state.loginUnsupported) Text(stringResource(R.string.vault_login_wait))
             login.statuses.forEach { Text(it, Modifier.fillMaxWidth(), style = MaterialTheme.typography.bodyMedium) }
             if (login.prompts.isEmpty()) login.qr?.let { qr ->
                 LoginImage(qr.image, qr.data, stringResource(R.string.vault_login_qr_hint))
                 Text(stringResource(R.string.vault_login_qr_hint), style = MaterialTheme.typography.titleMedium)
                 qr.data?.takeIf(::isWebLoginUrl)?.let { url ->
-                    TextButton(onClick = { runCatching { uriHandler.openUri(url) } }) { Text(stringResource(R.string.vault_login_open)) }
+                    TextButton(modifier = Modifier.cockpitTarget(), onClick = { runCatching { uriHandler.openUri(url) } }) { Text(stringResource(R.string.vault_login_open)) }
                 }
-                demoSms?.let { TextButton(onClick = it) { Text(stringResource(R.string.vault_login_demo_sms)) } }
+                demoSms?.let { TextButton(modifier = Modifier.cockpitTarget(), onClick = it) { Text(stringResource(R.string.vault_login_demo_sms)) } }
             }
             login.prompts.firstOrNull()?.let { prompt ->
                 LoginPrompt(prompt, state.loginWorking) { value -> prompt.id?.let { answer(it, value) } }
@@ -108,9 +108,9 @@ internal fun VaultLoginContent(state: VaultState, answer: (String, String) -> Un
             state.error?.let { Text(stringResource(it), color = MaterialTheme.colorScheme.error) }
             if (login.submitted) Text(stringResource(R.string.vault_login_submitted), style = MaterialTheme.typography.bodyMedium)
             if (state.loginWorking || login.submitted || (login.sessionId == null && !login.choosingMethod && !state.loginNetworkError && !state.loginUnsupported)) LinearProgressIndicator(Modifier.fillMaxWidth())
-            if ((login.error != null || state.loginNetworkError) && !state.loginUnsupported) Button(onClick = retry, enabled = !state.loginWorking) { Text(stringResource(R.string.vault_login_retry)) }
+            if ((login.error != null || state.loginNetworkError) && !state.loginUnsupported) Button(modifier = Modifier.cockpitTarget(), onClick = retry, enabled = !state.loginWorking) { Text(stringResource(R.string.vault_login_retry)) }
         }
-        TextButton(onClick = cancel, enabled = !state.loginWorking) { Text(stringResource(if (login.choosingMethod) R.string.cancel else if (login.done || state.loginUnsupported || login.sessionId == null) R.string.vault_login_done else R.string.cancel)) }
+        TextButton(modifier = Modifier.cockpitTarget(), onClick = cancel, enabled = !state.loginWorking) { Text(stringResource(if (login.choosingMethod) R.string.cancel else if (login.done || state.loginUnsupported || login.sessionId == null) R.string.vault_login_done else R.string.cancel)) }
     }
 }
 
@@ -123,6 +123,7 @@ private fun LoginMethodPicker(methods: List<CredentialLoginMethod>, selected: St
         SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth()) {
             row.forEachIndexed { index, method ->
                 SegmentedButton(selected = selected == method.id, onClick = { select(method.id) }, enabled = enabled,
+                    modifier = Modifier.cockpitTarget(),
                     shape = SegmentedButtonDefaults.itemShape(index, row.size)) { Text(method.label) }
             }
         }
@@ -155,7 +156,7 @@ private fun LoginPrompt(prompt: CredentialLoginEvent, working: Boolean, submit: 
     prompt.image?.let { LoginImage(it, null, prompt.label.orEmpty()) }
     if (prompt.kind == "choice") {
         prompt.options.forEach { option ->
-            OutlinedButton(onClick = { submit(option) }, enabled = !working, modifier = Modifier.fillMaxWidth()) { Text(option) }
+            OutlinedButton(modifier = Modifier.fillMaxWidth().cockpitTarget(), onClick = { submit(option) }, enabled = !working) { Text(option) }
         }
     } else {
         val autofill = LocalAutofill.current
@@ -179,8 +180,8 @@ private fun LoginPrompt(prompt: CredentialLoginEvent, working: Boolean, submit: 
                 LoginInput.Phone -> KeyboardType.Phone
                 LoginInput.Text -> KeyboardType.Text
             }))
-        if (inputKind == LoginInput.Cookie) TextButton(onClick = { input = clipboard.getText()?.text.orEmpty().take(32768) }, enabled = !working) { Text(stringResource(R.string.vault_login_paste_cookie)) }
-        Button(onClick = { val value = input; input = ""; submit(value) }, enabled = input.isNotEmpty() && !working) { Text(stringResource(R.string.vault_login_submit)) }
+        if (inputKind == LoginInput.Cookie) TextButton(modifier = Modifier.cockpitTarget(), onClick = { input = clipboard.getText()?.text.orEmpty().take(32768) }, enabled = !working) { Text(stringResource(R.string.vault_login_paste_cookie)) }
+        Button(modifier = Modifier.cockpitTarget(), onClick = { val value = input; input = ""; submit(value) }, enabled = input.isNotEmpty() && !working) { Text(stringResource(R.string.vault_login_submit)) }
     }
 }
 
