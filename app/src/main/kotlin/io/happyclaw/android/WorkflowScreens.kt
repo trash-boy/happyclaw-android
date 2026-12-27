@@ -330,7 +330,8 @@ internal fun ColumnScope.ChatConversation(state: AppState, store: WorkflowStore,
         }
         Autocomplete(completionMatch, chat.draft) { store.draft(it) }
         FloatingComposer(chat, store, key, !state.offline && (!chat.sending || state.isDemo && chat.streaming),
-            ServerCapability.followUps !in state.workflow.unsupported, store::draft,
+            ServerCapability.followUps !in state.workflow.unsupported,
+            { text, seq -> store.editLocalDraft(text, seq, key) },
             attach,
             { store.send() }, { store.stop() }, { store.mode(it) }, { store.removeImage(it) },
             compactHeight = imeOpen && compactHeight,
@@ -338,7 +339,8 @@ internal fun ColumnScope.ChatConversation(state: AppState, store: WorkflowStore,
                 options.firstOrNull()?.let { (_, replacement) ->
                     { store.draft(chat.draft.take(trigger.start) + replacement); true }
                 }
-            })
+            },
+            draftSync = state.activeDraftSync())
     }
     state.workflow.original?.let { bytes ->
         OriginalImagePreviewDialog(bytes = bytes, dismiss = store::dismissOriginal)

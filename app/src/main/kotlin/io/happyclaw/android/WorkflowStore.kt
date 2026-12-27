@@ -29,6 +29,22 @@ data class ChatSessionState(
     val error: String? = null,
 )
 
+data class DraftSyncState(
+    val localSeq: Long = 0L,
+    val externalVersion: Long = 0L,
+    val lastWriteWasExternal: Boolean = false,
+) {
+    internal fun localEdit(seq: Long): DraftSyncState = copy(
+        localSeq = maxOf(localSeq, seq),
+        lastWriteWasExternal = false,
+    )
+
+    internal fun externalUpdate(): DraftSyncState = copy(
+        externalVersion = externalVersion + 1,
+        lastWriteWasExternal = true,
+    )
+}
+
 data class WorkflowState(
     val unsupported: Set<ServerCapability> = emptySet(),
     val runnerStates: Map<String, String> = emptyMap(),
@@ -44,11 +60,13 @@ data class WorkflowState(
     val busy: Set<String> = emptySet(),
     val error: String? = null,
     val original: ByteArray? = null,
+    val draftSync: Map<String, DraftSyncState> = emptyMap(),
 )
 
 internal fun AppState.activeKey(): String? = data.selectedWorkspaceJid?.let { ws -> data.selectedSessionId?.let { SessionAddress.runtimeJid(ws, it) } }
 internal fun AppState.composerKey(): String? = activeKey() ?: data.selectedWorkspaceJid?.let { "$it#draft" }
 internal fun AppState.activeChat() = workflow.chats[composerKey()] ?: ChatSessionState()
+internal fun AppState.activeDraftSync() = workflow.draftSync[composerKey()] ?: DraftSyncState()
 
 /** Preserve rich message content, but take delivery state (including null) from the latest WS/REST row. */
 internal fun mergeMessage(incoming: ChatMessage, existing: ChatMessage) = incoming.copy(
@@ -122,6 +140,20 @@ class WorkflowStore(
     fun reset() { imageLoader = null; flushJob?.cancel(); flushJob = null; pendingDeltas.clear(); lastFlushAt = Long.MIN_VALUE / 2; generation++; reducers.clear(); started.clear(); synthetic.clear(); unmatched.clear(); demoJobs.clear() }
     private fun chat(key: String) = state().workflow.chats[key] ?: ChatSessionState()
     private fun edit(key: String, block: (ChatSessionState) -> ChatSessionState) = update { it.copy(workflow = it.workflow.copy(chats = it.workflow.chats + (key to block(it.workflow.chats[key] ?: ChatSessionState())))) }
+    private fun editDraftSync(
+        key: String,
+        syncBlock: (DraftSyncState) -> DraftSyncState,
+        block: (ChatSessionState) -> ChatSessionState,
+    ) = update {
+        val currentChat = it.workflow.chats[key] ?: ChatSessionState()
+        val currentSync = it.workflow.draftSync[key] ?: DraftSyncState()
+        it.copy(
+            workflow = it.workflow.copy(
+                chats = it.workflow.chats + (key to block(currentChat)),
+                draftSync = it.workflow.draftSync + (key to syncBlock(currentSync)),
+            ),
+        )
+    }
     private fun work(block: (WorkflowState) -> WorkflowState) = update { it.copy(workflow = block(it.workflow)) }
     fun unsupported(error: HappyClawApiError.UnsupportedEndpoint) {
         work { it.copy(unsupported = it.unsupported + error.capability) }
@@ -344,13 +376,25 @@ class WorkflowStore(
             finally { if (state().identity == identity && generation == requestGeneration) edit(key) { it.copy(loading = false) } }
         }
     }
-    fun draft(text: String) { state().composerKey()?.let { key -> edit(key) { it.copy(draft = text) } } }
+    fun draft(text: String) {
+        state().composerKey()?.let { key ->
+            editDraftSync(key, { it.externalUpdate() }) { it.copy(draft = text) }
+        }
+    }
+
+    internal fun editLocalDraft(text: String, seq: Long, key: String? = state().composerKey()) {
+        key?.let { target ->
+            editDraftSync(target, { it.localEdit(seq) }) { it.copy(draft = text) }
+        }
+    }
 
     // Recognition may return after switching accounts or conversations. Never submit a transcript.
     internal fun appendDictation(target: String, startedAtGeneration: Long, transcript: String): Boolean {
         val words = transcript.trim()
         if (words.isEmpty() || generation != startedAtGeneration || state().composerKey() != target) return false
-        edit(target) { it.copy(draft = if (it.draft.isBlank()) words else "${it.draft} $words") }
+        editDraftSync(target, { it.externalUpdate() }) {
+            it.copy(draft = if (it.draft.isBlank()) words else "${it.draft} $words")
+        }
         return true
     }
 
@@ -414,8 +458,12 @@ class WorkflowStore(
             val pending = chat("$ws#draft")
             return command("send-create") {
                 val created = createSessionNow(ws, "")
-                edit(SessionAddress.runtimeJid(ws, created.id)) { it.copy(draft = pending.draft, images = pending.images, mode = pending.mode) }
-                edit("$ws#draft") { it.copy(draft = "", images = emptyList()) }
+                editDraftSync(SessionAddress.runtimeJid(ws, created.id), { it.externalUpdate() }) {
+                    it.copy(draft = pending.draft, images = pending.images, mode = pending.mode)
+                }
+                editDraftSync("$ws#draft", { it.externalUpdate() }) {
+                    it.copy(draft = "", images = emptyList())
+                }
                 send(override)
             }
         }
@@ -428,14 +476,35 @@ class WorkflowStore(
             edit(key) { it.copy(sending = true, error = null, mode = FollowUpMode.queue) }
             try {
                 if (state().isDemo) {
-                    edit(key) { it.copy(draft = if (override == null) "" else it.draft, images = if (override == null) emptyList() else it.images) }
+                    if (override == null) {
+                        editDraftSync(key, { it.externalUpdate() }) { it.copy(draft = "", images = emptyList()) }
+                    }
                     if (c.streaming) {
                         val id = "demo-q-${UUID.randomUUID()}"
                         edit(key) { it.copy(followUps = it.followUps + QueuedFollowUp(id, key, "demo", text(R.string.demo_self), text, now(key), "queued", c.mode.rawValue, attachments = images.map { a -> a.asMessageAttachment() })) }
                     } else simulate(key, text, images)
                 } else {
                     val response = guarded { requireNotNull(service()).send(ws, sid, text, images, c.mode, UUID.randomUUID().toString()) }
-                    edit(key) { it.copy(draft = if (override == null && it.draft == c.draft) "" else it.draft, images = if (override == null) it.images.filterNot { a -> a.id in images.map { i -> i.id } } else it.images) }
+                    update { current ->
+                        val existing = current.workflow.chats[key] ?: ChatSessionState()
+                        val clearDraft = override == null && existing.draft == c.draft
+                        val nextChat = existing.copy(
+                            draft = if (clearDraft) "" else existing.draft,
+                            images = if (override == null) existing.images.filterNot { a -> a.id in images.map { i -> i.id } } else existing.images,
+                        )
+                        val nextDraftSync = if (clearDraft) {
+                            val currentSync = current.workflow.draftSync[key] ?: DraftSyncState()
+                            current.workflow.draftSync + (key to currentSync.externalUpdate())
+                        } else {
+                            current.workflow.draftSync
+                        }
+                        current.copy(
+                            workflow = current.workflow.copy(
+                                chats = current.workflow.chats + (key to nextChat),
+                                draftSync = nextDraftSync,
+                            ),
+                        )
+                    }
                     if (response.cleared == true) { reducer(key).reset(); edit(key) { it.copy(messages = emptyList(), followUps = emptyList()) }; publish(key) }
                     else {
                         val pending = response.disposition in setOf("queued", "steered")

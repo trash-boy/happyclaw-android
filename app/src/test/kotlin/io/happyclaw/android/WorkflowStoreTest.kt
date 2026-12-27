@@ -625,6 +625,43 @@ class WorkflowStoreTest {
         assertEquals(1, api.messageCalls)
     }
 
+    @Test fun draftSyncDistinguishesLocalEditsFromExternalClearAutocompleteAndDictation() = runTest {
+        val s = live()
+        s.workflows.editLocalDraft("", 1L)
+        assertEquals(DraftSyncState(localSeq = 1L, externalVersion = 0L, lastWriteWasExternal = false), s.state.value.workflow.draftSync[key])
+        s.workflows.editLocalDraft("新", 2L)
+        assertEquals("新", s.chat().draft)
+        assertEquals(DraftSyncState(localSeq = 2L, externalVersion = 0L, lastWriteWasExternal = false), s.state.value.workflow.draftSync[key])
+
+        s.workflows.send()!!.join()
+        assertEquals("", s.chat().draft)
+        assertEquals(DraftSyncState(localSeq = 2L, externalVersion = 1L, lastWriteWasExternal = true), s.state.value.workflow.draftSync[key])
+
+        s.workflows.draft("/clear")
+        assertEquals("/clear", s.chat().draft)
+        assertEquals(DraftSyncState(localSeq = 2L, externalVersion = 2L, lastWriteWasExternal = true), s.state.value.workflow.draftSync[key])
+
+        assertTrue(s.workflows.appendDictation(key, s.workflows.generation, "明天"))
+        assertEquals("/clear 明天", s.chat().draft)
+        assertEquals(DraftSyncState(localSeq = 2L, externalVersion = 3L, lastWriteWasExternal = true), s.state.value.workflow.draftSync[key])
+    }
+
+    @Test fun liveSendDoesNotClearOrBumpExternalVersionWhenUserTypedNewDraftInFlight() = runTest {
+        val s = live()
+        val gate = CompletableDeferred<Unit>()
+        api.beforeSend = { gate.await() }
+        s.workflows.editLocalDraft("第一条", 1L)
+        val job = s.workflows.send()!!
+        runCurrent()
+
+        s.workflows.editLocalDraft("第二条", 2L)
+        gate.complete(Unit)
+        job.join()
+
+        assertEquals("第二条", s.chat().draft)
+        assertEquals(DraftSyncState(localSeq = 2L, externalVersion = 0L, lastWriteWasExternal = false), s.state.value.workflow.draftSync[key])
+    }
+
     private inner class WorkflowFake : AppService {
         var hydration: SessionHydrationPayload? = null
         override suspend fun hydrate(ws: String, sid: String) = hydration

@@ -96,12 +96,82 @@ internal fun RunStatusPill(phase: String) {
     }
 }
 
+internal data class LocalDraftEdit(
+    val text: String,
+    val seq: Long,
+)
+
+@Stable
+internal class ComposerDraftState(
+    initialDraft: String,
+    initialSync: DraftSyncState = DraftSyncState(),
+) {
+    var value by mutableStateOf(TextFieldValue(initialDraft, TextRange(initialDraft.length)))
+        private set
+    private var latestLocalSeq: Long = initialSync.localSeq
+    private var lastObservedExternalVersion: Long = initialSync.externalVersion
+    private var lastObservedDraft: String = initialDraft
+
+    fun onValueChange(next: TextFieldValue): LocalDraftEdit? {
+        val previousText = value.text
+        value = next
+        if (next.text != previousText) {
+            latestLocalSeq += 1
+            return LocalDraftEdit(text = next.text, seq = latestLocalSeq)
+        }
+        return null
+    }
+
+    fun syncExternalDraft(
+        externalDraft: String,
+        sync: DraftSyncState = DraftSyncState(),
+    ): TextFieldValue {
+        if (sync.externalVersion > lastObservedExternalVersion) {
+            lastObservedExternalVersion = sync.externalVersion
+            lastObservedDraft = externalDraft
+            if (sync.localSeq > latestLocalSeq) {
+                latestLocalSeq = sync.localSeq
+            }
+            if (sync.lastWriteWasExternal) {
+                val reset = TextFieldValue(externalDraft, TextRange(externalDraft.length))
+                if (value != reset) {
+                    value = reset
+                }
+                return value
+            }
+        } else if (sync.externalVersion < lastObservedExternalVersion) {
+            return value
+        }
+
+        if (sync.localSeq < latestLocalSeq) {
+            return value
+        }
+
+        if (sync.localSeq > latestLocalSeq) {
+            latestLocalSeq = sync.localSeq
+            lastObservedDraft = externalDraft
+            if (value.text != externalDraft) {
+                value = TextFieldValue(externalDraft, TextRange(externalDraft.length))
+            }
+            return value
+        }
+
+        if (externalDraft != lastObservedDraft) {
+            lastObservedDraft = externalDraft
+            if (value.text != externalDraft) {
+                value = TextFieldValue(externalDraft, TextRange(externalDraft.length))
+            }
+        }
+        return value
+    }
+}
+
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun FloatingComposer(chat: ChatSessionState, store: WorkflowStore, target: String?, canSend: Boolean, followUpsSupported: Boolean,
-    draft: (String) -> Unit, attach: () -> Unit, send: () -> Unit, stop: () -> Unit,
+    draft: (String, Long) -> Unit, attach: () -> Unit, send: () -> Unit, stop: () -> Unit,
     mode: (FollowUpMode) -> Unit, removeImage: (String) -> Unit, compactHeight: Boolean = false,
-    applyCompletion: (() -> Boolean)? = null) {
+    applyCompletion: (() -> Boolean)? = null, draftSync: DraftSyncState = DraftSyncState()) {
     val hasTarget = target != null
     val inputFocus = remember { FocusRequester() }
     val focusManager = LocalFocusManager.current
@@ -110,14 +180,13 @@ internal fun FloatingComposer(chat: ChatSessionState, store: WorkflowStore, targ
     val inputLabel = stringResource(R.string.car_message)
     val tokens = LocalHappyClawTokens.current
     val haptics = LocalHapticFeedback.current
-    val hasDraft = chat.draft.isNotBlank() || chat.images.isNotEmpty()
+    // Track TextFieldValue so IME composing text (e.g., Chinese Pinyin) is never submitted early on hardware Enter,
+    // and only reset it on external draft changes so StateFlow lag never clobbers composition or cursor position.
+    val draftState = remember(target) { ComposerDraftState(chat.draft, draftSync) }
+    val fieldValue = draftState.syncExternalDraft(chat.draft, draftSync)
+    val hasDraft = fieldValue.text.isNotBlank() || chat.images.isNotEmpty()
     val stopping = chat.streaming
     val canSendNow = hasTarget && canSend && hasDraft
-    // Track TextFieldValue so IME composing text (e.g., Chinese Pinyin) is never submitted early on hardware Enter.
-    var fieldValue by remember(target) { mutableStateOf(TextFieldValue(chat.draft, TextRange(chat.draft.length))) }
-    if (fieldValue.text != chat.draft) {
-        fieldValue = TextFieldValue(chat.draft, TextRange(chat.draft.length))
-    }
     Surface(Modifier.fillMaxWidth(), shape = RoundedCornerShape(24.dp), color = tokens.elevated, tonalElevation = 3.dp, shadowElevation = 6.dp,
         border = BorderStroke(1.dp, tokens.border.copy(alpha = .7f))) {
         BoxWithConstraints(Modifier.fillMaxWidth()) {
@@ -138,7 +207,7 @@ internal fun FloatingComposer(chat: ChatSessionState, store: WorkflowStore, targ
                             isHardwareKeyboard = event.isFromHardwareKeyboard,
                             isShiftPressed = event.isShiftPressed,
                             isAltPressed = event.isAltPressed,
-                            isComposing = fieldValue.composition != null,
+                            isComposing = draftState.value.composition != null,
                             hasCompletion = applyCompletion != null,
                         )
                         if (actionKind == HardwareReturnAction.Ignore) {
@@ -175,14 +244,13 @@ internal fun FloatingComposer(chat: ChatSessionState, store: WorkflowStore, targ
                         BasicTextField(
                             value = fieldValue,
                             onValueChange = { next ->
-                                fieldValue = next
-                                if (next.text != chat.draft) draft(next.text)
+                                draftState.onValueChange(next)?.let { edit -> draft(edit.text, edit.seq) }
                             },
                             modifier = Modifier.weight(1f).then(editorModifier),
                             textStyle = MaterialTheme.typography.bodyLarge.copy(color = tokens.textPrimary),
                             cursorBrush = SolidColor(tokens.accent),
                             maxLines = if (compactHeight) 3 else 6,
-                            decorationBox = { inner -> Box { if (chat.draft.isEmpty()) Text(if (BuildConfig.JITUO) inputLabel else stringResource(R.string.composer_hint), maxLines = 1, style = MaterialTheme.typography.bodyLarge, color = tokens.textMuted); inner() } },
+                            decorationBox = { inner -> Box { if (fieldValue.text.isEmpty()) Text(if (BuildConfig.JITUO) inputLabel else stringResource(R.string.composer_hint), maxLines = 1, style = MaterialTheme.typography.bodyLarge, color = tokens.textMuted); inner() } },
                         )
                         if (!stackedCarActions) {
                             if (BuildConfig.JITUO && imeOpen) {
