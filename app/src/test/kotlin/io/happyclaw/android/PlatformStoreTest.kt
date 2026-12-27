@@ -185,6 +185,39 @@ class PlatformStoreTest {
         assertEquals(2, h.api.calls["monitor"]); assertEquals(1, h.api.calls["skills"])
         h.scope.cancel()
     }
+    @Test fun usageRetryCoalescesAndRecoversAfterCancellationWithoutLosingBilling() = runTest {
+        val h = Harness(this)
+        val gate = CompletableDeferred<Unit>()
+        h.api.gate = { if (it == "usage") gate.await() }
+        val job = checkNotNull(h.store.load(PlatformDestination.usage, true))
+        assertSame(job, h.store.load(PlatformDestination.usage, true))
+        runCurrent()
+        assertEquals(1, h.api.calls["usage"])
+        assertEquals(1, h.api.calls["billing"])
+        assertEquals(HappyClawFixtures.billingBalance, h.value.platform.billing)
+        assertTrue(h.value.platform.loadingUsage)
+
+        job.cancel()
+        runCurrent()
+        assertFalse(h.value.platform.loadingUsage)
+        assertNull(h.value.platform.usage)
+        assertTrue(h.value.platform.errors.isEmpty())
+
+        gate.complete(Unit)
+        h.api.failures["usage"] = IOException()
+        h.store.load(PlatformDestination.usage, true)
+        advanceUntilIdle()
+        assertNotNull(h.value.platform.errors["usage"])
+        assertFalse(h.value.platform.loadingUsage)
+        assertEquals(HappyClawFixtures.billingBalance, h.value.platform.billing)
+
+        h.api.failures.clear()
+        h.store.load(PlatformDestination.usage, true)
+        advanceUntilIdle()
+        assertTrue(h.value.platform.errors.isEmpty())
+        assertEquals(HappyClawFixtures.usageSummary, h.value.platform.usage)
+        h.scope.cancel()
+    }
     @Test fun unsupportedDomainsHaveNoErrorAndAreNotProbedAgain() = runTest {
         val h = Harness(this)
         val domains = mapOf(PlatformDestination.memory to "memory:ws:", PlatformDestination.workItems to "workItems", PlatformDestination.skills to "skills", PlatformDestination.mcpServers to "mcpServers", PlatformDestination.plugins to "plugins", PlatformDestination.channels to "channelAccounts", PlatformDestination.usage to "usage", PlatformDestination.monitor to "monitor")
