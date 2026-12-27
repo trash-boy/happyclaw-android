@@ -97,9 +97,10 @@ internal fun VaultContent(state: VaultState, audit: Boolean = false, back: () ->
     }
     var query by remember { mutableStateOf("") }
     Column(Modifier.fillMaxSize().padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            ActionIcon(Icons.Rounded.ArrowBack, stringResource(R.string.back), onClick = back)
-            Text(if (audit) stringResource(R.string.vault_audit) else state.selected?.name ?: stringResource(R.string.vault_title), Modifier.weight(1f), style = MaterialTheme.typography.titleLarge)
+        PageTopBar(
+            title = if (audit) stringResource(R.string.vault_audit) else state.selected?.name ?: stringResource(R.string.vault_title),
+            onBack = back,
+        ) {
             ActionIcon(Icons.Rounded.Refresh, stringResource(R.string.platform_refresh), enabled = !state.busy, onClick = refresh)
         }
         if (state.unsupported) { Text(stringResource(R.string.server_unsupported)); return@Column }

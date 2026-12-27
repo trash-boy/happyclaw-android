@@ -1103,9 +1103,13 @@ internal fun AgentsScreen(state: AppState) {
     var selected by remember { mutableStateOf<AgentProfile?>(null) }
     val profile = selected
     if (profile != null) {
-        TextButton(onClick = { selected = null }) { Text(stringResource(R.string.back)) }
+        val profileTitle = listOfNotNull(profile.avatarEmoji?.takeIf { it.isNotBlank() }, profile.name).joinToString(" ")
+        PageTopBar(title = profileTitle, onBack = { selected = null })
         LazyColumn(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-            item { Text("${profile.avatarEmoji.orEmpty()} ${profile.name}", style = MaterialTheme.typography.titleLarge); Text("${profile.modelSummary.orEmpty()} · ${profile.workspaceCount}"); Text(profile.tags.joinToString(" · ")) }
+            item {
+                Text("${profile.modelSummary.orEmpty()} · ${profile.workspaceCount}")
+                if (profile.tags.isNotEmpty()) Text(profile.tags.joinToString(" · "))
+            }
             listOf(R.string.identity_prompt to profile.identityPrompt, R.string.soul_prompt to profile.soulPrompt, R.string.agents_prompt to profile.agentsPrompt, R.string.tools_prompt to profile.toolsPrompt).forEach { (title, content) ->
                 item { Text(stringResource(title), style = MaterialTheme.typography.titleMedium); SelectionContainer { ChatMarkdown(content?.takeIf { it.isNotEmpty() } ?: stringResource(R.string.inherited_prompt)) } }
             }
