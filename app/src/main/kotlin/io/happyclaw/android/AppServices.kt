@@ -12,6 +12,7 @@ interface AppService : Closeable, WorkflowService, PlatformService, VaultService
     suspend fun pair(code: String): LoginOutcome.Authenticated
     suspend fun me(): UserPublic
     suspend fun logout()
+    suspend fun evictIdleConnections() {}
     suspend fun workspaces(): HappyClawApiClient.WorkspacesWithSessions
     suspend fun agents(): List<AgentProfile>
     suspend fun automations(): List<AutomationItem>
@@ -23,6 +24,7 @@ class ApiAppService(private val api: HappyClawApiClient) : AppService, WorkflowS
     override suspend fun pair(code: String) = api.redeemPairingCode(code, android.os.Build.MODEL)
     override suspend fun me() = api.me().user
     override suspend fun logout() = api.logout()
+    override suspend fun evictIdleConnections() = api.evictIdleConnections()
     override suspend fun workspaces() = api.fetchWorkspacesWithSessions()
     override suspend fun agents() = api.fetchAgentProfiles()
     override suspend fun automations() = api.fetchAutomations()

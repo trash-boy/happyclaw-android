@@ -307,6 +307,171 @@ class AppStoreTest {
         assertEquals(before + 3, socketReconnects)
     }
 
+    @Test fun networkReturnRetriesFailedTabAndHandoffClearsRecoveryOnlyOnSuccess() = runTest {
+        val monitor = WakeMonitor()
+        val store = store(monitor = monitor)
+        store.signIn(saved.serverURL, "alice", "password"); advanceUntilIdle()
+        socketEvents.emit(true); advanceUntilIdle()
+        service.agentsError = IOException("offline")
+        store.selectTab(AppTab.agents); advanceUntilIdle()
+        assertTrue(store.state.value.wsConnected && store.state.value.refreshFailed)
+
+        val evictionsAtRetry = mutableListOf<Int>()
+        service.beforeAgents = { evictionsAtRetry.add(service.evictions) }
+        monitor.available.value = true
+        advanceUntilIdle()
+        assertEquals(listOf(1), evictionsAtRetry)
+        assertEquals(2, service.agentCalls)
+        assertEquals(1, socketReconnects)
+        assertTrue(store.state.value.showConnectionRecovery)
+        assertNotNull(store.state.value.banner)
+
+        service.agentsError = null
+        monitor.changes.emit(Unit); advanceUntilIdle()
+        assertEquals(listOf(1, 2), evictionsAtRetry)
+        assertEquals(3, service.agentCalls)
+        assertEquals(2, socketReconnects)
+        assertFalse(store.state.value.refreshFailed)
+        assertFalse(store.state.value.showConnectionRecovery)
+        assertNull(store.state.value.banner)
+
+        monitor.changes.emit(Unit); advanceUntilIdle()
+        assertEquals(3, service.evictions)
+        assertEquals(3, service.agentCalls)
+    }
+
+    @Test fun foregroundRetriesFailedChatRefreshOnceAcrossConcurrentRecoverySignals() = runTest {
+        val monitor = WakeMonitor()
+        val store = store(monitor = monitor)
+        service.workspaceError = IOException("offline")
+        store.signIn(saved.serverURL, "alice", "password"); advanceUntilIdle()
+        socketEvents.emit(true); advanceUntilIdle()
+        assertTrue(store.state.value.wsConnected && store.state.value.refreshFailed)
+        val gate = CompletableDeferred<Unit>()
+        var retries = 0
+        service.workspaceError = null
+        service.beforeWorkspace = { retries++; gate.await() }
+
+        store.onForeground(); runCurrent()
+        assertEquals(0, service.evictions)
+        assertEquals(0, retries)
+        store.onBackground()
+        store.onForeground(); runCurrent()
+        assertEquals(1, service.evictions)
+        assertEquals(1, socketReconnects)
+        assertEquals(1, retries)
+        assertTrue(store.state.value.refreshingTabs.isEmpty())
+        monitor.available.value = true
+        runCurrent()
+        assertEquals(1, retries)
+        assertTrue(store.state.value.refreshFailed)
+        gate.complete(Unit); advanceUntilIdle()
+        assertFalse(store.state.value.showConnectionRecovery)
+        assertNull(store.state.value.banner)
+        assertEquals(initial.workspaces, store.state.value.data.workspaces)
+
+        store.onBackground()
+        store.onForeground(); advanceUntilIdle()
+        assertEquals(3, service.evictions)
+        assertEquals(1, retries)
+    }
+
+    @Test fun foregroundRetriesFailedWorkspaceSyncWhileOnPlatformTab() = runTest {
+        val store = store()
+        store.signIn(saved.serverURL, "alice", "password"); advanceUntilIdle()
+        store.selectTab(AppTab.platform); advanceUntilIdle()
+        service.workspaceError = IOException("offline")
+        store.refresh(userInitiated = true); advanceUntilIdle()
+        assertTrue(store.state.value.refreshFailed)
+        service.workspaceError = null
+        store.onBackground()
+        store.onForeground(); advanceUntilIdle()
+        assertFalse(store.state.value.refreshFailed)
+        assertNull(store.state.value.banner)
+    }
+
+    @Test fun recoveryRetriesLateWorkspaceFailureWhilePlatformOverviewIsStillLoading() = runTest {
+        val monitor = WakeMonitor()
+        val overview = CompletableDeferred<Unit>()
+        val slowService = object : AppService by service {
+            override suspend fun plugins(): List<PluginItem> {
+                overview.await()
+                return emptyList()
+            }
+        }
+        val store = store(factory = { _, _ -> slowService }, monitor = monitor)
+        val bootstrap = CompletableDeferred<Unit>()
+        service.beforeWorkspace = { bootstrap.await() }
+        service.workspaceError = IOException("offline")
+        store.signIn(saved.serverURL, "alice", "password"); runCurrent()
+        store.selectTab(AppTab.platform); runCurrent()
+        assertFalse(store.state.value.refreshFailed)
+        assertTrue(ServerCapability.plugins.name in store.state.value.platform.busy)
+
+        bootstrap.complete(Unit); runCurrent()
+        assertTrue(store.state.value.refreshFailed)
+        val retry = CompletableDeferred<Unit>()
+        var retries = 0
+        service.workspaceError = null
+        service.beforeWorkspace = { retries++; retry.await() }
+        monitor.available.value = true
+        runCurrent()
+        assertEquals(1, retries)
+        store.onBackground()
+        store.onForeground(); runCurrent()
+        assertEquals(1, retries)
+        assertTrue(store.state.value.refreshFailed)
+
+        retry.complete(Unit); runCurrent()
+        assertTrue(AppTab.platform in store.state.value.loadingTabs)
+        assertEquals(initial.workspaces, store.state.value.data.workspaces)
+        assertFalse(store.state.value.refreshFailed)
+        assertNull(store.state.value.banner)
+        monitor.changes.emit(Unit); runCurrent()
+        overview.complete(Unit); advanceUntilIdle()
+        assertEquals(1, retries)
+        assertTrue(store.state.value.loadingTabs.isEmpty())
+    }
+
+    @Test fun pendingEvictionCannotReconnectOrRefreshAfterIdentityChange() = runTest {
+        val monitor = WakeMonitor()
+        val store = store(monitor = monitor)
+        store.signIn(saved.serverURL, "alice", "password"); advanceUntilIdle()
+        service.agentsError = IOException("offline")
+        store.selectTab(AppTab.agents); advanceUntilIdle()
+        val gate = CompletableDeferred<Unit>()
+        service.onEviction = { withContext(NonCancellable) { gate.await() } }
+        monitor.available.value = true
+        runCurrent()
+        assertEquals(1, service.evictions)
+        assertEquals(0, socketReconnects)
+        assertEquals(1, service.agentCalls)
+        store.enterDemoMode()
+        monitor.changes.emit(Unit); runCurrent()
+        assertEquals(1, service.evictions)
+        store.signIn(saved.serverURL, "alice", "password"); runCurrent()
+        assertEquals(2, sockets)
+        gate.complete(Unit); advanceUntilIdle()
+        assertEquals(0, socketReconnects)
+        assertEquals(1, service.agentCalls)
+    }
+
+    @Test fun foregroundStillRevalidatesOfflineSessionIfClosingIdleSocketsFails() = runTest {
+        credentials.value = saved
+        service.meError = IOException("offline")
+        val store = store(autoRestore = true)
+        advanceUntilIdle()
+        assertTrue(store.state.value.offline)
+        service.onEviction = { throw IOException("socket close failed") }
+        service.meError = null
+        store.onBackground()
+        store.onForeground(); advanceUntilIdle()
+        assertEquals(1, service.evictions)
+        assertFalse(store.state.value.offline)
+        assertEquals(user, store.state.value.currentUser)
+        assertEquals(1, sockets)
+    }
+
     @Test fun networkHandoffRetriesOfflineSavedSessionValidation() = runTest {
         val available = MutableStateFlow(true)
         val changes = MutableSharedFlow<Unit>()
@@ -323,6 +488,8 @@ class AppStoreTest {
 
         // Switching directly from broken Wi-Fi to working 5G keeps available=true, emitting changes only.
         service.meError = null
+        val before = service.evictions
+        service.beforeMe = { assertEquals(before + 1, service.evictions) }
         changes.emit(Unit); advanceUntilIdle()
         assertFalse(store.state.value.offline)
         assertEquals(1, sockets)
@@ -460,6 +627,9 @@ class AppStoreTest {
         assertTrue(store.state.value.showConnectionRecovery)
         store.dismissBanner()
         assertTrue(store.state.value.showConnectionRecovery)
+        store.reconnect()
+        assertEquals(1, socketReconnects)
+        assertTrue(store.state.value.refreshFailed)
         service.agentsError = null
         store.refresh(); advanceUntilIdle()
         assertFalse(store.state.value.refreshFailed)
@@ -693,6 +863,8 @@ class AppStoreTest {
         var mfaArguments: Pair<String, String>? = null
         var pairCode: String? = null
         var logouts = 0
+        var evictions = 0
+        var onEviction: suspend () -> Unit = {}
         var closes = 0
         var agentCalls = 0
         var automationCalls = 0
@@ -706,6 +878,7 @@ class AppStoreTest {
         override suspend fun pair(code: String): LoginOutcome.Authenticated { pairCode = code; pairError?.let { throw it }; return LoginOutcome.Authenticated(user, "secret") }
         override suspend fun me(): UserPublic { beforeMe(); meError?.let { throw it }; return meUser }
         override suspend fun logout() { logouts++; logoutError?.let { throw it } }
+        override suspend fun evictIdleConnections() { evictions++; onEviction() }
         override suspend fun workspaces(): HappyClawApiClient.WorkspacesWithSessions { beforeWorkspace(); workspaceError?.let { throw it }; return workspaceResult }
         override suspend fun agents(): List<AgentProfile> { agentCalls++; beforeAgents(); agentsError?.let { throw it }; return emptyList() }
         override suspend fun automations(): List<AutomationItem> { automationCalls++; beforeAutomations(); automationError?.let { throw it }; return emptyList() }
