@@ -1,24 +1,41 @@
 package io.happyclaw.android
 
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import io.happyclaw.design.HappyClawSwitch
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.*
 import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import io.happyclaw.design.*
 import io.happyclaw.domain.*
+
+internal const val APPEARANCE_TWO_PANE_BREAKPOINT_DP = 840f
+internal const val PALETTE_THREE_COLUMN_MIN_WIDTH_DP = 560f
+
+internal fun isAppearanceTwoPane(maxWidthDp: Float): Boolean =
+    maxWidthDp >= APPEARANCE_TWO_PANE_BREAKPOINT_DP
+
+internal fun appearancePaletteColumns(availableWidthDp: Float): Int =
+    if (availableWidthDp >= PALETTE_THREE_COLUMN_MIN_WIDTH_DP) 3 else 2
 
 internal fun HappyClawColorScheme.label() = when (this) {
     HappyClawColorScheme.orange -> R.string.theme_orange
@@ -28,6 +45,15 @@ internal fun HappyClawColorScheme.label() = when (this) {
     HappyClawColorScheme.midnight -> R.string.theme_midnight
     HappyClawColorScheme.ocean -> R.string.theme_ocean
     HappyClawColorScheme.iris -> R.string.theme_iris
+}
+internal fun HappyClawColorScheme.subtitleLabel() = when (this) {
+    HappyClawColorScheme.orange -> R.string.theme_orange_subtitle
+    HappyClawColorScheme.teal -> R.string.theme_teal_subtitle
+    HappyClawColorScheme.neutral -> R.string.theme_neutral_subtitle
+    HappyClawColorScheme.paper -> R.string.theme_paper_subtitle
+    HappyClawColorScheme.midnight -> R.string.theme_midnight_subtitle
+    HappyClawColorScheme.ocean -> R.string.theme_ocean_subtitle
+    HappyClawColorScheme.iris -> R.string.theme_iris_subtitle
 }
 private fun HappyClawAppearanceMode.label() = when (this) {
     HappyClawAppearanceMode.system -> R.string.mode_system
@@ -74,77 +100,258 @@ internal fun <T> ChoicePicker(title: String, selected: T, choices: List<T>, labe
 
 @Composable
 internal fun AppearanceScreen(preferences: AppearancePreferences, update: (AppearancePreferences) -> Unit, back: () -> Unit) {
-    val p = preferences
-    val tokens = LocalHappyClawTokens.current
-    val isDark = tokens.isDark
-    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) {
-        ActionIcon(Icons.Rounded.ArrowBack, stringResource(R.string.back), onClick = back)
-        Text(stringResource(R.string.appearance), style = MaterialTheme.typography.titleLarge)
-        Card(Modifier.fillMaxWidth()) {
-            Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                Text(stringResource(R.string.preview_title), color = LocalHappyClawBrandAccent.current, style = MaterialTheme.typography.titleLarge)
-                Surface(
-                    color = tokens.userBubble,
-                    contentColor = tokens.textPrimary,
-                    shape = MaterialTheme.shapes.large,
-                    border = userBubbleBorder(tokens),
+    BoxWithConstraints(Modifier.fillMaxSize()) {
+        if (isAppearanceTwoPane(maxWidth.value)) {
+            Box(Modifier.fillMaxSize(), contentAlignment = Alignment.TopCenter) {
+                Column(
+                    Modifier.widthIn(max = 1240.dp).fillMaxSize().padding(start = 24.dp, end = 24.dp, top = 16.dp),
+                    verticalArrangement = Arrangement.spacedBy(16.dp),
                 ) {
-                    Text(stringResource(R.string.preview_user), Modifier.padding(12.dp))
-                }
-                Text(stringResource(R.string.preview_reply))
-                Box(Modifier.fillMaxWidth().background(tokens.codeBackground).padding(12.dp)) {
-                    val codeModifier = if (p.wrapsCodeLines) Modifier.fillMaxWidth() else Modifier.horizontalScroll(rememberScrollState())
-                    Text(stringResource(R.string.preview_code), codeModifier, fontFamily = FontFamily.Monospace, fontSize = p.codeFontSize.sp)
+                    AppearanceHeader(back)
+                    Row(Modifier.weight(1f).fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(24.dp)) {
+                        Column(
+                            Modifier.weight(0.38f).fillMaxHeight().verticalScroll(rememberScrollState()).padding(bottom = 16.dp),
+                            verticalArrangement = Arrangement.spacedBy(12.dp),
+                        ) {
+                            AppearancePreviewCard(preferences)
+                        }
+                        Column(
+                            Modifier.weight(0.62f).fillMaxHeight().verticalScroll(rememberScrollState()).padding(bottom = 24.dp),
+                            verticalArrangement = Arrangement.spacedBy(16.dp),
+                        ) {
+                            AppearanceControls(preferences, update)
+                        }
+                    }
                 }
             }
+        } else {
+            Column(
+                Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(16.dp),
+            ) {
+                AppearanceHeader(back)
+                AppearancePreviewCard(preferences)
+                AppearanceControls(preferences, update)
+            }
         }
-        ChoicePicker(stringResource(R.string.appearance_mode), p.appearanceMode, HappyClawAppearanceMode.entries, { stringResource(it.label()) }) { update(p.copy(appearanceMode = it)) }
-        SettingSwitch(stringResource(R.string.separate_themes), p.separateLightDarkThemes) { enabled ->
-            update(p.copy(separateLightDarkThemes = enabled,
-                lightColorScheme = if (enabled && p.lightColorScheme == p.darkColorScheme) p.colorScheme else p.lightColorScheme,
-                darkColorScheme = if (enabled && p.lightColorScheme == p.darkColorScheme) HappyClawColorScheme.midnight else p.darkColorScheme))
-        }
-        if (p.separateLightDarkThemes) {
-            PalettePicker(R.string.light_theme, p.lightColorScheme, false) { update(p.copy(lightColorScheme = it, colorScheme = it)) }
-            PalettePicker(R.string.dark_theme, p.darkColorScheme, true) { update(p.copy(darkColorScheme = it)) }
-        } else PalettePicker(R.string.theme, p.colorScheme, LocalHappyClawTokens.current.isDark) {
-            update(p.copy(colorScheme = it, lightColorScheme = it, darkColorScheme = it))
-        }
-        ChoicePicker(stringResource(R.string.font), p.fontFamily, HCFontFamily.entries, { stringResource(it.label()) }) { update(p.copy(fontFamily = it, useAnthropicSerif = it == HCFontFamily.serif)) }
-        TextButton(onClick = {
-            val recommended = p.resolvedScheme(isDark).recommendedFontFamily
-            update(p.copy(fontFamily = recommended, useAnthropicSerif = recommended == HCFontFamily.serif))
-        }) { Text(stringResource(R.string.recommended_font)) }
-        ChoicePicker(stringResource(R.string.text_size), p.textSize, HCTextSizeScale.entries, { stringResource(it.label()) }) { update(p.copy(textSize = it)) }
-        ChoicePicker(stringResource(R.string.accent), p.brandAccentPreset, HCBrandAccentPreset.entries, { stringResource(it.label()) }) { update(p.copy(brandAccentPreset = it)) }
-        SettingSwitch(stringResource(R.string.wrap_code), p.wrapsCodeLines) { update(p.copy(wrapsCodeLines = it)) }
-        Text(stringResource(R.string.code_font_size, p.codeFontSize.toInt()))
-        Slider(value = p.codeFontSize.toFloat(), onValueChange = { update(p.copy(codeFontSize = it.toInt().toDouble())) }, valueRange = 10f..24f, steps = 13)
     }
 }
 
 @Composable
-private fun PalettePicker(title: Int, selected: HappyClawColorScheme, dark: Boolean, choose: (HappyClawColorScheme) -> Unit) {
-    Column {
-        Text(stringResource(title), style = MaterialTheme.typography.titleMedium)
-        HappyClawColorScheme.entries.forEach { scheme ->
-            val colors = HappyClawColorTokens.resolve(scheme, dark)
-            val isSelected = selected == scheme
-            PaperCard(
-                modifier = Modifier.fillMaxWidth().padding(top = 6.dp),
-                onClick = { choose(scheme) },
-                selected = isSelected,
-                contentPadding = PaddingValues(8.dp),
+private fun AppearanceHeader(back: () -> Unit) {
+    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+        ActionIcon(Icons.Rounded.ArrowBack, stringResource(R.string.back), onClick = back)
+        Text(stringResource(R.string.appearance), style = MaterialTheme.typography.titleLarge)
+    }
+}
+
+@Composable
+private fun AppearancePreviewCard(preferences: AppearancePreferences, modifier: Modifier = Modifier) {
+    val tokens = LocalHappyClawTokens.current
+    val accent = LocalHappyClawBrandAccent.current
+    val activeScheme = preferences.resolvedScheme(tokens.isDark)
+    val borderColor = tokens.border.copy(alpha = activeScheme.borderOpacity.toFloat())
+    Surface(
+        modifier = modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(activeScheme.cardCornerRadius.dp),
+        color = tokens.elevated,
+        border = BorderStroke(1.dp, borderColor),
+    ) {
+        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    stringResource(R.string.preview_title),
+                    modifier = Modifier.weight(1f),
+                    color = accent,
+                    style = MaterialTheme.typography.titleMedium,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                MetaChip(stringResource(activeScheme.label()))
+            }
+            Text(
+                stringResource(activeScheme.subtitleLabel()),
+                style = MaterialTheme.typography.bodySmall,
+                color = tokens.textSecondary,
+            )
+            Surface(
+                color = tokens.userBubble,
+                contentColor = tokens.textPrimary,
+                shape = RoundedCornerShape(activeScheme.bubbleCornerRadius.dp),
+                border = userBubbleBorder(tokens),
             ) {
-                Row(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
-                    RadioButton(isSelected, onClick = null)
-                    Box(Modifier.size(18.dp).background(colors.canvas, CircleShape))
-                    Box(Modifier.size(18.dp).background(colors.accent, CircleShape))
-                    Text(stringResource(scheme.label()), Modifier.weight(1f))
+                Text(stringResource(R.string.preview_user), Modifier.padding(12.dp), style = MaterialTheme.typography.bodyMedium)
+            }
+            Text(stringResource(R.string.preview_reply), style = MaterialTheme.typography.bodyMedium)
+            Surface(
+                modifier = Modifier.fillMaxWidth(),
+                color = tokens.codeBackground,
+                shape = RoundedCornerShape(10.dp),
+                border = BorderStroke(1.dp, borderColor.copy(alpha = 0.7f)),
+            ) {
+                val codeModifier = if (preferences.wrapsCodeLines) {
+                    Modifier.fillMaxWidth().padding(12.dp)
+                } else {
+                    Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(12.dp)
+                }
+                Text(
+                    stringResource(R.string.preview_code),
+                    modifier = codeModifier,
+                    fontFamily = FontFamily.Monospace,
+                    fontSize = preferences.codeFontSize.sp,
+                )
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun AppearanceModePicker(selected: HappyClawAppearanceMode, select: (HappyClawAppearanceMode) -> Unit) {
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Text(stringResource(R.string.appearance_mode), style = MaterialTheme.typography.labelLarge)
+        SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth()) {
+            HappyClawAppearanceMode.entries.forEachIndexed { index, mode ->
+                SegmentedButton(
+                    selected = selected == mode,
+                    onClick = { select(mode) },
+                    shape = SegmentedButtonDefaults.itemShape(index, HappyClawAppearanceMode.entries.size),
+                ) {
+                    Text(stringResource(mode.label()), maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
             }
         }
     }
+}
+
+@Composable
+private fun AppearanceControls(preferences: AppearancePreferences, update: (AppearancePreferences) -> Unit) {
+    val p = preferences
+    val isDark = LocalHappyClawTokens.current.isDark
+    AppearanceModePicker(p.appearanceMode) { update(p.copy(appearanceMode = it)) }
+    SettingSwitch(stringResource(R.string.separate_themes), p.separateLightDarkThemes) { enabled ->
+        update(p.copy(
+            separateLightDarkThemes = enabled,
+            lightColorScheme = if (enabled && p.lightColorScheme == p.darkColorScheme) p.colorScheme else p.lightColorScheme,
+            darkColorScheme = if (enabled && p.lightColorScheme == p.darkColorScheme) HappyClawColorScheme.midnight else p.darkColorScheme,
+        ))
+    }
+    if (p.separateLightDarkThemes) {
+        PalettePicker(R.string.light_theme, p.lightColorScheme, false) { update(p.copy(lightColorScheme = it, colorScheme = it)) }
+        PalettePicker(R.string.dark_theme, p.darkColorScheme, true) { update(p.copy(darkColorScheme = it)) }
+    } else {
+        PalettePicker(R.string.theme, p.colorScheme, isDark) {
+            update(p.copy(colorScheme = it, lightColorScheme = it, darkColorScheme = it))
+        }
+    }
+    ChoicePicker(stringResource(R.string.font), p.fontFamily, HCFontFamily.entries, { stringResource(it.label()) }) { update(p.copy(fontFamily = it, useAnthropicSerif = it == HCFontFamily.serif)) }
+    TextButton(onClick = {
+        val recommended = p.resolvedScheme(isDark).recommendedFontFamily
+        update(p.copy(fontFamily = recommended, useAnthropicSerif = recommended == HCFontFamily.serif))
+    }) { Text(stringResource(R.string.recommended_font)) }
+    ChoicePicker(stringResource(R.string.text_size), p.textSize, HCTextSizeScale.entries, { stringResource(it.label()) }) { update(p.copy(textSize = it)) }
+    ChoicePicker(stringResource(R.string.accent), p.brandAccentPreset, HCBrandAccentPreset.entries, { stringResource(it.label()) }) { update(p.copy(brandAccentPreset = it)) }
+    SettingSwitch(stringResource(R.string.wrap_code), p.wrapsCodeLines) { update(p.copy(wrapsCodeLines = it)) }
+    Text(stringResource(R.string.code_font_size, p.codeFontSize.toInt()))
+    Slider(value = p.codeFontSize.toFloat(), onValueChange = { update(p.copy(codeFontSize = it.toInt().toDouble())) }, valueRange = 10f..24f, steps = 13)
+}
+
+@Composable
+private fun PalettePicker(title: Int, selected: HappyClawColorScheme, dark: Boolean, choose: (HappyClawColorScheme) -> Unit) {
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Text(stringResource(title), style = MaterialTheme.typography.titleMedium)
+        BoxWithConstraints(Modifier.fillMaxWidth()) {
+            val columns = appearancePaletteColumns(maxWidth.value)
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                HappyClawColorScheme.entries.chunked(columns).forEach { rowSchemes ->
+                    Row(
+                        Modifier.fillMaxWidth().height(IntrinsicSize.Max),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        rowSchemes.forEach { scheme ->
+                            PaletteCard(
+                                scheme = scheme,
+                                selected = selected == scheme,
+                                dark = dark,
+                                onClick = { choose(scheme) },
+                                modifier = Modifier.weight(1f).fillMaxHeight(),
+                            )
+                        }
+                        repeat(columns - rowSchemes.size) {
+                            Spacer(Modifier.weight(1f))
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun PaletteCard(
+    scheme: HappyClawColorScheme,
+    selected: Boolean,
+    dark: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val tokens = LocalHappyClawTokens.current
+    val preview = HappyClawColorTokens.resolve(scheme, dark)
+    val borderColor = if (selected) tokens.accent else tokens.border
+    val borderWidth = if (selected) 2.dp else 1.dp
+    Surface(
+        onClick = onClick,
+        modifier = modifier.semantics { this.selected = selected },
+        shape = RoundedCornerShape(12.dp),
+        color = if (selected) tokens.accentSoft else tokens.elevated,
+        border = BorderStroke(borderWidth, borderColor),
+    ) {
+        Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Row(
+                Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                    PaletteSwatch(preview.canvas, preview.border)
+                    PaletteSwatch(preview.accent, preview.border.copy(alpha = 0.35f))
+                    PaletteSwatch(preview.codeBackground, preview.border)
+                }
+                if (selected) {
+                    Icon(
+                        Icons.Rounded.CheckCircle,
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp),
+                        tint = tokens.accent,
+                    )
+                }
+            }
+            Text(
+                stringResource(scheme.label()),
+                style = MaterialTheme.typography.titleSmall,
+                color = tokens.textPrimary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Text(
+                stringResource(scheme.subtitleLabel()),
+                style = MaterialTheme.typography.bodySmall,
+                color = tokens.textSecondary,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+    }
+}
+
+@Composable
+private fun PaletteSwatch(fill: Color, stroke: Color) {
+    Box(
+        Modifier
+            .size(18.dp)
+            .background(fill, CircleShape)
+            .border(1.dp, stroke, CircleShape),
+    )
 }
 
 @Composable

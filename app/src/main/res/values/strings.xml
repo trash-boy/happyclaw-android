@@ -108,6 +108,13 @@
     <string name="theme_midnight">午夜星蓝</string>
     <string name="theme_ocean">深海青蓝</string>
     <string name="theme_iris">暮光鸢尾</string>
+    <string name="theme_orange_subtitle">官方默认 · 温润纸感与陶土暖橙</string>
+    <string name="theme_teal_subtitle">经典清透 · 冰川灰底与翡翠青</string>
+    <string name="theme_neutral_subtitle">专注无彩 · 纯粹黑白与中性灰</string>
+    <string name="theme_paper_subtitle">护眼阅读 · 温暖米白与琥珀棕</string>
+    <string name="theme_midnight_subtitle">极夜沉浸 · 深邃星蓝与亮靛</string>
+    <string name="theme_ocean_subtitle">冷静专注 · 碧海青底与晴空蓝</string>
+    <string name="theme_iris_subtitle">柔和灵感 · 淡紫纸面与鸢尾紫</string>
     <string name="accent">品牌强调色</string>
     <string name="accent_default">跟随主题</string>
     <string name="accent_amber">暖琥珀</string>
