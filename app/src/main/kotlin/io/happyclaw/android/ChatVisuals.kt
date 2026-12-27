@@ -32,6 +32,7 @@ import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.unit.*
+import io.happyclaw.design.HappyClawColorTokens
 import io.happyclaw.design.LocalHappyClawTokens
 import io.happyclaw.kit.*
 import io.happyclaw.domain.*
@@ -64,14 +65,23 @@ internal fun MessageSurface(message: ChatMessage, content: @Composable ColumnSco
         }
     }
     else BoxWithConstraints(Modifier.fillMaxWidth().padding(vertical = 8.dp), contentAlignment = Alignment.CenterEnd) {
-        Surface(Modifier.widthIn(max = maxWidth * .7f), shape = RoundedCornerShape(18.dp, 18.dp, 4.dp, 18.dp), color = LocalHappyClawTokens.current.accentSoft) {
+        val tokens = LocalHappyClawTokens.current
+        Surface(
+            Modifier.widthIn(max = maxWidth * .7f),
+            shape = RoundedCornerShape(18.dp, 18.dp, 4.dp, 18.dp),
+            color = tokens.userBubble,
+            contentColor = tokens.textPrimary,
+            border = userBubbleBorder(tokens),
+        ) {
             Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 CompositionLocalProvider(LocalAssistantReading provides false) { content() }
-                Text(relativeTime(message.timestamp), style = MaterialTheme.typography.labelSmall, color = LocalHappyClawTokens.current.textMuted, modifier = Modifier.align(Alignment.End))
+                Text(relativeTime(message.timestamp), style = MaterialTheme.typography.labelSmall, color = tokens.textMuted, modifier = Modifier.align(Alignment.End))
             }
         }
     }
 }
+internal fun userBubbleBorder(tokens: HappyClawColorTokens): BorderStroke =
+    BorderStroke(1.dp, tokens.border.copy(alpha = .6f))
 internal val LocalAssistantReading = staticCompositionLocalOf { true }
 
 @Composable

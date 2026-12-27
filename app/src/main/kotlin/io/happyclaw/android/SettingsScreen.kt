@@ -75,18 +75,24 @@ internal fun <T> ChoicePicker(title: String, selected: T, choices: List<T>, labe
 @Composable
 internal fun AppearanceScreen(preferences: AppearancePreferences, update: (AppearancePreferences) -> Unit, back: () -> Unit) {
     val p = preferences
-    val isDark = LocalHappyClawTokens.current.isDark
+    val tokens = LocalHappyClawTokens.current
+    val isDark = tokens.isDark
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) {
         ActionIcon(Icons.Rounded.ArrowBack, stringResource(R.string.back), onClick = back)
         Text(stringResource(R.string.appearance), style = MaterialTheme.typography.titleLarge)
         Card(Modifier.fillMaxWidth()) {
             Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 Text(stringResource(R.string.preview_title), color = LocalHappyClawBrandAccent.current, style = MaterialTheme.typography.titleLarge)
-                Surface(color = LocalHappyClawTokens.current.userBubble, shape = MaterialTheme.shapes.large) {
+                Surface(
+                    color = tokens.userBubble,
+                    contentColor = tokens.textPrimary,
+                    shape = MaterialTheme.shapes.large,
+                    border = userBubbleBorder(tokens),
+                ) {
                     Text(stringResource(R.string.preview_user), Modifier.padding(12.dp))
                 }
                 Text(stringResource(R.string.preview_reply))
-                Box(Modifier.fillMaxWidth().background(LocalHappyClawTokens.current.codeBackground).padding(12.dp)) {
+                Box(Modifier.fillMaxWidth().background(tokens.codeBackground).padding(12.dp)) {
                     val codeModifier = if (p.wrapsCodeLines) Modifier.fillMaxWidth() else Modifier.horizontalScroll(rememberScrollState())
                     Text(stringResource(R.string.preview_code), codeModifier, fontFamily = FontFamily.Monospace, fontSize = p.codeFontSize.sp)
                 }
