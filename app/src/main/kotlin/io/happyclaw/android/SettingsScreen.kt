@@ -17,11 +17,14 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -366,28 +369,22 @@ internal fun AccountScreen(state: AppState, logout: () -> Unit, scan: () -> Unit
     var confirmLogout by remember { mutableStateOf(false) }
     var showPastePair by remember { mutableStateOf(false) }
     var pairLinkDraft by remember { mutableStateOf("") }
-    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) {
-        ActionIcon(Icons.Rounded.ArrowBack, stringResource(R.string.back), onClick = back)
-        Text(stringResource(R.string.settings), style = MaterialTheme.typography.titleLarge)
-        AccountRow(R.string.current_account, state.currentUser?.displayName ?: state.currentUser?.username ?: stringResource(R.string.not_logged_in))
-        AccountRow(R.string.role, state.currentUser?.role.orEmpty())
-        AccountRow(R.string.server_url, state.serverURL.ifEmpty { stringResource(R.string.not_set) })
-        AccountRow(R.string.connection_mode, stringResource(if (state.isDemo) R.string.demo_mode else R.string.real_server))
-        if (!state.isDemo) AccountRow(R.string.websocket, stringResource(if (state.wsConnected) R.string.connected else R.string.reconnecting))
-        if (canScanQr) OutlinedButton(onClick = scan) { Text(stringResource(R.string.scan_pair)) }
-        if (!canScanQr || BuildConfig.JITUO || state.banner?.resource == R.string.scanner_failed) OutlinedButton(onClick = { pairLinkDraft = ""; showPastePair = true }) { Text(stringResource(R.string.paste_pair_link)) }
-        if (BuildConfig.JITUO) {
-            val context = LocalContext.current
-            var preferBuiltIn by remember { mutableStateOf(CarDictationPreferences.preferBuiltInRecording(context)) }
-            SettingSwitch(stringResource(R.string.car_voice_prefer_builtin), preferBuiltIn) { enabled ->
-                preferBuiltIn = enabled
-                CarDictationPreferences.setPreferBuiltInRecording(context, enabled)
-            }
-        }
-        state.platform.serverVersion?.display?.takeIf { it.isNotBlank() }?.let { AccountRow(R.string.server_version, it) }
-        AccountRow(R.string.version, BuildConfig.VERSION_NAME)
-        Button(onClick = { confirmLogout = true }) { Text(stringResource(if (state.isDemo) R.string.exit_demo else R.string.logout)) }
+    val context = LocalContext.current
+    var preferBuiltIn by remember {
+        mutableStateOf(if (BuildConfig.JITUO) CarDictationPreferences.preferBuiltInRecording(context) else null)
     }
+    AccountContent(
+        state = state,
+        back = back,
+        scan = scan.takeIf { canScanQr },
+        openPaste = { pairLinkDraft = ""; showPastePair = true },
+        requestLogout = { confirmLogout = true },
+        carPreferBuiltIn = preferBuiltIn,
+        onPreferBuiltInChange = { enabled ->
+            preferBuiltIn = enabled
+            CarDictationPreferences.setPreferBuiltInRecording(context, enabled)
+        },
+    )
     if (showPastePair) AppAlertDialog(
         onDismissRequest = { showPastePair = false },
         title = { Text(stringResource(R.string.paste_pair_link)) },
@@ -403,6 +400,111 @@ internal fun AccountScreen(state: AppState, logout: () -> Unit, scan: () -> Unit
 }
 
 @Composable
-private fun AccountRow(label: Int, value: String) {
-    Column { Text(stringResource(label), style = MaterialTheme.typography.labelLarge); Text(value) }
+internal fun AccountContent(
+    state: AppState,
+    back: () -> Unit,
+    scan: (() -> Unit)?,
+    openPaste: () -> Unit,
+    requestLogout: () -> Unit,
+    carPreferBuiltIn: Boolean?,
+    onPreferBuiltInChange: (Boolean) -> Unit,
+) {
+    val tokens = LocalHappyClawTokens.current
+    Box(Modifier.fillMaxSize().padding(horizontal = 16.dp), contentAlignment = Alignment.TopCenter) {
+        Column(
+            Modifier.widthIn(max = 720.dp).fillMaxWidth().verticalScroll(rememberScrollState()).padding(vertical = 16.dp),
+            verticalArrangement = Arrangement.spacedBy(16.dp),
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                ActionIcon(Icons.Rounded.ArrowBack, stringResource(R.string.back), onClick = back)
+                Text(stringResource(R.string.settings), style = MaterialTheme.typography.titleLarge)
+            }
+            AccountSection(R.string.account_info, Icons.Rounded.PersonOutline) {
+                val user = state.currentUser
+                val name = user?.displayName?.takeIf { it.isNotBlank() } ?: user?.username
+                AccountRow(R.string.current_account, name.orEmpty().ifBlank { stringResource(R.string.not_logged_in) })
+                AccountRow(R.string.role, user?.role.orEmpty().ifBlank { stringResource(R.string.not_set) })
+            }
+            AccountSection(R.string.account_server, Icons.Rounded.Dns) {
+                AccountRow(R.string.server_url, state.serverURL.ifBlank { stringResource(R.string.not_set) })
+                AccountRow(
+                    R.string.connection_mode,
+                    stringResource(if (state.isDemo) R.string.demo_mode else R.string.real_server),
+                    indicator = tokens.accent,
+                )
+                if (!state.isDemo) {
+                    AccountRow(
+                        R.string.websocket,
+                        stringResource(if (state.wsConnected) R.string.connected else R.string.reconnecting),
+                        indicator = if (state.wsConnected) tokens.success else tokens.warning,
+                    )
+                }
+                state.platform.serverVersion?.display?.takeIf { it.isNotBlank() }?.let { AccountRow(R.string.server_version, it) }
+                AccountRow(R.string.version, BuildConfig.VERSION_NAME)
+            }
+            AccountSection(R.string.account_actions, Icons.Rounded.Link) {
+                if (scan != null) {
+                    OutlinedButton(onClick = scan, modifier = Modifier.fillMaxWidth()) {
+                        Icon(Icons.Rounded.QrCodeScanner, null, Modifier.size(18.dp))
+                        Spacer(Modifier.width(8.dp))
+                        Text(stringResource(R.string.scan_pair))
+                    }
+                }
+                if (scan == null || carPreferBuiltIn != null || state.banner?.resource == R.string.scanner_failed) {
+                    OutlinedButton(onClick = openPaste, modifier = Modifier.fillMaxWidth()) {
+                        Icon(Icons.Rounded.ContentPaste, null, Modifier.size(18.dp))
+                        Spacer(Modifier.width(8.dp))
+                        Text(stringResource(R.string.paste_pair_link))
+                    }
+                }
+                if (carPreferBuiltIn != null) {
+                    SettingSwitch(stringResource(R.string.car_voice_prefer_builtin), carPreferBuiltIn, onPreferBuiltInChange)
+                }
+                Button(
+                    onClick = requestLogout,
+                    modifier = Modifier.fillMaxWidth(),
+                    colors = ButtonDefaults.buttonColors(containerColor = tokens.danger.copy(alpha = 0.1f), contentColor = tokens.danger),
+                ) {
+                    Text(stringResource(if (state.isDemo) R.string.exit_demo else R.string.logout))
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun AccountSection(title: Int, icon: ImageVector, content: @Composable ColumnScope.() -> Unit) {
+    PaperCard(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Icon(icon, null, Modifier.size(20.dp), tint = LocalHappyClawBrandAccent.current)
+            Text(stringResource(title), Modifier.semantics { heading() }, style = MaterialTheme.typography.titleMedium)
+        }
+        content()
+    }
+}
+
+@Composable
+private fun AccountRow(label: Int, value: String, indicator: Color? = null) {
+    val tokens = LocalHappyClawTokens.current
+    Row(
+        Modifier.fillMaxWidth().semantics(mergeDescendants = true) {},
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        Text(stringResource(label), color = tokens.textSecondary, style = MaterialTheme.typography.bodyMedium)
+        Box(Modifier.weight(1f), contentAlignment = Alignment.CenterEnd) {
+            if (indicator == null) {
+                Text(value, color = tokens.textPrimary, style = MaterialTheme.typography.bodyMedium, textAlign = TextAlign.End)
+            } else {
+                Row(
+                    Modifier.background(indicator.copy(alpha = 0.12f), RoundedCornerShape(12.dp)).padding(horizontal = 10.dp, vertical = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Box(Modifier.size(8.dp).background(indicator, CircleShape))
+                    Text(value, color = tokens.textPrimary, style = MaterialTheme.typography.labelMedium)
+                }
+            }
+        }
+    }
 }

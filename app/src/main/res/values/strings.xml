@@ -74,6 +74,9 @@
     <string name="empty_list">暂无内容</string>
     <string name="appearance">外观与主题</string>
     <string name="settings">账号与服务器设置</string>
+    <string name="account_info">账号信息</string>
+    <string name="account_server">服务器与连接</string>
+    <string name="account_actions">配对与退出</string>
     <string name="current_account">当前账号</string>
     <string name="role">角色权限</string>
     <string name="connection_mode">连接模式</string>
