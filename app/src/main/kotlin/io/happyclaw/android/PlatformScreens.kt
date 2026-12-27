@@ -37,9 +37,58 @@ internal fun PlatformHub(state: AppState, store: PlatformStore, open: (String) -
     PlatformHubContent(state, query, { query = it }, { store.overview(true); store.inbox(true) }, open)
 }
 
+internal data class PlatformHubLayout(
+    val categories: List<Pair<FeatureCategory, List<WebFeatureDescriptor>>>,
+    val developerEntries: List<WebFeatureDescriptor>,
+)
+
+internal fun platformHubLayout(
+    state: AppState,
+    query: String,
+    jituo: Boolean = BuildConfig.JITUO,
+): PlatformHubLayout {
+    val developerEntries = mutableListOf<WebFeatureDescriptor>()
+    val categories = FeatureCategory.entries
+        .filter { it != FeatureCategory.coreWorkflow }
+        .map { category ->
+            val visible = FeatureRegistry.features(category).filter { descriptor ->
+                descriptor.platformDestination != PlatformDestination.voiceInput &&
+                    (descriptor.platformDestination != PlatformDestination.credentials ||
+                        (state.isDemo || ServerCapability.credentials in state.platform.loaded) &&
+                        state.currentUser?.role != "guest" &&
+                        ServerCapability.credentials !in state.workflow.unsupported) &&
+                    (query.isBlank() ||
+                        descriptor.title.contains(query, true) ||
+                        descriptor.subtitle.contains(query, true) ||
+                        descriptor.webRoute.contains(query, true))
+            }
+            if (jituo) {
+                val (dev, main) = visible.partition { it.platformDestination == PlatformDestination.webParityRegistry }
+                developerEntries += dev
+                category to main
+            } else {
+                category to visible
+            }
+        }
+    return PlatformHubLayout(categories = categories, developerEntries = developerEntries)
+}
+
 @Composable
-internal fun PlatformHubContent(state: AppState, query: String, search: (String) -> Unit, refresh: () -> Unit, open: (String) -> Unit) {
+internal fun PlatformHubContent(
+    state: AppState,
+    query: String,
+    search: (String) -> Unit,
+    refresh: () -> Unit,
+    open: (String) -> Unit,
+    jituo: Boolean = BuildConfig.JITUO,
+) {
     val diagnosticsTitle = stringResource(R.string.platform_diagnostics)
+    val layout = remember(state.isDemo, state.currentUser?.role, state.platform.loaded, state.workflow.unsupported, query, jituo) {
+        platformHubLayout(state, query, jituo)
+    }
+    var developerExpanded by rememberSaveable { mutableStateOf(false) }
+    var developerCollapsedInSearch by remember(query) { mutableStateOf(false) }
+    val showDeveloperEntries = if (query.isNotBlank()) !developerCollapsedInSearch else developerExpanded
     BoxWithConstraints(Modifier.fillMaxSize()) {
     LazyVerticalGrid(columns = GridCells.Fixed(platformHubColumns(maxWidth.value)), modifier = Modifier.fillMaxSize(),
         contentPadding = PaddingValues(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -53,8 +102,7 @@ internal fun PlatformHubContent(state: AppState, query: String, search: (String)
         item(span = { GridItemSpan(maxLineSpan) }) {
             HubTile(Icons.Rounded.Inbox, stringResource(R.string.platform_inbox), state.currentUser?.displayName ?: stringResource(R.string.app_name), state.inboxItems().count { it.kind != InboxKind.running }.toString()) { open("inbox") }
         }
-        FeatureCategory.entries.filter { it != FeatureCategory.coreWorkflow }.forEach { category ->
-            val entries = FeatureRegistry.features(category).filter { it.platformDestination != PlatformDestination.voiceInput && (it.platformDestination != PlatformDestination.credentials || (state.isDemo || ServerCapability.credentials in state.platform.loaded) && state.currentUser?.role != "guest" && ServerCapability.credentials !in state.workflow.unsupported) && (query.isBlank() || it.title.contains(query, true) || it.subtitle.contains(query, true) || it.webRoute.contains(query, true)) }
+        layout.categories.forEach { (category, entries) ->
             if (entries.isNotEmpty()) item(key = "category:${category.name}", span = { GridItemSpan(maxLineSpan) }) {
                 Text(stringResource(when (category) {
                     FeatureCategory.knowledgeAndTasks -> R.string.platform_category_knowledge
@@ -69,6 +117,45 @@ internal fun PlatformHubContent(state: AppState, query: String, search: (String)
             }
             if (category == FeatureCategory.observability && (query.isBlank() || diagnosticsTitle.contains(query, true))) item(key = "diagnostics") {
                 HubTile(Icons.Rounded.BugReport, diagnosticsTitle, stringResource(R.string.diagnostics_subtitle), "") { open(PlatformDestination.monitor.name) }
+            }
+        }
+        if (layout.developerEntries.isNotEmpty()) {
+            item(key = "developer:header", span = { GridItemSpan(maxLineSpan) }) {
+                Surface(
+                    onClick = {
+                        if (query.isNotBlank()) developerCollapsedInSearch = !developerCollapsedInSearch
+                        else developerExpanded = !developerExpanded
+                    },
+                    shape = androidx.compose.foundation.shape.RoundedCornerShape(12.dp),
+                    color = MaterialTheme.colorScheme.surfaceContainerLow,
+                    modifier = Modifier.fillMaxWidth().padding(top = 8.dp),
+                ) {
+                    Row(
+                        Modifier.fillMaxWidth().heightIn(min = 48.dp).padding(horizontal = 14.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Icon(Icons.Rounded.Code, null, Modifier.size(18.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                        Text(
+                            stringResource(R.string.platform_developer_section),
+                            Modifier.weight(1f),
+                            style = MaterialTheme.typography.titleSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        Icon(
+                            if (showDeveloperEntries) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
+                            contentDescription = stringResource(if (showDeveloperEntries) R.string.message_collapse else R.string.message_expand),
+                            modifier = Modifier.size(20.dp),
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                }
+            }
+            if (showDeveloperEntries) {
+                items(layout.developerEntries, key = { it.id }) { descriptor ->
+                    val destination = descriptor.platformDestination!!
+                    HubTile(destination.icon(), stringResource(descriptor.titleResource()), stringResource(descriptor.subtitleResource()), platformBadge(destination, state), loading = state.badgeAvailability(destination) == BadgeAvailability.loading) { open(destination.name) }
+                }
             }
         }
         items(state.platform.errors.keys.sorted(), key = { "error:$it" }, span = { GridItemSpan(maxLineSpan) }) { key -> Text(state.platform.errors.getValue(key).text(), color = MaterialTheme.colorScheme.error) }

@@ -2,6 +2,8 @@ package io.happyclaw.android
 
 import android.view.KeyCharacterMap
 import android.view.KeyEvent
+import io.happyclaw.domain.FeatureCategory
+import io.happyclaw.domain.PlatformDestination
 import org.junit.Assert.*
 import org.junit.Test
 
@@ -70,5 +72,36 @@ class CarAdaptationAndHelpersTest {
         assertFalse(splitListHidden(putAway = false, hasConversation = true))
         assertTrue(splitListHidden(putAway = true, hasConversation = true))
         assertFalse(splitListHidden(putAway = true, hasConversation = false))
+    }
+
+    @Test fun platformHubLayoutKeepsWebParityInMainGridForStandardPhone() {
+        val layout = platformHubLayout(AppState(isDemo = true), query = "", jituo = false)
+        val personalization = layout.categories.first { it.first == FeatureCategory.personalization }.second
+        assertTrue(personalization.any { it.platformDestination == PlatformDestination.webParityRegistry })
+        assertTrue(layout.developerEntries.isEmpty())
+    }
+
+    @Test fun platformHubLayoutFoldsWebParityIntoDeveloperSectionForJituo() {
+        val layout = platformHubLayout(AppState(isDemo = true), query = "", jituo = true)
+        val mainDestinations = layout.categories.flatMap { it.second }.mapNotNull { it.platformDestination }
+        assertFalse(PlatformDestination.webParityRegistry in mainDestinations)
+        assertTrue(PlatformDestination.appearance in mainDestinations)
+        assertTrue(PlatformDestination.settings in mainDestinations)
+        assertEquals(listOf(PlatformDestination.webParityRegistry), layout.developerEntries.map { it.platformDestination })
+    }
+
+    @Test fun platformHubLayoutFiltersDeveloperEntriesByQueryForJituo() {
+        val matchingDev = platformHubLayout(AppState(isDemo = true), query = "映射", jituo = true)
+        assertEquals(listOf(PlatformDestination.webParityRegistry), matchingDev.developerEntries.map { it.platformDestination })
+        assertTrue(matchingDev.categories.first { it.first == FeatureCategory.personalization }.second.isEmpty())
+
+        val matchingMain = platformHubLayout(AppState(isDemo = true), query = "主题", jituo = true)
+        assertTrue(matchingMain.developerEntries.isEmpty())
+        assertTrue(
+            matchingMain.categories
+                .first { it.first == FeatureCategory.personalization }
+                .second
+                .any { it.platformDestination == PlatformDestination.appearance },
+        )
     }
 }
