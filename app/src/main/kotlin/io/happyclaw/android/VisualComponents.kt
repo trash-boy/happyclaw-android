@@ -29,6 +29,11 @@ import io.happyclaw.design.LocalHappyClawTokens
 import io.happyclaw.kit.*
 import io.happyclaw.domain.*
 
+/** Release the parent's minimum width before capping the list, even inside a full-width Surface. */
+internal fun Modifier.centeredListWidth(enabled: Boolean = true): Modifier =
+    if (enabled) fillMaxWidth().wrapContentWidth(Alignment.CenterHorizontally).widthIn(max = 960.dp).fillMaxWidth()
+    else this
+
 @Composable
 internal fun BrandMark(modifier: Modifier = Modifier.size(40.dp)) {
     Image(painterResource(R.drawable.happyclaw_logo), stringResource(R.string.app_name), modifier.clip(RoundedCornerShape(12.dp)))

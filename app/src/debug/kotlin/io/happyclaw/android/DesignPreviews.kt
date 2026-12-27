@@ -156,7 +156,7 @@ internal fun DesignPreview(screen: PreviewScreen, dark: Boolean? = null, preview
                         WorkspacesScreen(state, store, { _, _ -> })
                     }
                     PreviewScreen.Automations -> Column(Modifier.padding(16.dp)) {
-                        Text(androidx.compose.ui.res.stringResource(R.string.automations), Modifier.padding(bottom = 16.dp), style = MaterialTheme.typography.titleLarge)
+                        Text(androidx.compose.ui.res.stringResource(R.string.automations), Modifier.centeredListWidth().padding(bottom = 16.dp), style = MaterialTheme.typography.titleLarge)
                         AutomationsScreen(state, store)
                     }
                     PreviewScreen.Platform -> PlatformHubContent(state, "", {}, {}, {})

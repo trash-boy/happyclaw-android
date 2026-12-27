@@ -177,6 +177,7 @@
     <string name="upload">上传文件</string>
     <string name="file_failed">文件读取失败，请重试。</string>
     <string name="search_agents">搜索智能体名称或职责</string>
+    <string name="select_agent_detail">选择智能体查看详情</string>
     <string name="no_agents">暂无自定义智能体，在对话中通过 Agent Builder 创建。</string>
     <string name="builtin_agent">内置主控</string>
     <string name="identity_prompt">IDENTITY · 身份与职责</string>
@@ -240,8 +241,12 @@
     <string name="platform_enabled">已启用</string>
     <string name="platform_disabled">已停用</string>
     <string name="platform_tools">%1$d 工具</string>
-    <string name="platform_channel_without_count">%1$s · %2$s</string>
-    <string name="platform_channel">%1$s · %2$s · 已挂载 %3$d 个群/会话</string>
+    <string name="platform_channel_connecting">连接中</string>
+    <string name="platform_channel_disconnected">未连接</string>
+    <string name="platform_channel_idle">空闲</string>
+    <string name="platform_channel_error">连接异常</string>
+    <string name="platform_channel_unknown">状态未知</string>
+    <string name="platform_channel_paired">已挂载 %1$d 个群/会话</string>
     <string name="platform_count">%1$d 项</string>
     <string name="platform_ratio">%1$d/%2$d</string>
     <string name="platform_healthy">系统运行健康</string>

@@ -97,7 +97,8 @@ internal fun VaultContent(state: VaultState, audit: Boolean = false, back: () ->
         return
     }
     var query by remember { mutableStateOf("") }
-    Column(Modifier.fillMaxSize().padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+    val showingApps = !audit && state.selected == null
+    Column(Modifier.fillMaxSize().padding(16.dp).centeredListWidth(showingApps), verticalArrangement = Arrangement.spacedBy(12.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             ActionIcon(Icons.Rounded.ArrowBack, stringResource(R.string.back), onClick = back)
             Text(if (audit) stringResource(R.string.vault_audit) else state.selected?.name ?: stringResource(R.string.vault_title), Modifier.weight(1f), style = MaterialTheme.typography.titleLarge)
@@ -112,7 +113,7 @@ internal fun VaultContent(state: VaultState, audit: Boolean = false, back: () ->
             if (state.selected != null) TextButton(onClick = bulk, enabled = !state.busy) { Text(stringResource(R.string.vault_bulk)) }
             TextButton(onClick = auditOpen, enabled = !state.busy) { Text(stringResource(R.string.vault_audit)) }
         }
-        if (!audit && state.selected == null) SearchField(query, { query = it }, stringResource(R.string.vault_search))
+        if (showingApps) SearchField(query, { query = it }, stringResource(R.string.vault_search))
         LazyColumn(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(12.dp)) {
             if (audit) {
                 items(state.audit.items, key = { it.id }) { item ->
