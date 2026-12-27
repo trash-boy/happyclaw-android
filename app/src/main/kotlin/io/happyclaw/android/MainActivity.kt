@@ -106,7 +106,7 @@ class MainActivity : ComponentActivity() {
                 }
             }
             val canScanQr = remember { canUseGmsBarcodeScanner() }
-            HappyClawTheme(appearance) {
+            HappyClawTheme(appearance, carMode = BuildConfig.JITUO) {
                 val tokens = LocalHappyClawTokens.current
                 val dark = tokens.isDark
                 DisposableEffect(dark, tokens.canvas) {

@@ -40,7 +40,7 @@ internal fun DesignPreview(screen: PreviewScreen, dark: Boolean? = null, preview
         override val viewModelStore = androidx.lifecycle.ViewModelStore()
     } }
     DisposableEffect(viewModelOwner) { onDispose { viewModelOwner.viewModelStore.clear() } }
-    HappyClawTheme(preferences) {
+    HappyClawTheme(preferences, carMode = BuildConfig.JITUO) {
         CompositionLocalProvider(androidx.lifecycle.viewmodel.compose.LocalViewModelStoreOwner provides viewModelOwner, LocalChatAppearance provides preferences, LocalInspectionMode provides true,
             LocalVisualTime provides java.time.Instant.parse("2026-12-05T11:32:00Z").toEpochMilli()) {
             Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {

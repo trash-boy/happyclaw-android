@@ -332,9 +332,12 @@ val LocalHappyClawTokens = staticCompositionLocalOf {
     HappyClawColorTokens.resolve(HappyClawColorScheme.orange, false)
 }
 
+val LocalCarMode = staticCompositionLocalOf { false }
+
 @Composable
 fun HappyClawTheme(
     preferences: AppearancePreferences = AppearancePreferences(),
+    carMode: Boolean = false,
     content: @Composable () -> Unit,
 ) {
     val dark =
@@ -348,6 +351,7 @@ fun HappyClawTheme(
         preferences.brandAccentPreset.hex?.let { Color(android.graphics.Color.parseColor(it)) }
             ?: tokens.accent
     CompositionLocalProvider(
+        LocalCarMode provides carMode,
         LocalHappyClawTokens provides tokens.copy(accent = accent, accentSoft = accent.copy(alpha = if (dark) .18f else .13f)),
         LocalHappyClawBrandAccent provides accent,
     ) {
@@ -357,8 +361,8 @@ fun HappyClawTheme(
             HCFontFamily.serif -> FontFamily.Serif
             HCFontFamily.mono -> FontFamily.Monospace
         }
-        val typography = remember(font, preferences.textSize) {
-            happyClawTypography(font, preferences.textSize.multiplier.toFloat())
+        val typography = remember(font, preferences.textSize, carMode) {
+            happyClawTypography(font, preferences.textSize.multiplier.toFloat(), carMode)
         }
         MaterialTheme(colorScheme = tokens.copy(accent = accent, accentSoft = accent.copy(alpha = if (dark) .18f else .13f)).colorScheme(), typography = typography,
             shapes = Shapes(extraSmall = RoundedCornerShape(8.dp), small = RoundedCornerShape(12.dp),
@@ -377,8 +381,12 @@ object HappyClawMetrics {
 }
 
 /** Scale Compose typography while preserving the user's Android accessibility font scaling. */
-internal fun happyClawTypography(font: FontFamily, scale: Float): Typography {
-    fun TextStyle.scaled() = copy(fontFamily = font, fontSize = fontSize * scale, lineHeight = lineHeight * scale)
+internal fun happyClawTypography(font: FontFamily, scale: Float, carMode: Boolean = false): Typography {
+    fun TextStyle.scaled(): TextStyle {
+        // Compact mode also shrinks 12 sp labels and previews. Keep their line spacing proportional.
+        val effectiveScale = if (carMode) maxOf(scale, 12f / fontSize.value) else scale
+        return copy(fontFamily = font, fontSize = fontSize * effectiveScale, lineHeight = lineHeight * effectiveScale)
+    }
     val base = Typography()
     return Typography(
         displayLarge = base.displayLarge.scaled(), displayMedium = base.displayMedium.scaled(), displaySmall = base.displaySmall.scaled(),
