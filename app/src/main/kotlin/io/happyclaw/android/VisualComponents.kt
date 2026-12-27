@@ -25,6 +25,7 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.*
 import io.happyclaw.design.HappyClawColorTokens
+import io.happyclaw.design.LocalCarMode
 import io.happyclaw.design.LocalHappyClawTokens
 import io.happyclaw.kit.*
 import io.happyclaw.domain.*
@@ -114,10 +115,12 @@ internal fun PaperCard(
 
 @Composable
 internal fun MetaChip(text: String, icon: ImageVector? = null) {
+    val carMode = LocalCarMode.current
     Surface(shape = CircleShape, color = MaterialTheme.colorScheme.surfaceContainer, contentColor = MaterialTheme.colorScheme.onSurfaceVariant) {
         Row(Modifier.padding(horizontal = 10.dp, vertical = 6.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-            icon?.let { Icon(it, null, Modifier.size(14.dp)) }
-            Text(text, style = MaterialTheme.typography.labelSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            icon?.let { Icon(it, null, Modifier.size(if (carMode) 16.dp else 14.dp)) }
+            Text(text, style = if (carMode) MaterialTheme.typography.labelMedium else MaterialTheme.typography.labelSmall,
+                maxLines = 1, overflow = TextOverflow.Ellipsis)
         }
     }
 }
@@ -176,7 +179,6 @@ internal fun SearchField(value: String, onChange: (String) -> Unit, label: Strin
         leadingIcon = { Icon(Icons.Rounded.Search, null) }, singleLine = true, shape = RoundedCornerShape(12.dp))
 }
 
-@OptIn(ExperimentalFoundationApi::class)
 @Composable
 internal fun SessionRow(
     ws: WorkspaceGroup,
@@ -188,9 +190,32 @@ internal fun SessionRow(
     messages: List<ChatMessage> = emptyList(),
     containerColor: Color = MaterialTheme.colorScheme.surfaceContainerLow,
 ) {
-    var menu by remember { mutableStateOf(false) }
     var renaming by remember { mutableStateOf(false) }
     var name by remember { mutableStateOf("") }
+    SessionRowContent(session, selected, select, messages, containerColor) { expanded, dismiss ->
+        DropdownMenu(expanded, dismiss) {
+            DropdownMenuItem(text = { Text(stringResource(if (session.isPinned) R.string.unpin else R.string.pin)) }, onClick = { dismiss(); pin() })
+            if (session.canRename && ws.readOnly != true) DropdownMenuItem(text = { Text(stringResource(R.string.rename)) }, onClick = { dismiss(); name = session.name; renaming = true })
+        }
+    }
+    if (renaming) AppAlertDialog(onDismissRequest = { renaming = false }, title = { Text(stringResource(R.string.rename_session)) },
+        text = { OutlinedTextField(name, { name = it.take(40) }, singleLine = true, label = { Text(stringResource(R.string.name)) }) },
+        confirmButton = { TextButton(onClick = { rename(name); renaming = false }, enabled = name.isNotBlank()) { Text(stringResource(R.string.save)) } },
+        dismissButton = { TextButton(onClick = { renaming = false }) { Text(stringResource(R.string.cancel)) } })
+}
+
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+internal fun SessionRowContent(
+    session: SessionInfo,
+    selected: Boolean,
+    select: () -> Unit,
+    messages: List<ChatMessage>,
+    containerColor: Color,
+    menu: @Composable (expanded: Boolean, dismiss: () -> Unit) -> Unit,
+) {
+    val carMode = LocalCarMode.current
+    var expanded by remember(session.id) { mutableStateOf(false) }
     val haptic = LocalHapticFeedback.current
     val menuLabel = stringResource(R.string.session_actions)
     val tokens = LocalHappyClawTokens.current
@@ -201,9 +226,10 @@ internal fun SessionRow(
         Surface(color = if (selected) tokens.accentSoft else Color.Transparent,
             shape = RoundedCornerShape(12.dp), modifier = Modifier.fillMaxWidth().semantics { this.selected = selected }
                 .combinedClickable(onClick = select, onLongClickLabel = menuLabel, onLongClick = {
-                    haptic.performHapticFeedback(HapticFeedbackType.LongPress); menu = true
+                    haptic.performHapticFeedback(HapticFeedbackType.LongPress); expanded = true
                 })) {
-            Row(Modifier.padding(12.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+            Row(Modifier.padding(start = 12.dp, top = 12.dp, end = if (carMode) 4.dp else 12.dp, bottom = 12.dp),
+                verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                 val colors = listOf(MaterialTheme.colorScheme.primary, MaterialTheme.colorScheme.secondary, MaterialTheme.colorScheme.tertiary)
                 val color = colors[Math.floorMod(session.name.hashCode(), colors.size)]
                 SessionAvatar(
@@ -217,7 +243,7 @@ internal fun SessionRow(
                 Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                     Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                         Text(displayTitle.ifBlank { stringResource(R.string.new_session) }, modifier = Modifier.weight(1f).alignByBaseline(), style = MaterialTheme.typography.titleSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                        if (session.isPinned) Icon(Icons.Rounded.PushPin, stringResource(R.string.pinned), Modifier.size(14.dp).align(Alignment.CenterVertically), tint = tokens.accent)
+                        if (session.isPinned) Icon(Icons.Rounded.PushPin, stringResource(R.string.pinned), Modifier.size(if (carMode) 16.dp else 14.dp).align(Alignment.CenterVertically), tint = tokens.accent)
                         Text(relativeTime(session.lastActiveAt), modifier = Modifier.alignByBaseline(), style = MaterialTheme.typography.labelSmall, color = tokens.textMuted)
                     }
                     val latest = session.latestActivityMessage(messages)
@@ -230,17 +256,18 @@ internal fun SessionRow(
                     }
                     Text(labeledPreview, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
+                if (carMode) {
+                    Box {
+                        IconButton(onClick = { expanded = true }, modifier = Modifier.size(48.dp)) {
+                            Icon(Icons.Rounded.MoreVert, menuLabel, tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                        menu(expanded) { expanded = false }
+                    }
+                }
             }
         }
-        DropdownMenu(menu, { menu = false }) {
-            DropdownMenuItem(text = { Text(stringResource(if (session.isPinned) R.string.unpin else R.string.pin)) }, onClick = { menu = false; pin() })
-            if (session.canRename && ws.readOnly != true) DropdownMenuItem(text = { Text(stringResource(R.string.rename)) }, onClick = { menu = false; name = session.name; renaming = true })
-        }
+        if (!carMode) menu(expanded) { expanded = false }
     }
-    if (renaming) AppAlertDialog(onDismissRequest = { renaming = false }, title = { Text(stringResource(R.string.rename_session)) },
-        text = { OutlinedTextField(name, { name = it.take(40) }, singleLine = true, label = { Text(stringResource(R.string.name)) }) },
-        confirmButton = { TextButton(onClick = { rename(name); renaming = false }, enabled = name.isNotBlank()) { Text(stringResource(R.string.save)) } },
-        dismissButton = { TextButton(onClick = { renaming = false }) { Text(stringResource(R.string.cancel)) } })
 }
 
 @Composable
@@ -300,13 +327,17 @@ private fun SessionAvatar(
 
 @Composable
 internal fun ContextRing(context: ContextUsage, open: () -> Unit) {
+    val carMode = LocalCarMode.current
     val tokens = LocalHappyClawTokens.current
     val value by animateFloatAsState(((context.percentage ?: 0.0) / 100).toFloat().coerceIn(0f, 1f), label = "context")
     val description = stringResource(R.string.context_usage, context.usedTokens ?: 0, context.contextWindow ?: 0, context.percentage ?: 0.0)
     IconButton(open, Modifier.semantics { contentDescription = description }) {
         Box(contentAlignment = Alignment.Center) {
-            CircularProgressIndicator(progress = { value }, Modifier.size(30.dp), color = if (value >= .9f) tokens.danger else if (value >= .75f) tokens.warning else tokens.accent, strokeWidth = 2.5.dp, trackColor = tokens.border)
-            Text((context.percentage ?: 0.0).toInt().toString(), style = MaterialTheme.typography.labelSmall.copy(fontSize = 9.sp, fontFamily = FontFamily.Monospace))
+            CircularProgressIndicator(progress = { value }, Modifier.size(if (carMode) 40.dp else 30.dp),
+                color = if (value >= .9f) tokens.danger else if (value >= .75f) tokens.warning else tokens.accent,
+                strokeWidth = 2.5.dp, trackColor = tokens.border)
+            Text((context.percentage ?: 0.0).toInt().toString(), style = MaterialTheme.typography.labelSmall.copy(
+                fontSize = if (carMode) 12.sp else 9.sp, fontFamily = FontFamily.Monospace))
         }
     }
 }
