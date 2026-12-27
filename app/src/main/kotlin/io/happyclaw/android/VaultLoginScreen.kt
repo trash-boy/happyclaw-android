@@ -53,19 +53,17 @@ internal fun VaultSources(sources: List<CredentialSource>, busy: Boolean, sync: 
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
         Text(stringResource(R.string.vault_sources), style = MaterialTheme.typography.titleMedium)
         sources.forEach { source ->
-            OutlinedCard {
-                Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    BoxWithConstraints(Modifier.fillMaxWidth()) {
-                        // Keep both the root and filename visible even on narrow screens.
-                        val limit = (maxWidth.value / 8).toInt().coerceAtLeast(16)
-                        val path = if (source.path.length > limit) source.path.take(limit / 2) + "…" + source.path.takeLast(limit / 2) else source.path
-                        Text(path, maxLines = 1, style = MaterialTheme.typography.bodyMedium)
-                    }
-                    Text(source.format, style = MaterialTheme.typography.labelMedium)
-                    Text(source.last_synced_at?.let { stringResource(R.string.vault_source_synced, relativeTime(it)) } ?: stringResource(R.string.vault_source_never), style = MaterialTheme.typography.bodySmall)
-                    source.last_error?.let { Text(stringResource(R.string.vault_source_error, it), color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall) }
-                    TextButton(onClick = { sync(source) }, enabled = !busy) { Text(stringResource(R.string.vault_source_sync)) }
+            PaperCard(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                BoxWithConstraints(Modifier.fillMaxWidth()) {
+                    // Keep both the root and filename visible even on narrow screens.
+                    val limit = (maxWidth.value / 8).toInt().coerceAtLeast(16)
+                    val path = if (source.path.length > limit) source.path.take(limit / 2) + "…" + source.path.takeLast(limit / 2) else source.path
+                    Text(path, maxLines = 1, style = MaterialTheme.typography.bodyMedium)
                 }
+                Text(source.format, style = MaterialTheme.typography.labelMedium)
+                Text(source.last_synced_at?.let { stringResource(R.string.vault_source_synced, relativeTime(it)) } ?: stringResource(R.string.vault_source_never), style = MaterialTheme.typography.bodySmall)
+                source.last_error?.let { Text(stringResource(R.string.vault_source_error, it), color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall) }
+                TextButton(onClick = { sync(source) }, enabled = !busy) { Text(stringResource(R.string.vault_source_sync)) }
             }
         }
     }
