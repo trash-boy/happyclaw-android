@@ -123,9 +123,15 @@ private fun PalettePicker(title: Int, selected: HappyClawColorScheme, dark: Bool
         Text(stringResource(title), style = MaterialTheme.typography.titleMedium)
         HappyClawColorScheme.entries.forEach { scheme ->
             val colors = HappyClawColorTokens.resolve(scheme, dark)
-            OutlinedCard(onClick = { choose(scheme) }, Modifier.fillMaxWidth().padding(top = 6.dp)) {
-                Row(Modifier.padding(8.dp), horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
-                    RadioButton(selected == scheme, onClick = null)
+            val isSelected = selected == scheme
+            PaperCard(
+                modifier = Modifier.fillMaxWidth().padding(top = 6.dp),
+                onClick = { choose(scheme) },
+                selected = isSelected,
+                contentPadding = PaddingValues(8.dp),
+            ) {
+                Row(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
+                    RadioButton(isSelected, onClick = null)
                     Box(Modifier.size(18.dp).background(colors.canvas, CircleShape))
                     Box(Modifier.size(18.dp).background(colors.accent, CircleShape))
                     Text(stringResource(scheme.label()), Modifier.weight(1f))

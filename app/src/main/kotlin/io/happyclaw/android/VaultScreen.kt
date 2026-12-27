@@ -30,6 +30,7 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import io.happyclaw.design.HappyClawSwitch
 import io.happyclaw.kit.*
 
 private tailrec fun Context.activity(): Activity? = when (this) { is Activity -> this; is ContextWrapper -> baseContext.activity(); else -> null }
@@ -115,13 +116,13 @@ internal fun VaultContent(state: VaultState, audit: Boolean = false, back: () ->
         LazyColumn(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(12.dp)) {
             if (audit) {
                 items(state.audit.items, key = { it.id }) { item ->
-                    OutlinedCard { Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) { Text(item.action, style = MaterialTheme.typography.titleMedium); Text(listOfNotNull(item.entry_key, item.actor, absoluteTime(item.created_at)).joinToString("\n")) } }
+                    PaperCard(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(6.dp)) { Text(item.action, style = MaterialTheme.typography.titleMedium); Text(listOfNotNull(item.entry_key, item.actor, absoluteTime(item.created_at)).joinToString("\n")) }
                 }
                 if (state.audit.nextCursor != null) item { TextButton(onClick = more, enabled = !state.busy) { Text(stringResource(R.string.vault_more)) } }
             } else if (state.selected == null) {
                 items(state.apps.expiryFirst().filter { it.name.contains(query, true) || it.slug.contains(query, true) }, key = { it.id }) { app ->
-                    OutlinedCard(onClick = { if (!state.busy) select(app) }) {
-                        Row(Modifier.padding(16.dp), verticalAlignment = Alignment.CenterVertically) {
+                    PaperCard(Modifier.fillMaxWidth(), onClick = { if (!state.busy) select(app) }) {
+                        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                             Surface(shape = androidx.compose.foundation.shape.CircleShape, color = MaterialTheme.colorScheme.primaryContainer) {
                                 Text(app.icon?.takeIf { !it.contains("://") }?.take(4) ?: app.name.take(1), Modifier.padding(14.dp))
                             }
@@ -145,25 +146,23 @@ internal fun VaultContent(state: VaultState, audit: Boolean = false, back: () ->
                 state.selected.url?.let { url -> item { Text(url, style = MaterialTheme.typography.bodySmall) } }
                 if (state.selected.notes.isNotEmpty()) item { Text(state.selected.notes) }
                 items(state.selected.entries, key = { it.id }) { entry ->
-                    OutlinedCard {
-                        Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                            Text(entry.key, style = MaterialTheme.typography.titleMedium)
-                            VaultExpiry(entry.expired, entry.expiring_soon, entry.expires_at)
-                            if (entry.automaticallyRenews) Text(stringResource(R.string.vault_expiry_auto_renew), color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodySmall)
-                            if (entry.source_id != null) Text(stringResource(R.string.vault_from_file), style = MaterialTheme.typography.labelMedium)
-                            entry.source_key?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
-                            if (entry.source_missing) Text(stringResource(R.string.vault_source_missing), color = MaterialTheme.colorScheme.error)
-                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                Text(state.revealed[entry.id] ?: "••••", Modifier.weight(1f))
-                                ActionIcon(if (entry.id in state.revealed) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility, stringResource(R.string.vault_reveal), enabled = !state.busy) { reveal(entry) }
-                                ActionIcon(Icons.Rounded.ContentCopy, stringResource(R.string.vault_copy), enabled = entry.id in state.revealed && !state.busy) { copy(entry) }
-                            }
-                            Text(stringResource(if (entry.expose_to_agents) R.string.vault_exposed else R.string.vault_private), style = MaterialTheme.typography.bodySmall)
-                            entry.env_var_name?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
-                            Row {
-                                TextButton(onClick = { edit(entry) }, enabled = !state.busy) { Text(stringResource(R.string.vault_edit)) }
-                                TextButton(onClick = { deleteEntry(entry) }, enabled = !state.busy) { Text(stringResource(R.string.vault_delete)) }
-                            }
+                    PaperCard(Modifier.fillMaxWidth()) {
+                        Text(entry.key, style = MaterialTheme.typography.titleMedium)
+                        VaultExpiry(entry.expired, entry.expiring_soon, entry.expires_at)
+                        if (entry.automaticallyRenews) Text(stringResource(R.string.vault_expiry_auto_renew), color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodySmall)
+                        if (entry.source_id != null) Text(stringResource(R.string.vault_from_file), style = MaterialTheme.typography.labelMedium)
+                        entry.source_key?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
+                        if (entry.source_missing) Text(stringResource(R.string.vault_source_missing), color = MaterialTheme.colorScheme.error)
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text(state.revealed[entry.id] ?: "••••", Modifier.weight(1f))
+                            ActionIcon(if (entry.id in state.revealed) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility, stringResource(R.string.vault_reveal), enabled = !state.busy) { reveal(entry) }
+                            ActionIcon(Icons.Rounded.ContentCopy, stringResource(R.string.vault_copy), enabled = entry.id in state.revealed && !state.busy) { copy(entry) }
+                        }
+                        Text(stringResource(if (entry.expose_to_agents) R.string.vault_exposed else R.string.vault_private), style = MaterialTheme.typography.bodySmall)
+                        entry.env_var_name?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
+                        Row {
+                            TextButton(onClick = { edit(entry) }, enabled = !state.busy) { Text(stringResource(R.string.vault_edit)) }
+                            TextButton(onClick = { deleteEntry(entry) }, enabled = !state.busy) { Text(stringResource(R.string.vault_delete)) }
                         }
                     }
                 }
@@ -208,11 +207,11 @@ internal fun VaultEntryEditor(entry: CredentialEntry?, dismiss: () -> Unit, save
         OutlinedTextField(key, { key = it }, label = { Text(stringResource(R.string.vault_key)) }, enabled = entry == null, singleLine = true, modifier = Modifier.fillMaxWidth())
         if (entry != null) Row(verticalAlignment = Alignment.CenterVertically) { Checkbox(changeValue, { changeValue = it }); Text(stringResource(R.string.vault_change_value)) }
         if (changeValue) OutlinedTextField(value, { value = it }, label = { Text(stringResource(R.string.vault_value)) }, visualTransformation = PasswordVisualTransformation(), keyboardOptions = androidx.compose.foundation.text.KeyboardOptions(keyboardType = androidx.compose.ui.text.input.KeyboardType.Password, autoCorrectEnabled = false), modifier = Modifier.fillMaxWidth())
-        Row(verticalAlignment = Alignment.CenterVertically) { Text(stringResource(R.string.vault_exposed), Modifier.weight(1f)); Switch(expose, { expose = it }) }
+        Row(verticalAlignment = Alignment.CenterVertically) { Text(stringResource(R.string.vault_exposed), Modifier.weight(1f)); HappyClawSwitch(expose, { expose = it }) }
         if (entry?.supportsExpiryAlert == true) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text(stringResource(R.string.vault_expiry_alert), Modifier.weight(1f))
-                Switch((expiryAlert ?: entry.expiry_alert_effective) != "off", { expiryAlert = if (it) "auto" else "off" })
+                HappyClawSwitch((expiryAlert ?: entry.expiry_alert_effective) != "off", { expiryAlert = if (it) "auto" else "off" })
             }
             if (expiryAlert == null && entry.automaticallyRenews) Text(stringResource(R.string.vault_expiry_auto_renew), color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodySmall)
         }

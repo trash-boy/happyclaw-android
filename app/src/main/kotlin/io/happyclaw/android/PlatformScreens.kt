@@ -189,10 +189,10 @@ internal fun PlatformPage(destination: PlatformDestination?, inbox: Boolean, sta
                         PlatformDestination.memory -> {
                             val values = state.platform.memories.filter { (selectedKind == null || it.kind.name == selectedKind) && (it.title.contains(query, true) || it.content.contains(query, true)) }
                             if (values.isEmpty()) item { EmptyState(destination?.icon() ?: Icons.Rounded.Inbox, stringResource(R.string.platform_empty), stringResource(R.string.platform_refresh), { destination?.let { store.load(it, true) } }) }
-                            items(values, key = { it.id }) { item -> OutlinedCard(onClick = { detail = item.id }, Modifier.fillMaxWidth()) { Column(Modifier.padding(12.dp)) {
+                            items(values, key = { it.id }) { item -> PaperCard(Modifier.fillMaxWidth(), onClick = { detail = item.id }, verticalArrangement = Arrangement.spacedBy(4.dp)) {
                                 Text(stringResource(item.kind.label()), style = MaterialTheme.typography.labelMedium); Text(item.title, style = MaterialTheme.typography.titleMedium); Text(item.content, maxLines = 4)
                                 TextButton(onClick = { forget = item.id }) { Text(stringResource(R.string.memory_forget)) }
-                            } } }
+                            } }
                         }
                         PlatformDestination.skills -> {
                             val values = state.workflow.skills.filter { it.name.contains(query, true) || it.description.orEmpty().contains(query, true) }
@@ -221,17 +221,17 @@ internal fun PlatformPage(destination: PlatformDestination?, inbox: Boolean, sta
                             if (inbox) {
                                 val pending = state.inboxItems().filter { it.title.orEmpty().contains(query, true) || it.subtitle.contains(query, true) }
                                 if (pending.isEmpty()) item { Text(stringResource(R.string.platform_empty)) }
-                                items(pending, key = { it.id }) { pendingItem -> OutlinedCard(onClick = {
+                                items(pending, key = { it.id }) { pendingItem -> PaperCard(Modifier.fillMaxWidth(), onClick = {
                                     when (pendingItem.target) {
                                         InboxTarget.session -> SessionAddress.split(pendingItem.key).let { (ws, sid) -> if (sid != null) selectSession(ws, sid) }
                                         InboxTarget.workItem -> { state.workflow.workItems.firstOrNull { it.id == pendingItem.key }?.let { store.workItem(it) }; detail = pendingItem.key }
                                         InboxTarget.automation -> automationDetail = pendingItem.key
                                     }
-                                }, Modifier.fillMaxWidth()) { Column(Modifier.padding(12.dp)) { Text(pendingItem.title ?: stringResource(R.string.platform_pending_running), style = MaterialTheme.typography.titleMedium); Text(pendingItem.subtitle) } } }
+                                }, verticalArrangement = Arrangement.spacedBy(4.dp)) { Text(pendingItem.title ?: stringResource(R.string.platform_pending_running), style = MaterialTheme.typography.titleMedium); Text(pendingItem.subtitle) } }
                             } else {
                             val values = state.workflow.workItems.filter { (!inbox || !it.isEnded) && (it.title.contains(query, true) || it.summary.orEmpty().contains(query, true) || it.workspaceName.orEmpty().contains(query, true)) }
                             if (values.isEmpty()) item { EmptyState(destination?.icon() ?: Icons.Rounded.Inbox, stringResource(R.string.platform_empty), stringResource(R.string.platform_refresh), { destination?.let { store.load(it, true) } }) }
-                            items(values, key = { it.id }) { item -> OutlinedCard(onClick = { store.workItem(item); detail = item.id }, Modifier.fillMaxWidth()) { Column(Modifier.padding(12.dp)) { Text(item.title, style = MaterialTheme.typography.titleMedium); Text(workStage(item)); Text(item.attention ?: item.summary.orEmpty()); Text(item.workspaceName.orEmpty()) } } }
+                            items(values, key = { it.id }) { item -> PaperCard(Modifier.fillMaxWidth(), onClick = { store.workItem(item); detail = item.id }, verticalArrangement = Arrangement.spacedBy(4.dp)) { Text(item.title, style = MaterialTheme.typography.titleMedium); Text(workStage(item)); Text(item.attention ?: item.summary.orEmpty()); Text(item.workspaceName.orEmpty()) } }
                             }
                         }
                     }
@@ -248,10 +248,10 @@ internal fun PlatformPage(destination: PlatformDestination?, inbox: Boolean, sta
 @Composable
 private fun DomainMessages(state: AppState, vararg keys: String) { keys.distinct().forEach { key -> state.platform.errors[key]?.let { Text(it.text(), color = MaterialTheme.colorScheme.error) } } }
 @Composable
-private fun InfoCard(title: String, text: String) { OutlinedCard(Modifier.fillMaxWidth()) { Column(Modifier.padding(12.dp)) { Text(title, style = MaterialTheme.typography.titleMedium); Text(text) } } }
+private fun InfoCard(title: String, text: String) { PaperCard(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(4.dp)) { Text(title, style = MaterialTheme.typography.titleMedium); Text(text) } }
 @Composable
 private fun ToggleCard(title: String, text: String, checked: Boolean, enabled: Boolean, toggle: () -> Unit) {
-    OutlinedCard(Modifier.fillMaxWidth()) { Row(Modifier.padding(12.dp)) { Column(Modifier.weight(1f)) { Text(title, style = MaterialTheme.typography.titleMedium); Text(text, style = MaterialTheme.typography.bodySmall) }; HappyClawSwitch(checked, { toggle() }, enabled = enabled) } }
+    PaperCard(Modifier.fillMaxWidth()) { Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) { Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) { Text(title, style = MaterialTheme.typography.titleMedium); Text(text, style = MaterialTheme.typography.bodySmall) }; HappyClawSwitch(checked, { toggle() }, enabled = enabled) } }
 }
 @Composable
 private fun ConfirmAction(title: Int, message: Int, dismiss: () -> Unit, confirm: () -> Unit) {
@@ -409,11 +409,11 @@ private fun AutomationRunsPage(id: String, state: AppState, store: PlatformStore
         item { TextButton(onClick = { store.runs(id) }) { Text(stringResource(R.string.platform_refresh)) }; TextButton(onClick = { store.markRunsRead(id) }, enabled = "runAction:$id" !in state.platform.busy && ServerCapability.automationRunActions !in state.workflow.unsupported) { Text(stringResource(R.string.platform_runs_read)) } }
         val runs = state.platform.runs[id].orEmpty()
         if (runs.isEmpty()) item { Text(stringResource(R.string.platform_no_run)) }
-        items(runs, key = { it.id }) { run -> OutlinedCard(Modifier.fillMaxWidth()) { Column(Modifier.padding(12.dp)) {
+        items(runs, key = { it.id }) { run -> PaperCard(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(4.dp)) {
             Text(platformRunStatus(run.status), style = MaterialTheme.typography.titleMedium); Text(run.failure ?: run.summary.orEmpty()); Text(run.startedAt.orEmpty())
             run.sessionJid?.let { key -> TextButton(onClick = { val (ws, sid) = SessionAddress.split(key); if (sid != null) selectSession(ws, sid) }) { Text(stringResource(R.string.platform_run_session)) } }
             if (run.status == "running") TextButton(onClick = { cancel = run.id }, enabled = "runAction:$id" !in state.platform.busy && ServerCapability.automationRunActions !in state.workflow.unsupported) { Text(stringResource(R.string.platform_run_cancel)) }
-        } } }
+        } }
     }
     cancel?.let { runId -> ConfirmAction(R.string.platform_run_cancel_title, R.string.platform_run_cancel_message, { cancel = null }) { state.platform.runs[id]?.firstOrNull { it.id == runId }?.let { store.cancelRun(id, it) }; cancel = null } }
 }

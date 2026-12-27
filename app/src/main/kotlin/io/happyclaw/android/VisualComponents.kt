@@ -24,6 +24,7 @@ import androidx.compose.ui.semantics.*
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.*
+import io.happyclaw.design.HappyClawColorTokens
 import io.happyclaw.design.LocalHappyClawTokens
 import io.happyclaw.kit.*
 import io.happyclaw.domain.*
@@ -52,11 +53,57 @@ internal fun PinAction(pinned: Boolean, onClick: () -> Unit) {
     }
 }
 
+internal enum class PaperCardLevel { Elevated, Surface }
+
+internal data class PaperCardColors(val container: Color, val border: Color)
+
+internal fun paperCardColors(
+    tokens: HappyClawColorTokens,
+    selected: Boolean = false,
+    level: PaperCardLevel = PaperCardLevel.Elevated,
+): PaperCardColors = PaperCardColors(
+    container = when {
+        selected -> tokens.accentSoft
+        level == PaperCardLevel.Surface -> tokens.surface
+        else -> tokens.elevated
+    },
+    border = if (selected) tokens.accent.copy(alpha = .7f) else tokens.border.copy(alpha = .6f),
+)
+
 @Composable
-internal fun PaperCard(modifier: Modifier = Modifier, content: @Composable ColumnScope.() -> Unit) {
-    Surface(modifier, shape = RoundedCornerShape(12.dp), color = LocalHappyClawTokens.current.elevated,
-        border = BorderStroke(1.dp, LocalHappyClawTokens.current.border.copy(alpha = .6f))) {
-        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp), content = content)
+internal fun PaperCard(
+    modifier: Modifier = Modifier,
+    onClick: (() -> Unit)? = null,
+    enabled: Boolean = true,
+    selected: Boolean = false,
+    level: PaperCardLevel = PaperCardLevel.Elevated,
+    contentPadding: PaddingValues = PaddingValues(16.dp),
+    verticalArrangement: Arrangement.Vertical = Arrangement.spacedBy(8.dp),
+    content: @Composable ColumnScope.() -> Unit,
+) {
+    val colors = paperCardColors(LocalHappyClawTokens.current, selected = selected, level = level)
+    val border = BorderStroke(1.dp, colors.border)
+    val body: @Composable () -> Unit = {
+        Column(Modifier.padding(contentPadding), verticalArrangement = verticalArrangement, content = content)
+    }
+    if (onClick != null) {
+        Surface(
+            onClick = onClick,
+            modifier = modifier,
+            enabled = enabled,
+            shape = RoundedCornerShape(12.dp),
+            color = colors.container,
+            border = border,
+            content = body,
+        )
+    } else {
+        Surface(
+            modifier = modifier,
+            shape = RoundedCornerShape(12.dp),
+            color = colors.container,
+            border = border,
+            content = body,
+        )
     }
 }
 
