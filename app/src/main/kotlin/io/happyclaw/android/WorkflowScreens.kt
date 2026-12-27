@@ -4,10 +4,18 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.animateContentSize
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.*
 import androidx.compose.ui.Alignment
+import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.draw.clip
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.text.font.FontFamily
 import io.happyclaw.design.LocalHappyClawTokens
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.Image
@@ -333,14 +341,72 @@ internal fun ColumnScope.ChatConversation(state: AppState, store: WorkflowStore,
             })
     }
     state.workflow.original?.let { bytes ->
-        InsetDialog(onDismissRequest = store::dismissOriginal) {
-            Surface { Column(Modifier.padding(12.dp)) {
-                val bitmap by produceState<androidx.compose.ui.graphics.ImageBitmap?>(null, bytes) {
-                    value = withContext(Dispatchers.Default) { ChatImageCodec.preview(bytes) }
+        OriginalImagePreviewDialog(bytes = bytes, dismiss = store::dismissOriginal)
+    }
+}
+
+@Composable
+internal fun OriginalImagePreviewDialog(bytes: ByteArray, dismiss: () -> Unit) {
+    InsetDialog(onDismissRequest = dismiss) {
+        OriginalImagePreviewContent(bytes = bytes, dismiss = dismiss)
+    }
+}
+
+@Composable
+internal fun OriginalImagePreviewContent(bytes: ByteArray, dismiss: () -> Unit) {
+    val tokens = LocalHappyClawTokens.current
+    val imageState by produceState<Pair<Boolean, androidx.compose.ui.graphics.ImageBitmap?>>(false to null, bytes) {
+        value = true to withContext(Dispatchers.Default) { ChatImageCodec.preview(bytes) }
+    }
+    Surface(
+        modifier = Modifier.fillMaxWidth().padding(8.dp),
+        shape = RoundedCornerShape(20.dp),
+        color = tokens.elevated,
+        tonalElevation = 4.dp,
+        border = BorderStroke(1.dp, tokens.border.copy(alpha = 0.6f)),
+    ) {
+        Column(
+            modifier = Modifier.fillMaxWidth().padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    stringResource(R.string.original_image),
+                    modifier = Modifier.weight(1f),
+                    style = MaterialTheme.typography.titleMedium,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                ActionIcon(Icons.Rounded.Close, stringResource(R.string.dismiss), onClick = dismiss)
+            }
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 120.dp, max = 560.dp)
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(MaterialTheme.colorScheme.surfaceContainerLow),
+                contentAlignment = Alignment.Center,
+            ) {
+                val (loaded, bitmap) = imageState
+                when {
+                    bitmap != null -> Image(
+                        bitmap,
+                        contentDescription = stringResource(R.string.original_image),
+                        modifier = Modifier.fillMaxWidth().heightIn(max = 560.dp),
+                        contentScale = ContentScale.Fit,
+                    )
+                    !loaded -> CircularProgressIndicator(Modifier.size(28.dp))
+                    else -> Text(
+                        stringResource(R.string.markdown_image_failed),
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(16.dp),
+                    )
                 }
-                bitmap?.let { Image(it, stringResource(R.string.original_image), Modifier.fillMaxWidth().heightIn(max = 600.dp)) }
-                TextButton(onClick = store::dismissOriginal) { Text(stringResource(R.string.dismiss)) }
-            } }
+            }
         }
     }
 }
@@ -466,30 +532,244 @@ private fun FollowUpRow(item: QueuedFollowUp, store: WorkflowStore, busy: Boolea
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun ModelPicker(chat: ChatSessionState, favorites: List<String>, busy: Boolean, store: WorkflowStore, dismiss: () -> Unit) {
-    var search by rememberSaveable { mutableStateOf("") }
-    var connection by remember { mutableStateOf<String?>(null) }
     InsetBottomSheet(onDismissRequest = dismiss) {
-        LazyColumn(Modifier.fillMaxWidth().heightIn(max = 550.dp), contentPadding = PaddingValues(16.dp)) {
-            item { Text(stringResource(R.string.model_picker), style = MaterialTheme.typography.titleLarge) }
-            item { TextButton(onClick = { store.setModel(null, null, null) }, enabled = !busy) { Text(stringResource(R.string.reset_model)) } }
-            val model = chat.model
-            item { OutlinedTextField(search, { search = it }, Modifier.fillMaxWidth(), label = { Text(stringResource(R.string.search_models)) }) }
-            item {
-                Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState())) {
-                    FilterChip(connection == null, { connection = null }, label = { Text(stringResource(R.string.all_connections)) })
-                    model?.connections.orEmpty().forEach { c -> FilterChip(connection == c.id, { connection = c.id }, label = { Text(c.name) }) }
+        ModelPickerContent(
+            model = chat.model,
+            favorites = favorites,
+            busy = busy,
+            onSelectModel = { configId, modelName, effort -> store.setModel(configId, modelName, effort) },
+            onToggleFavorite = store::toggleFavorite,
+            onDismiss = dismiss,
+        )
+    }
+}
+
+@Composable
+internal fun ModelPickerContent(
+    model: SessionModelSelectionState?,
+    favorites: List<String>,
+    busy: Boolean,
+    onSelectModel: (String?, String?, String?) -> Unit,
+    onToggleFavorite: (ModelOptionItem) -> Unit,
+    onDismiss: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    var search by rememberSaveable { mutableStateOf("") }
+    var connection by rememberSaveable { mutableStateOf<String?>(null) }
+    val tokens = LocalHappyClawTokens.current
+    val filteredOptions = remember(model?.options, connection, search, favorites) {
+        model?.options.orEmpty()
+            .filter {
+                (connection == null || it.modelConfigId == connection) &&
+                    (it.displayName.contains(search, true) ||
+                        it.model.contains(search, true) ||
+                        it.provider.orEmpty().contains(search, true))
+            }
+            .sortedBy { favorites.indexOf(favoriteModelKey(it)).takeIf { i -> i >= 0 } ?: Int.MAX_VALUE }
+    }
+    LazyColumn(
+        modifier = modifier.fillMaxWidth(),
+        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        item(key = "header") {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Text(
+                    stringResource(R.string.model_picker),
+                    modifier = Modifier.weight(1f),
+                    style = MaterialTheme.typography.titleLarge,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                OutlinedButton(
+                    onClick = { onSelectModel(null, null, null) },
+                    enabled = !busy,
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                ) {
+                    Text(stringResource(R.string.reset_model), style = MaterialTheme.typography.labelMedium)
+                }
+                ActionIcon(Icons.Rounded.Close, stringResource(R.string.dismiss), onClick = onDismiss)
+            }
+        }
+        item(key = "search") {
+            SearchField(search, { search = it }, stringResource(R.string.search_models))
+        }
+        item(key = "connections") {
+            Row(
+                modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                FilterChip(
+                    selected = connection == null,
+                    onClick = { connection = null },
+                    label = { Text(stringResource(R.string.all_connections)) },
+                )
+                model?.connections.orEmpty().forEach { c ->
+                    FilterChip(
+                        selected = connection == c.id,
+                        onClick = { connection = c.id },
+                        label = { Text(c.name) },
+                    )
                 }
             }
-            if (model?.defaultConnectionMissing == true) item { Text(stringResource(R.string.default_connection_missing)) }
-            items(model?.options.orEmpty().filter { (connection == null || it.modelConfigId == connection) && (it.displayName.contains(search, true) || it.model.contains(search, true) || it.provider.orEmpty().contains(search, true)) }.sortedBy { favorites.indexOf(favoriteModelKey(it)).takeIf { i -> i >= 0 } ?: Int.MAX_VALUE }, key = { it.id }) { option ->
-                Column {
-                    TextButton(onClick = { store.setModel(option.modelConfigId, option.model.takeIf { it.isNotEmpty() }, option.defaultEffort) }, enabled = !busy && option.usable && !option.needsReauth) {
-                        Text("${option.provider.orEmpty()} · ${localizedModelLabel(option.displayName)} ${option.formattedContextWindow.orEmpty()}${if (model?.activeOption?.id == option.id) " ✓" else ""}")
+        }
+        if (model?.defaultConnectionMissing == true) {
+            item(key = "default-missing") {
+                Surface(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(10.dp),
+                    color = MaterialTheme.colorScheme.errorContainer,
+                ) {
+                    Text(
+                        stringResource(R.string.default_connection_missing),
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onErrorContainer,
+                    )
+                }
+            }
+        }
+        if (filteredOptions.isEmpty()) {
+            item(key = "empty") {
+                Text(
+                    stringResource(R.string.empty_list),
+                    modifier = Modifier.padding(vertical = 16.dp),
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+        }
+        items(filteredOptions, key = { "option:${it.id}" }) { option ->
+            val isSelected = model?.activeOption?.id == option.id
+            val isFavorite = favoriteModelKey(option) in favorites
+            val canSelect = !busy && option.usable && !option.needsReauth
+            val subtitle = listOfNotNull(
+                option.provider?.takeIf { it.isNotBlank() },
+                option.formattedContextWindow?.takeIf { it.isNotBlank() },
+            ).joinToString(" · ").ifEmpty {
+                option.model.takeIf { it.isNotBlank() && it != option.displayName }.orEmpty()
+            }
+            val starLabel = stringResource(if (isFavorite) R.string.unfavorite_model else R.string.favorite_model)
+            Surface(
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(12.dp),
+                color = if (isSelected) tokens.accentSoft else tokens.elevated,
+                border = BorderStroke(
+                    1.dp,
+                    if (isSelected) tokens.accent.copy(alpha = 0.6f) else tokens.border.copy(alpha = 0.6f),
+                ),
+            ) {
+                Column(Modifier.fillMaxWidth()) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .weight(1f)
+                                .selectable(
+                                    selected = isSelected,
+                                    enabled = canSelect,
+                                    role = Role.RadioButton,
+                                    onClick = {
+                                        onSelectModel(
+                                            option.modelConfigId,
+                                            option.model.takeIf { it.isNotEmpty() },
+                                            option.defaultEffort,
+                                        )
+                                    },
+                                )
+                                .padding(start = 14.dp, top = 12.dp, bottom = 12.dp, end = 4.dp)
+                                .alpha(if (canSelect) 1f else 0.55f),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            Icon(
+                                imageVector = if (isSelected) Icons.Rounded.CheckCircle else Icons.Rounded.RadioButtonUnchecked,
+                                contentDescription = null,
+                                modifier = Modifier.size(18.dp),
+                                tint = if (isSelected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.5f),
+                            )
+                            Column(
+                                modifier = Modifier.weight(1f),
+                                verticalArrangement = Arrangement.spacedBy(2.dp),
+                            ) {
+                                Text(
+                                    localizedModelLabel(option.displayName),
+                                    style = MaterialTheme.typography.titleSmall,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                if (subtitle.isNotEmpty()) {
+                                    Text(
+                                        subtitle,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                                if (option.needsReauth || !option.usable) {
+                                    Text(
+                                        stringResource(R.string.model_unavailable),
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.error,
+                                    )
+                                }
+                            }
+                        }
+                        IconButton(
+                            onClick = { onToggleFavorite(option) },
+                            modifier = Modifier.padding(end = 4.dp),
+                        ) {
+                            Icon(
+                                imageVector = if (isFavorite) Icons.Rounded.Star else Icons.Rounded.StarBorder,
+                                contentDescription = starLabel,
+                                tint = if (isFavorite) tokens.accent else MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
                     }
-                    TextButton(onClick = { store.toggleFavorite(option) }) { Text(stringResource(if (favoriteModelKey(option) in favorites) R.string.unfavorite_model else R.string.favorite_model)) }
-                    if (option.needsReauth || !option.usable) Text(stringResource(R.string.model_unavailable))
-                    if (model?.activeOption?.id == option.id) Row(Modifier.horizontalScroll(rememberScrollState())) {
-                        option.efforts.forEach { effort -> TextButton(onClick = { store.setModel(option.modelConfigId, option.model.takeIf { it.isNotEmpty() }, effort) }, enabled = !busy) { Text(if (model.effectiveEffort == effort) "$effort ✓" else effort) } }
+                    if (isSelected && option.efforts.isNotEmpty()) {
+                        HorizontalDivider(
+                            modifier = Modifier.padding(horizontal = 14.dp),
+                            color = tokens.border.copy(alpha = 0.4f),
+                        )
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .horizontalScroll(rememberScrollState())
+                                .padding(horizontal = 14.dp, vertical = 8.dp),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            option.efforts.forEach { effort ->
+                                val effortSelected = model?.effectiveEffort == effort
+                                FilterChip(
+                                    selected = effortSelected,
+                                    onClick = {
+                                        onSelectModel(
+                                            option.modelConfigId,
+                                            option.model.takeIf { it.isNotEmpty() },
+                                            effort,
+                                        )
+                                    },
+                                    enabled = !busy,
+                                    label = { Text(effort) },
+                                    leadingIcon = if (effortSelected) {
+                                        {
+                                            Icon(
+                                                Icons.Rounded.Check,
+                                                contentDescription = null,
+                                                modifier = Modifier.size(FilterChipDefaults.IconSize),
+                                            )
+                                        }
+                                    } else null,
+                                )
+                            }
+                        }
                     }
                 }
             }
@@ -609,11 +889,11 @@ internal fun WorkspacesScreen(state: AppState, store: WorkflowStore, select: (St
         }
     }
     creating?.let { ws -> AppAlertDialog(onDismissRequest = { creating = null }, title = { Text(stringResource(R.string.new_session)) }, text = { OutlinedTextField(name, { name = it }, label = { Text(stringResource(R.string.name)) }) }, confirmButton = { TextButton(onClick = { store.createSession(ws, name); creating = null }) { Text(stringResource(R.string.create)) } }, dismissButton = { TextButton(onClick = { creating = null }) { Text(stringResource(R.string.cancel)) } }) }
-    files?.let { (ws, sid) -> InsetBottomSheet(onDismissRequest = { files = null }) { FilesBrowser(ws, sid, state, store) } }
+    files?.let { (ws, sid) -> InsetBottomSheet(onDismissRequest = { files = null }) { FilesBrowser(ws, sid, state, store) { files = null } } }
 }
 
 @Composable
-private fun FilesBrowser(ws: String, sid: String, state: AppState, store: WorkflowStore) {
+private fun FilesBrowser(ws: String, sid: String, state: AppState, store: WorkflowStore, dismiss: () -> Unit = {}) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     var failed by remember { mutableStateOf(false) }
@@ -636,19 +916,181 @@ private fun FilesBrowser(ws: String, sid: String, state: AppState, store: Workfl
         if (MarkdownAsset.isImage(asset.path)) MarkdownImageViewer(asset, mediaLoader) { preview = null }
         else WorkspaceFilePreview(asset, mediaLoader) { preview = null }
     }
-    Column(Modifier.padding(16.dp)) {
-        Text(stringResource(R.string.files), style = MaterialTheme.typography.titleLarge)
-        val path = state.workflow.filePaths[ws].orEmpty()
-        Text(path.ifEmpty { "/" })
-        Row {
-            TextButton(onClick = { store.files(ws, sid, path.substringBeforeLast('/', "")) }, enabled = path.isNotEmpty()) { Text(stringResource(R.string.parent_folder)) }
-            TextButton(onClick = { uploadTargetPath = path; picker.launch(arrayOf("*/*")) }, enabled = "upload:$ws" !in state.workflow.busy) { Text(stringResource(R.string.upload)) }
+    val path = state.workflow.filePaths[ws].orEmpty()
+    FilesBrowserContent(
+        path = path,
+        entries = state.workflow.files[ws].orEmpty(),
+        uploading = "upload:$ws" in state.workflow.busy,
+        failed = failed,
+        onNavigateParent = { store.files(ws, sid, path.substringBeforeLast('/', "")) },
+        onUpload = { uploadTargetPath = path; picker.launch(arrayOf("*/*")) },
+        onOpenEntry = { file ->
+            if (file.isDirectory) store.files(ws, sid, file.path)
+            else preview = MarkdownAsset.Workspace(ws, sid, file.path)
+        },
+        onDismiss = dismiss,
+    )
+}
+
+@Composable
+internal fun FilesBrowserContent(
+    path: String,
+    entries: List<WorkspaceFileEntry>,
+    uploading: Boolean,
+    failed: Boolean,
+    onNavigateParent: () -> Unit,
+    onUpload: () -> Unit,
+    onOpenEntry: (WorkspaceFileEntry) -> Unit,
+    onDismiss: () -> Unit = {},
+    modifier: Modifier = Modifier,
+) {
+    val tokens = LocalHappyClawTokens.current
+    LazyColumn(
+        modifier = modifier.fillMaxWidth(),
+        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        item(key = "header") {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    stringResource(R.string.files),
+                    modifier = Modifier.weight(1f),
+                    style = MaterialTheme.typography.titleLarge,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                ActionIcon(Icons.Rounded.Close, stringResource(R.string.dismiss), onClick = onDismiss)
+            }
         }
-        if (failed) Text(stringResource(R.string.file_failed), color = MaterialTheme.colorScheme.error)
-        LazyColumn(Modifier.heightIn(max = 450.dp)) {
-            items(state.workflow.files[ws].orEmpty(), key = { it.path }) { file ->
-                TextButton(onClick = { if (file.isDirectory) store.files(ws, sid, file.path) else preview = MarkdownAsset.Workspace(ws, sid, file.path) }) {
-                    Text("${if (file.isDirectory) "▸ " else ""}${file.name} ${file.size?.toString().orEmpty()}")
+        item(key = "path") {
+            Surface(
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(10.dp),
+                color = MaterialTheme.colorScheme.surfaceContainerLow,
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Icon(
+                        Icons.Rounded.FolderOpen,
+                        contentDescription = null,
+                        modifier = Modifier.size(16.dp),
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Text(
+                        path.ifEmpty { "/" },
+                        style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+        }
+        item(key = "actions") {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                OutlinedButton(
+                    onClick = onNavigateParent,
+                    enabled = path.isNotEmpty(),
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                ) {
+                    Icon(Icons.Rounded.ArrowUpward, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text(stringResource(R.string.parent_folder))
+                }
+                FilledTonalButton(
+                    onClick = onUpload,
+                    enabled = !uploading,
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                ) {
+                    Icon(Icons.Rounded.UploadFile, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text(stringResource(R.string.upload))
+                }
+            }
+        }
+        if (failed) {
+            item(key = "error") {
+                Text(
+                    stringResource(R.string.file_failed),
+                    color = MaterialTheme.colorScheme.error,
+                    style = MaterialTheme.typography.bodySmall,
+                )
+            }
+        }
+        if (entries.isEmpty()) {
+            item(key = "empty") {
+                Text(
+                    stringResource(R.string.empty_list),
+                    modifier = Modifier.padding(vertical = 16.dp),
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+        }
+        items(entries, key = { "entry:${it.path}" }) { file ->
+            val formattedSize = if (file.isDirectory) null else formatFileSize(file.size)
+            Surface(
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(12.dp),
+                color = tokens.elevated,
+                border = BorderStroke(1.dp, tokens.border.copy(alpha = 0.6f)),
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable { onOpenEntry(file) }
+                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    Surface(
+                        modifier = Modifier.size(34.dp),
+                        shape = RoundedCornerShape(8.dp),
+                        color = if (file.isDirectory) tokens.accentSoft else MaterialTheme.colorScheme.surfaceContainer,
+                    ) {
+                        Box(contentAlignment = Alignment.Center) {
+                            Icon(
+                                imageVector = when {
+                                    file.isDirectory -> Icons.Rounded.Folder
+                                    MarkdownAsset.isImage(file.path) -> Icons.Rounded.Image
+                                    else -> Icons.Rounded.Description
+                                },
+                                contentDescription = null,
+                                modifier = Modifier.size(18.dp),
+                                tint = if (file.isDirectory) tokens.accent else MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                    }
+                    Text(
+                        file.name,
+                        modifier = Modifier.weight(1f),
+                        style = MaterialTheme.typography.bodyMedium,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    if (file.isDirectory) {
+                        Icon(
+                            Icons.Rounded.ChevronRight,
+                            contentDescription = null,
+                            modifier = Modifier.size(18.dp),
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    } else if (formattedSize != null) {
+                        Text(
+                            formattedSize,
+                            style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
                 }
             }
         }

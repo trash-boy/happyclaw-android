@@ -1,0 +1,337 @@
+package io.happyclaw.android
+
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.runtime.*
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.ComposeView
+import androidx.compose.ui.platform.ViewRootForTest
+import androidx.compose.ui.semantics.*
+import androidx.compose.ui.unit.dp
+import app.cash.paparazzi.DeviceConfig
+import app.cash.paparazzi.HtmlReportWriter
+import app.cash.paparazzi.Paparazzi
+import com.android.resources.Density
+import io.happyclaw.design.HappyClawTheme
+import io.happyclaw.domain.AppearancePreferences
+import io.happyclaw.domain.HappyClawFixtures
+import io.happyclaw.kit.ModelOptionItem
+import io.happyclaw.kit.WorkspaceFileEntry
+import org.junit.Assert.*
+import org.junit.Rule
+import org.junit.Test
+import java.io.ByteArrayOutputStream
+
+class WorkflowPanelsUiTest {
+    @get:Rule val paparazzi = Paparazzi(
+        deviceConfig = DeviceConfig.PIXEL_5.copy(
+            screenWidth = 393,
+            screenHeight = 873,
+            softButtons = false,
+            density = Density.MEDIUM,
+            xdpi = 160,
+            ydpi = 160,
+            locale = "zh",
+        ),
+        theme = "android:style/Theme.Material.Light.NoActionBar",
+        snapshotHandler = HtmlReportWriter(),
+    )
+
+    @Test fun modelPickerShowsStructuredRowsStarButtonAndEffortChips() {
+        val selectedEvents = mutableListOf<Triple<String?, String?, String?>>()
+        val toggledFavorites = mutableListOf<ModelOptionItem>()
+        val view = ComposeView(paparazzi.context).apply {
+            setContent {
+                var model by remember { mutableStateOf(HappyClawFixtures.demoModelSelectionState) }
+                var favorites by remember { mutableStateOf(emptyList<String>()) }
+                HappyClawTheme(AppearancePreferences()) {
+                    ModelPickerContent(
+                        model = model,
+                        favorites = favorites,
+                        busy = false,
+                        onSelectModel = { configId, name, effort ->
+                            selectedEvents += Triple(configId, name, effort)
+                            model = model.copy(
+                                selectedModelConfigId = configId,
+                                selectedModel = name,
+                                selectedEffort = effort,
+                            )
+                        },
+                        onToggleFavorite = { option ->
+                            toggledFavorites += option
+                            val key = favoriteModelKey(option)
+                            favorites = if (key in favorites) favorites - key else listOf(key) + favorites
+                        },
+                        onDismiss = {},
+                    )
+                }
+            }
+        }
+        var checks = 0
+        frames(view) { frame ->
+            when (frame) {
+                5 -> {
+                    val all = nodes(view)
+                    assertTrue(all.any { hasText(it, "Claude Opus 4.6") })
+                    assertTrue(all.any { hasText(it, "Anthropic Official · 200k") })
+                    assertFalse("Selected models must not rely on plain checkmark text", all.any { hasTextContaining(it, "✓") })
+                    assertTrue(
+                        "Selected state and OnClick must live on the same model row semantics node",
+                        all.any {
+                            it.config.getOrNull(SemanticsProperties.Selected) == true &&
+                                it.config.contains(SemanticsActions.OnClick) &&
+                                containsText(it, "Claude Opus 4.6")
+                        },
+                    )
+                    assertTrue(
+                        "Unselected model row must expose Selected=false alongside OnClick",
+                        all.any {
+                            it.config.getOrNull(SemanticsProperties.Selected) == false &&
+                                it.config.contains(SemanticsActions.OnClick) &&
+                                containsText(it, "Claude Sonnet 4.6")
+                        },
+                    )
+                    assertTrue(all.any { it.config.getOrNull(SemanticsProperties.Selected) == true && it.config.contains(SemanticsActions.OnClick) && containsText(it, "high") })
+                    assertFalse(all.any { it.config.getOrNull(SemanticsProperties.Selected) == true && it.config.contains(SemanticsActions.OnClick) && containsText(it, "medium") })
+                    assertTrue(all.any { it.config.getOrNull(SemanticsProperties.ContentDescription)?.contains("收藏模型") == true })
+                    clickText(view, "medium")
+                    checks++
+                }
+                12 -> {
+                    assertEquals(Triple("conn-anthropic", "claude-opus-4-6", "medium"), selectedEvents.lastOrNull())
+                    val all = nodes(view)
+                    assertTrue(all.any { it.config.getOrNull(SemanticsProperties.Selected) == true && it.config.contains(SemanticsActions.OnClick) && containsText(it, "medium") })
+                    assertFalse(all.any { it.config.getOrNull(SemanticsProperties.Selected) == true && it.config.contains(SemanticsActions.OnClick) && containsText(it, "high") })
+                    clickContentDescription(view, "收藏模型")
+                    checks++
+                }
+                18 -> {
+                    assertEquals(1, toggledFavorites.size)
+                    assertTrue(nodes(view).any { it.config.getOrNull(SemanticsProperties.ContentDescription)?.contains("取消收藏") == true })
+                    checks++
+                }
+            }
+        }
+        assertEquals(3, checks)
+    }
+
+    @Test fun modelPickerScrollsAndSelectsModelInConstrainedHeight() {
+        val selectedEvents = mutableListOf<Triple<String?, String?, String?>>()
+        val view = ComposeView(paparazzi.context).apply {
+            setContent {
+                var model by remember { mutableStateOf(HappyClawFixtures.demoModelSelectionState) }
+                HappyClawTheme(AppearancePreferences()) {
+                    Box(Modifier.fillMaxSize()) {
+                        Box(Modifier.fillMaxWidth().height(160.dp)) {
+                            ModelPickerContent(
+                                model = model,
+                                favorites = emptyList(),
+                                busy = false,
+                                onSelectModel = { configId, name, effort ->
+                                    selectedEvents += Triple(configId, name, effort)
+                                    model = model.copy(
+                                        selectedModelConfigId = configId,
+                                        selectedModel = name,
+                                        selectedEffort = effort,
+                                    )
+                                },
+                                onToggleFavorite = {},
+                                onDismiss = {},
+                            )
+                        }
+                    }
+                }
+            }
+        }
+        var checks = 0
+        frames(view, end = 1200) { frame ->
+            when (frame) {
+                5 -> {
+                    val list = nodes(view).single { it.config.contains(SemanticsProperties.VerticalScrollAxisRange) }
+                    assertEquals(
+                        "Constrained viewport must keep LazyColumn at the full 160.dp height",
+                        160f,
+                        list.boundsInRoot.height,
+                        1f,
+                    )
+                    assertTrue(
+                        "Model picker must remain vertically scrollable in constrained height",
+                        list.config[SemanticsProperties.VerticalScrollAxisRange].maxValue() > 0f,
+                    )
+                    assertTrue(list.config[SemanticsActions.ScrollBy].action!!.invoke(0f, 260f))
+                    checks++
+                }
+                18 -> {
+                    val all = nodes(view)
+                    val list = all.single { it.config.contains(SemanticsProperties.VerticalScrollAxisRange) }
+                    assertTrue(
+                        "Model picker must scroll down to reveal model rows",
+                        list.config[SemanticsProperties.VerticalScrollAxisRange].value() > 0f,
+                    )
+                    val sonnetRow = all.single {
+                        it.config.getOrNull(SemanticsProperties.Selected) == false &&
+                            it.config.contains(SemanticsActions.OnClick) &&
+                            containsText(it, "Claude Sonnet 4.6")
+                    }
+                    assertTrue(
+                        "Scrolled model row must intersect the visible 160.dp viewport",
+                        sonnetRow.boundsInRoot.overlaps(list.boundsInRoot),
+                    )
+                    assertTrue(sonnetRow.config[SemanticsActions.OnClick].action!!.invoke())
+                    checks++
+                }
+                26 -> {
+                    assertEquals(Triple("conn-anthropic", "claude-sonnet-4-6", "medium"), selectedEvents.lastOrNull())
+                    val all = nodes(view)
+                    assertTrue(
+                        "Selected model row must update Selected=true on its clickable node",
+                        all.any {
+                            it.config.getOrNull(SemanticsProperties.Selected) == true &&
+                                it.config.contains(SemanticsActions.OnClick) &&
+                                containsText(it, "Claude Sonnet 4.6")
+                        },
+                    )
+                    checks++
+                }
+            }
+        }
+        assertEquals(3, checks)
+    }
+
+    @Test fun filesBrowserFormatsSizesAndOpensEntriesWithoutTrianglePrefix() {
+        val entries = listOf(
+            WorkspaceFileEntry(name = "Packages", path = "Packages", type = "directory", size = null),
+            WorkspaceFileEntry(name = "tiny.txt", path = "tiny.txt", type = "file", size = 512),
+            WorkspaceFileEntry(name = "project.yml", path = "project.yml", type = "file", size = 2480),
+            WorkspaceFileEntry(name = "archive.zip", path = "archive.zip", type = "file", size = 1536 * 1024),
+        )
+        val opened = mutableListOf<WorkspaceFileEntry>()
+        var navigatedParent = 0
+        val view = ComposeView(paparazzi.context).apply {
+            setContent {
+                HappyClawTheme(AppearancePreferences()) {
+                    FilesBrowserContent(
+                        path = "src/main",
+                        entries = entries,
+                        uploading = false,
+                        failed = false,
+                        onNavigateParent = { navigatedParent++ },
+                        onUpload = {},
+                        onOpenEntry = { opened += it },
+                    )
+                }
+            }
+        }
+        var checks = 0
+        frames(view) { frame ->
+            when (frame) {
+                5 -> {
+                    val all = nodes(view)
+                    assertTrue(all.any { hasText(it, "Packages") })
+                    assertFalse("Directory rows must use icons instead of raw triangle text", all.any { hasTextContaining(it, "▸") })
+                    assertTrue(all.any { hasText(it, "512 B") })
+                    assertTrue(all.any { hasText(it, "2.4 KB") })
+                    assertTrue(all.any { hasText(it, "1.5 MB") })
+                    assertFalse("Raw byte counts must not be displayed", all.any { hasText(it, "2480") })
+                    clickText(view, "Packages")
+                    clickText(view, "上级目录")
+                    checks++
+                }
+                12 -> {
+                    assertEquals(listOf("Packages"), opened.map { it.name })
+                    assertEquals(1, navigatedParent)
+                    checks++
+                }
+            }
+        }
+        assertEquals(2, checks)
+    }
+
+    @Test fun originalImagePreviewUsesTopCloseIconInsteadOfTextButton() {
+        val bitmap = Bitmap.createBitmap(64, 64, Bitmap.Config.ARGB_8888)
+        val out = ByteArrayOutputStream()
+        bitmap.compress(Bitmap.CompressFormat.PNG, 100, out)
+        bitmap.recycle()
+        val pngBytes = out.toByteArray()
+        var dismissed = 0
+        val view = ComposeView(paparazzi.context).apply {
+            setContent {
+                HappyClawTheme(AppearancePreferences()) {
+                    Box(Modifier.fillMaxSize()) {
+                        OriginalImagePreviewContent(bytes = pngBytes, dismiss = { dismissed++ })
+                    }
+                }
+            }
+        }
+        var checks = 0
+        frames(view) { frame ->
+            when (frame) {
+                5 -> {
+                    val all = nodes(view)
+                    assertTrue(all.any { hasText(it, "查看原图") })
+                    assertFalse("Original preview must use a close icon button instead of a text button", all.any { hasText(it, "关闭提示") })
+                    assertTrue(all.any { it.config.getOrNull(SemanticsProperties.ContentDescription)?.contains("关闭提示") == true })
+                    clickContentDescription(view, "关闭提示")
+                    checks++
+                }
+                10 -> {
+                    assertEquals(1, dismissed)
+                    checks++
+                }
+            }
+        }
+        assertEquals(2, checks)
+    }
+
+    private fun nodes(view: ComposeView): List<SemanticsNode> {
+        fun walk(node: SemanticsNode): List<SemanticsNode> = listOf(node) + node.children.flatMap(::walk)
+        return walk((view.getChildAt(0) as ViewRootForTest).semanticsOwner.unmergedRootSemanticsNode)
+    }
+
+    private fun hasText(node: SemanticsNode, text: String) =
+        node.config.getOrNull(SemanticsProperties.Text)?.any { it.text == text } == true
+
+    private fun hasTextContaining(node: SemanticsNode, text: String) =
+        node.config.getOrNull(SemanticsProperties.Text)?.any { text in it.text } == true
+
+    private fun containsText(node: SemanticsNode, text: String): Boolean =
+        hasText(node, text) || node.children.any { containsText(it, text) }
+
+    private fun clickText(view: ComposeView, text: String) {
+        val action = nodes(view).last { it.config.contains(SemanticsActions.OnClick) && containsText(it, text) }
+            .config[SemanticsActions.OnClick]
+        assertTrue(action.action!!.invoke())
+    }
+
+    private fun clickContentDescription(view: ComposeView, label: String) {
+        fun containsDesc(node: SemanticsNode): Boolean =
+            node.config.getOrNull(SemanticsProperties.ContentDescription)?.contains(label) == true ||
+                node.children.any(::containsDesc)
+        fun hasClickableDesc(node: SemanticsNode): Boolean =
+            (node.config.contains(SemanticsActions.OnClick) && containsDesc(node)) ||
+                node.children.any(::hasClickableDesc)
+        val action = nodes(view).first { node ->
+            node.config.contains(SemanticsActions.OnClick) &&
+                containsDesc(node) &&
+                node.children.none(::hasClickableDesc)
+        }.config[SemanticsActions.OnClick]
+        assertTrue(action.action!!.invoke())
+    }
+
+    private fun frames(view: ComposeView, end: Long = 800, onFrame: (Int) -> Unit) {
+        val root = object : android.widget.FrameLayout(paparazzi.context) {
+            var frame = 0
+            override fun dispatchDraw(canvas: Canvas) {
+                super.dispatchDraw(canvas)
+                onFrame(frame++)
+                invalidate()
+            }
+        }
+        root.addView(view)
+        paparazzi.gif(root, end = end, fps = 30)
+    }
+}

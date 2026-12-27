@@ -64,10 +64,16 @@ internal fun MessageSurface(message: ChatMessage, content: @Composable ColumnSco
         }
     }
     else BoxWithConstraints(Modifier.fillMaxWidth().padding(vertical = 8.dp), contentAlignment = Alignment.CenterEnd) {
-        Surface(Modifier.widthIn(max = maxWidth * .7f), shape = RoundedCornerShape(18.dp, 18.dp, 4.dp, 18.dp), color = LocalHappyClawTokens.current.accentSoft) {
+        val tokens = LocalHappyClawTokens.current
+        val radius = tokens.bubbleCornerRadius
+        Surface(
+            Modifier.widthIn(max = maxWidth * .7f),
+            shape = RoundedCornerShape(topStart = radius, topEnd = radius, bottomEnd = 4.dp, bottomStart = radius),
+            color = tokens.accentSoft,
+        ) {
             Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 CompositionLocalProvider(LocalAssistantReading provides false) { content() }
-                Text(relativeTime(message.timestamp), style = MaterialTheme.typography.labelSmall, color = LocalHappyClawTokens.current.textMuted, modifier = Modifier.align(Alignment.End))
+                Text(relativeTime(message.timestamp), style = MaterialTheme.typography.labelSmall, color = tokens.textMuted, modifier = Modifier.align(Alignment.End))
             }
         }
     }
@@ -108,8 +114,8 @@ internal fun FloatingComposer(chat: ChatSessionState, store: WorkflowStore, targ
     if (fieldValue.text != chat.draft) {
         fieldValue = TextFieldValue(chat.draft, TextRange(chat.draft.length))
     }
-    Surface(Modifier.fillMaxWidth(), shape = RoundedCornerShape(24.dp), color = tokens.elevated, tonalElevation = 3.dp, shadowElevation = 6.dp,
-        border = BorderStroke(1.dp, tokens.border.copy(alpha = .7f))) {
+    Surface(Modifier.fillMaxWidth(), shape = MaterialTheme.shapes.extraLarge, color = tokens.elevated, tonalElevation = 3.dp, shadowElevation = 6.dp,
+        border = BorderStroke(1.dp, tokens.subtleBorder)) {
         BoxWithConstraints(Modifier.fillMaxWidth()) {
             // In narrow Jituo split-screen windows, place secondary controls on a bottom row
             // (inspired by Alma's ComposerBarLayout) so the text field always retains full width.

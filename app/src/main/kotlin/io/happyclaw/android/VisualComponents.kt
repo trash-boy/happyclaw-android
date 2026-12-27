@@ -52,8 +52,13 @@ internal fun PinAction(pinned: Boolean, onClick: () -> Unit) {
 
 @Composable
 internal fun PaperCard(modifier: Modifier = Modifier, content: @Composable ColumnScope.() -> Unit) {
-    Surface(modifier, shape = RoundedCornerShape(12.dp), color = LocalHappyClawTokens.current.elevated,
-        border = BorderStroke(1.dp, LocalHappyClawTokens.current.border.copy(alpha = .6f))) {
+    val tokens = LocalHappyClawTokens.current
+    Surface(
+        modifier,
+        shape = MaterialTheme.shapes.medium,
+        color = tokens.elevated,
+        border = BorderStroke(1.dp, tokens.subtleBorder),
+    ) {
         Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp), content = content)
     }
 }
@@ -119,7 +124,7 @@ internal fun ShimmerBadge() {
 @Composable
 internal fun SearchField(value: String, onChange: (String) -> Unit, label: String) {
     OutlinedTextField(value, onChange, Modifier.fillMaxWidth(), placeholder = { Text(label) },
-        leadingIcon = { Icon(Icons.Rounded.Search, null) }, singleLine = true, shape = RoundedCornerShape(12.dp))
+        leadingIcon = { Icon(Icons.Rounded.Search, null) }, singleLine = true, shape = MaterialTheme.shapes.medium)
 }
 
 @OptIn(ExperimentalFoundationApi::class)
@@ -132,7 +137,7 @@ internal fun SessionRow(ws: WorkspaceGroup, session: SessionInfo, selected: Bool
     val menuLabel = stringResource(R.string.session_actions)
     Box {
         Surface(color = if (selected) LocalHappyClawTokens.current.accentSoft else androidx.compose.ui.graphics.Color.Transparent,
-            shape = RoundedCornerShape(12.dp), modifier = Modifier.fillMaxWidth().semantics { this.selected = selected }
+            shape = MaterialTheme.shapes.small, modifier = Modifier.fillMaxWidth().semantics { this.selected = selected }
                 .combinedClickable(onClick = select, onLongClickLabel = menuLabel, onLongClick = {
                     haptic.performHapticFeedback(HapticFeedbackType.LongPress); menu = true
                 })) {
