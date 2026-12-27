@@ -19,6 +19,7 @@ import com.android.resources.Density
 import io.happyclaw.design.HappyClawTheme
 import io.happyclaw.domain.AppearancePreferences
 import io.happyclaw.domain.HappyClawFixtures
+import io.happyclaw.kit.FollowUpMode
 import io.happyclaw.kit.ModelOptionItem
 import io.happyclaw.kit.WorkspaceFileEntry
 import org.junit.Assert.*
@@ -280,6 +281,127 @@ class WorkflowPanelsUiTest {
                 }
                 10 -> {
                     assertEquals(1, dismissed)
+                    checks++
+                }
+            }
+        }
+        assertEquals(2, checks)
+    }
+
+    @Test fun autocompleteCardDisplaysOptionsAndAppliesReplacement() {
+        val applied = mutableListOf<String>()
+        val view = ComposeView(paparazzi.context).apply {
+            setContent {
+                HappyClawTheme(AppearancePreferences()) {
+                    Autocomplete(
+                        match = ComposerTrigger(slash = true, query = "c", start = 0) to listOf(
+                            "/clear" to "/clear",
+                            "/fresh" to "/fresh ",
+                        ),
+                        text = "/c",
+                        apply = { applied += it },
+                    )
+                }
+            }
+        }
+        var checks = 0
+        frames(view) { frame ->
+            when (frame) {
+                5 -> {
+                    val all = nodes(view)
+                    assertTrue(all.any { hasText(it, "/clear") })
+                    assertTrue(all.any { hasText(it, "/fresh") })
+                    clickText(view, "/clear")
+                    checks++
+                }
+                10 -> {
+                    assertEquals(listOf("/clear"), applied)
+                    checks++
+                }
+            }
+        }
+        assertEquals(2, checks)
+    }
+
+    @Test fun jumpToBottomPillRendersLabelWithoutUnicodeArrowAndInvokesClick() {
+        var clicks = 0
+        val view = ComposeView(paparazzi.context).apply {
+            setContent {
+                HappyClawTheme(AppearancePreferences()) {
+                    Box(Modifier.fillMaxSize()) {
+                        JumpToBottomButton(onClick = { clicks++ })
+                    }
+                }
+            }
+        }
+        var checks = 0
+        frames(view) { frame ->
+            when (frame) {
+                5 -> {
+                    val all = nodes(view)
+                    assertTrue(all.any { hasText(it, "新消息") })
+                    assertFalse("JumpToBottom must use vector icon instead of raw arrow text", all.any { hasTextContaining(it, "↓") })
+                    clickText(view, "新消息")
+                    checks++
+                }
+                10 -> {
+                    assertEquals(1, clicks)
+                    checks++
+                }
+            }
+        }
+        assertEquals(2, checks)
+    }
+
+    @Test fun floatingComposerQueueTogglePreservesLabelsAndSwitchesModeWithoutTabRole() {
+        val selectedModes = mutableListOf<FollowUpMode>()
+        val view = ComposeView(paparazzi.context).apply {
+            setContent {
+                val scope = rememberCoroutineScope()
+                val store = remember { WorkflowStore({ null }, { scope }, { AppState() }, {}, {}) }
+                var chat by remember { mutableStateOf(ChatSessionState(streaming = true, mode = FollowUpMode.queue)) }
+                HappyClawTheme(AppearancePreferences()) {
+                    FloatingComposer(
+                        chat = chat,
+                        store = store,
+                        target = "ws:session",
+                        canSend = true,
+                        followUpsSupported = true,
+                        draft = {},
+                        attach = {},
+                        send = {},
+                        stop = {},
+                        mode = { next ->
+                            selectedModes += next
+                            chat = chat.copy(mode = next)
+                        },
+                        removeImage = {},
+                    )
+                }
+            }
+        }
+        var checks = 0
+        frames(view) { frame ->
+            when (frame) {
+                5 -> {
+                    val all = nodes(view)
+                    assertTrue(all.any { hasText(it, "排队发送") })
+                    assertTrue(all.any { hasText(it, "插队引导") })
+                    assertEquals(
+                        "Queue toggle segments must not use Role.Tab so shell tab counts stay accurate",
+                        0,
+                        all.count { it.config.getOrNull(SemanticsProperties.Role) == Role.Tab },
+                    )
+                    assertTrue(all.any { it.config.getOrNull(SemanticsProperties.Selected) == true && containsText(it, "排队发送") })
+                    assertTrue(all.any { it.config.getOrNull(SemanticsProperties.Selected) == false && containsText(it, "插队引导") })
+                    clickText(view, "插队引导")
+                    checks++
+                }
+                12 -> {
+                    assertEquals(listOf(FollowUpMode.steer), selectedModes)
+                    val all = nodes(view)
+                    assertTrue(all.any { it.config.getOrNull(SemanticsProperties.Selected) == true && containsText(it, "插队引导") })
+                    assertTrue(all.any { it.config.getOrNull(SemanticsProperties.Selected) == false && containsText(it, "排队发送") })
                     checks++
                 }
             }

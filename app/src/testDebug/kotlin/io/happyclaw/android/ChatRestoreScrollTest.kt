@@ -162,7 +162,7 @@ class ChatRestoreScrollTest {
         assertTrue("Last message must be composed", latest.isNotEmpty())
         assertTrue("Last message must intersect the visible timeline", latest.any { it.boundsInRoot.overlaps(timeline.boundsInRoot) })
         assertFalse("Initial positioning must not expose the new messages FAB", nodes.any {
-            it.config.getOrNull(SemanticsProperties.Text)?.any { value -> value.text == "↓ 新消息" } == true
+            it.config.getOrNull(SemanticsProperties.Text)?.any { value -> value.text == "新消息" || value.text == "↓ 新消息" } == true
         })
     }
 }

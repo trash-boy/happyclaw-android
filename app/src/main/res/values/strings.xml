@@ -410,7 +410,7 @@
     <string name="session_actions">会话操作</string>
     <string name="rename">重命名</string>
     <string name="rename_session">重命名会话</string>
-    <string name="new_messages">↓ 新消息</string>
+    <string name="new_messages">新消息</string>
     <string name="conversation_all">全部</string>
     <string name="conversation_only">对话</string>
     <string name="automation_only">定时任务</string>
