@@ -127,7 +127,7 @@ class WorkflowStore(
         work { it.copy(unsupported = it.unsupported + error.capability) }
     }
     private fun reducer(key: String) = reducers.getOrPut(key) { StreamTurnReducer() }
-    private fun publish(key: String) { val r = reducer(key); edit(key) { it.copy(partial = r.partialText, steps = r.steps, streaming = r.isStreaming, phase = r.phaseLabel) } }
+    private fun publish(key: String, clearRunId: Boolean = false) { val r = reducer(key); edit(key) { it.copy(partial = r.partialText, steps = r.steps, streaming = r.isStreaming, phase = r.phaseLabel, runId = if (clearRunId) null else it.runId) } }
     private fun command(id: String, block: suspend () -> Unit): Job? {
         if (id in state().workflow.busy) return null
         val identity = state().identity
@@ -179,10 +179,10 @@ class WorkflowStore(
         if (!r.isStreaming) { r.reset(); r.start() }
         edit(key) { it.copy(runId = run ?: it.runId, error = null) }; publish(key)
     }
-    private fun commitReply(key: String, text: String, run: String?) {
+    private fun commitReply(key: String, text: String, run: String?, clearRunId: Boolean = false) {
         val r = reducer(key); r.finish()
         if (text.isNotEmpty() || r.steps.isNotEmpty()) insert(key, ChatMessage("reply-${run ?: UUID.randomUUID()}", key, "assistant", "HappyClaw", text, now(key), true, turnId = run, steps = r.steps))
-        r.reset(); publish(key)
+        r.reset(); publish(key, clearRunId = clearRunId)
     }
     /** Like Apple, limit high-frequency text/thinking publishes to one per 50ms. */
     private fun flushDeltas() {
@@ -234,7 +234,19 @@ class WorkflowStore(
                 val active = event.runs.map { it.chatJid }.toSet() + event.queuedChatJids
                 val known = state().data.sessionsByWorkspace.flatMap { (ws, sessions) -> sessions.map { SessionAddress.runtimeJid(ws, it.id) } }.toSet() + state().workflow.chats.keys + state().workflow.runnerStates.keys
                 work { it.copy(runnerStates = known.associateWith { key -> if (key in active) "running" else "idle" }) }
-                reducers.keys.toList().filter { it !in active }.forEach { reducer(it).finish(); edit(it) { c -> c.copy(runId = null) }; publish(it) }
+                (reducers.keys + state().workflow.chats.keys).filter { it !in active }.forEach { key ->
+                    val r = reducers[key]
+                    val current = chat(key)
+                    val hadStreamState = (r != null && (r.isStreaming || r.partialText.isNotEmpty() || r.steps.isNotEmpty())) ||
+                        current.streaming || current.partial.isNotEmpty() || current.steps.isNotEmpty() || current.runId != null
+                    if (hadStreamState) {
+                        reducer(key).reset()
+                        publish(key, clearRunId = true)
+                        loadSession(key)
+                    } else if (r != null) {
+                        r.reset()
+                    }
+                }
             }
             is HappyClawSocketEvent.NewMessage -> {
                 val m = event.message
@@ -263,8 +275,7 @@ class WorkflowStore(
             is HappyClawSocketEvent.RunFinished -> {
                 if (event.runId != null && chat(event.chatJid).runId != null && event.runId != chat(event.chatJid).runId) return
                 val r = reducer(event.chatJid)
-                if (r.partialText.isNotBlank()) commitReply(event.chatJid, r.partialText, event.runId) else { r.finish(); publish(event.chatJid) }
-                edit(event.chatJid) { it.copy(runId = null) }
+                if (r.partialText.isNotBlank()) commitReply(event.chatJid, r.partialText, event.runId, clearRunId = true) else { r.reset(); publish(event.chatJid, clearRunId = true) }
                 loadSession(event.chatJid)
                 if (!state().isDemo) scope().launch { delay(700); loadSession(event.chatJid) }
             }

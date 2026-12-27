@@ -238,6 +238,7 @@ class WorkflowStoreTest {
         s.event(HappyClawSocketEvent.NewMessage(key, msg("progress", 1, "阶段进展", true, source = "proactive_progress")))
         assertTrue(s.chat().streaming); assertEquals("完整回复", s.chat().partial)
         s.event(HappyClawSocketEvent.RunFinished(key, "r99"))
+        assertFalse(s.chat().streaming); assertEquals("", s.chat().partial); assertTrue(s.chat().steps.isEmpty()); assertNull(s.chat().runId)
         assertEquals("完整回复", s.chat().messages.last().content)
         s.event(HappyClawSocketEvent.NewMessage(key, msg("db", 2, "完整回复", true, "turn99", "sdk_final")))
         assertEquals(listOf("progress", "db"), s.chat().messages.map { it.id }); assertEquals(1, s.chat().messages.last().steps!!.size)
@@ -262,7 +263,67 @@ class WorkflowStoreTest {
         s.event(HappyClawSocketEvent.ActiveRunSnapshot(listOf(ActiveRunEntry(key, "run")), emptyList()))
         s.event(HappyClawSocketEvent.StreamSnapshot(key, "run", StreamSnapshotPayload(partialText = "snapshot", thinkingText = "thinking", isThinking = true, activeTools = listOf(StreamSnapshotActiveTool("tool", "Read")))))
         assertEquals("snapshot", s.chat().partial); assertTrue(s.chat().streaming); assertTrue(s.chat().steps.any { it.toolName == "Read" })
-        s.event(HappyClawSocketEvent.ActiveRunSnapshot(emptyList(), emptyList())); assertFalse(s.chat().streaming)
+        val loadsBefore = api.messageCalls
+        api.page = HappyClawApiClient.MessagesPage(listOf(msg("db-final", 2, "完整落库回复", true, "run", "sdk_final")), false)
+        s.event(HappyClawSocketEvent.ActiveRunSnapshot(emptyList(), emptyList()))
+        advanceUntilIdle()
+        assertFalse(s.chat().streaming)
+        assertEquals("", s.chat().partial)
+        assertTrue(s.chat().steps.isEmpty())
+        assertNull(s.chat().runId)
+        assertEquals(loadsBefore + 1, api.messageCalls)
+        assertEquals(listOf("db-final"), s.chat().messages.map { it.id })
+    }
+    @Test fun reconnectInactiveSnapshotClearsGhostStreamAndRefreshesHistory() = runTest {
+        val s = live()
+        s.event(HappyClawSocketEvent.RunStarted(key, "r-offline"))
+        s.delta("thinking_delta", "分析中")
+        s.delta("text_delta", "断网前的半截回复")
+        advanceTimeBy(51); runCurrent()
+        assertTrue(s.chat().streaming)
+        assertEquals("断网前的半截回复", s.chat().partial)
+        assertTrue(s.chat().steps.isNotEmpty())
+        assertEquals("r-offline", s.chat().runId)
+
+        s.event(HappyClawSocketEvent.Disconnected("tunnel"))
+        val loadsBefore = api.messageCalls
+        api.page = HappyClawApiClient.MessagesPage(listOf(msg("db-done", 2, "完整回复内容", true, "r-offline", "sdk_final")), false)
+
+        s.event(HappyClawSocketEvent.ActiveRunSnapshot(emptyList(), emptyList()))
+        advanceUntilIdle()
+
+        assertFalse(s.chat().streaming)
+        assertEquals("", s.chat().partial)
+        assertTrue(s.chat().steps.isEmpty())
+        assertNull(s.chat().runId)
+        assertEquals("idle", s.state.value.workflow.runnerStates[key])
+        assertEquals(loadsBefore + 1, api.messageCalls)
+        assertEquals(listOf("db-done"), s.chat().messages.map { it.id })
+
+        // Subsequent idle snapshots for an already-cleared session should not trigger redundant history reloads.
+        s.event(HappyClawSocketEvent.ActiveRunSnapshot(emptyList(), emptyList()))
+        advanceUntilIdle()
+        assertEquals(loadsBefore + 1, api.messageCalls)
+    }
+    @Test fun blankRunFinishedClearsWhitespacePartialAndStreamingState() = runTest {
+        val s = live()
+        s.event(HappyClawSocketEvent.RunStarted(key, "r-blank"))
+        s.delta("thinking_delta", "短暂思考")
+        s.delta("text_delta", "  \n\t ")
+        advanceTimeBy(51); runCurrent()
+        assertTrue(s.chat().streaming)
+        assertEquals("  \n\t ", s.chat().partial)
+        assertTrue(s.chat().steps.isNotEmpty())
+
+        s.event(HappyClawSocketEvent.RunFinished(key, "r-blank"))
+        assertFalse(s.chat().streaming)
+        assertEquals("", s.chat().partial)
+        assertTrue(s.chat().steps.isEmpty())
+        assertNull(s.chat().runId)
+        assertTrue(s.chat().messages.isEmpty())
+        advanceUntilIdle()
+        assertFalse(s.chat().streaming)
+        assertEquals("", s.chat().partial)
     }
     @Test fun streamingTasksQuestionsAndErrorsAreRetained() = runTest {
         val s = live()
