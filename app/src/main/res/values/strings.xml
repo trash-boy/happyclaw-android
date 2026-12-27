@@ -155,6 +155,7 @@
     <string name="steer">插队引导</string>
     <string name="stop">停止</string>
     <string name="send">发送</string>
+    <string name="send_unconfirmed">尚未确认服务器是否收到消息。请先查看会话记录，重试时保持消息、附件和发送模式不变。</string>
     <string name="trace">查看思考与工具记录</string>
     <string name="trace_retry">记录加载失败，点击重试</string>
     <string name="custom_answer">补充回答</string>

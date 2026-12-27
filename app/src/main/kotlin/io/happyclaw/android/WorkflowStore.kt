@@ -65,8 +65,12 @@ internal fun mergeMessage(incoming: ChatMessage, existing: ChatMessage) = incomi
     sourceJid = incoming.sourceJid ?: existing.sourceJid,
     channelContext = incoming.channelContext ?: existing.channelContext,
     ingestSequence = incoming.ingestSequence ?: existing.ingestSequence,
+    clientMessageId = incoming.clientMessageId ?: existing.clientMessageId,
 )
 internal fun favoriteModelKey(option: ModelOptionItem) = "${option.modelConfigId ?: "default"}::${option.model}"
+
+private fun ChatMessage.sameUserSend(other: ChatMessage) = !isFromMe && !other.isFromMe &&
+    chatJid == other.chatJid && sender == other.sender && !clientMessageId.isNullOrBlank() && clientMessageId == other.clientMessageId
 
 internal fun sameReply(a: ChatMessage, b: ChatMessage) = a.isFromMe && b.isFromMe &&
     a.messageKind() == MessageKind.Assistant && b.messageKind() == MessageKind.Assistant &&
@@ -82,7 +86,7 @@ internal fun mergeMessageLists(
     val newest = fresh.maxOf { it.displayTimestamp }
     val firstSequence = if (paginated) fresh.mapNotNull { it.ingestSequence }.minOrNull() else null
     val merged = fresh.map { msg ->
-        val old = existing.find { it.id == msg.id }
+        val old = existing.find { it.id == msg.id || it.sameUserSend(msg) }
             ?: existing.find { msg.isFromMe && it.isFromMe && msg.messageKind() == MessageKind.Assistant && it.messageKind() == MessageKind.Assistant && !msg.turnId.isNullOrEmpty() && it.turnId == msg.turnId }
             ?: existing.find { msg.isFromMe && it.isFromMe && it.id.startsWith("reply-") && sameReply(it, msg) }
         if (old == null) msg else mergeMessage(msg, old)
@@ -92,7 +96,7 @@ internal fun mergeMessageLists(
         val sequence = old.ingestSequence
         val beforePage = if (firstSequence != null && sequence != null) sequence < firstSequence
             else old.displayTimestamp < oldest || (paginated && old.displayTimestamp == oldest)
-        if (merged.none { it.id == old.id || (old.id.startsWith("reply-") && sameReply(it, old)) } &&
+        if (merged.none { it.id == old.id || it.sameUserSend(old) || (old.id.startsWith("reply-") && sameReply(it, old)) } &&
             (old.id.startsWith("reply-") || beforePage || old.displayTimestamp > newest)) merged += old
     }
     return merged.sortedWith(compareBy<ChatMessage> { it.displayTimestamp }.thenBy { it.id })
@@ -128,6 +132,14 @@ class WorkflowStore(
     private val unmatched = mutableMapOf<String, String>()
     private val started = mutableMapOf<String, MutableList<String>>()
     private val demoJobs = mutableMapOf<String, Job>()
+    // Main-dispatcher confined and memory-only. Step actions must not consume a draft retry.
+    private data class SendSlot(val key: String, val fromDraft: Boolean)
+    private data class SendPayload(val text: String, val images: List<OutgoingImageAttachment>, val mode: FollowUpMode)
+    private class PendingSend(val identity: Long, val payload: SendPayload) {
+        val clientId = UUID.randomUUID().toString()
+    }
+    private val unconfirmed = mutableMapOf<SendSlot, PendingSend>()
+    private val sendingJobs = mutableMapOf<String, Job>()
     // Main-dispatcher confined. Only server reconciliation sets the trailing refresh bit.
     private class SessionLoad(val job: Job, var pendingLatest: Boolean = false)
     private val sessionLoads = mutableMapOf<String, SessionLoad>()
@@ -136,6 +148,8 @@ class WorkflowStore(
         private set
     fun reset() {
         generation++
+        unconfirmed.clear()
+        sendingJobs.keys.toList().forEach(::cancelSend)
         (sessionLoads.keys + finishRefreshes.keys).forEach(::cancelSessionLoads)
         imageLoader = null; flushJob?.cancel(); flushJob = null; pendingDeltas.clear(); lastFlushAt = Long.MIN_VALUE / 2
         reducers.clear(); started.clear(); synthetic.clear(); unmatched.clear(); demoJobs.clear()
@@ -177,7 +191,7 @@ class WorkflowStore(
         edit(key) { current ->
             val list = current.messages.toMutableList()
             val isSynthetic = message.id.startsWith("reply-")
-            var idx = list.indexOfFirst { it.id == message.id }
+            var idx = list.indexOfFirst { it.id == message.id || it.sameUserSend(message) }
             if (idx < 0 && message.isFromMe) {
                 val candidate = if (isSynthetic) unmatched[key] else synthetic[key]
                 idx = list.indexOfLast { it.id == candidate && sameReply(it, message) }
@@ -232,7 +246,9 @@ class WorkflowStore(
         // Terminal events and snapshots must see every buffered delta before reconciliation.
         flushDeltas()
         if (event is HappyClawSocketEvent.SessionUpdated && event.removed) {
-            cancelSessionLoads(SessionAddress.runtimeJid(event.workspaceJid, event.sessionId))
+            val key = SessionAddress.runtimeJid(event.workspaceJid, event.sessionId)
+            cancelSessionLoads(key)
+            cancelSend(key)
         }
         when (event) {
             is HappyClawSocketEvent.ContextUpdated -> edit(event.chatJid) { it.copy(context = event.usage) }
@@ -279,6 +295,7 @@ class WorkflowStore(
             }
             is HappyClawSocketEvent.NewMessage -> {
                 val m = event.message
+                confirmEcho(event.chatJid, m)
                 val terminal = m.isFromMe && m.sourceKind in listOf(null, "sdk_final", "interrupt_partial", "legacy")
                 insert(event.chatJid, if (terminal && m.steps.isNullOrEmpty()) m.copy(steps = reducer(event.chatJid).steps) else m)
                 if (!m.isFromMe && !m.isHiddenFollowUpInTimeline && m.deliveryStatus != "awaiting_companion") {
@@ -365,6 +382,7 @@ class WorkflowStore(
                 val beforeSequence = if (older) chat(key).messages.mapNotNull { it.ingestSequence }.minOrNull() else null
                 val hydration = if (older) null else guarded { api.hydrate(ws, sid) }
                 val page = hydration?.let { HappyClawApiClient.MessagesPage(it.messages, it.hasMore) } ?: guarded { api.messages(ws, sid, before, beforeSequence) }
+                page.messages.forEach { confirmEcho(key, it) }
                 edit(key) { c ->
                     val rows = page.messages.map { it.copy(chatJid = key) }
                     if (older) {
@@ -443,13 +461,25 @@ class WorkflowStore(
             }
         }
     }
-    fun draft(text: String) { state().composerKey()?.let { key -> edit(key) { it.copy(draft = text) } } }
+    private fun editComposer(key: String, change: (ChatSessionState) -> ChatSessionState) {
+        val before = chat(key)
+        val after = change(before)
+        // Even editing and reverting is a new intent. Ignore no-op callbacks and the image limit.
+        if (before.draft != after.draft || before.images != after.images || before.mode != after.mode) {
+            val draft = unconfirmed.remove(SendSlot(key, fromDraft = true))
+            val action = if (before.mode != after.mode) unconfirmed.remove(SendSlot(key, fromDraft = false)) else null
+            val clearWarning = (draft != null || action != null) && before.error == text(R.string.send_unconfirmed)
+            edit(key) { it.copy(draft = after.draft, images = after.images, mode = after.mode,
+                error = if (clearWarning) null else it.error) }
+        }
+    }
+    fun draft(text: String) { state().composerKey()?.let { key -> editComposer(key) { it.copy(draft = text) } } }
 
     // Recognition may return after switching accounts or conversations. Never submit a transcript.
     internal fun appendDictation(target: String, startedAtGeneration: Long, transcript: String): Boolean {
         val words = transcript.trim()
         if (words.isEmpty() || generation != startedAtGeneration || state().composerKey() != target) return false
-        edit(target) { it.copy(draft = if (it.draft.isBlank()) words else "${it.draft} $words") }
+        editComposer(target) { it.copy(draft = if (it.draft.isBlank()) words else "${it.draft} $words") }
         return true
     }
 
@@ -503,9 +533,59 @@ class WorkflowStore(
             throw e
         }
     }
-    fun mode(mode: FollowUpMode) { state().composerKey()?.let { key -> edit(key) { it.copy(mode = mode) } } }
-    fun addImage(image: OutgoingImageAttachment, key: String? = state().composerKey()) { key?.let { edit(it) { c -> c.copy(images = (c.images + image).take(10)) } } }
-    fun removeImage(id: String) { state().composerKey()?.let { key -> edit(key) { it.copy(images = it.images.filterNot { a -> a.id == id }) } } }
+    fun mode(mode: FollowUpMode) { state().composerKey()?.let { key -> editComposer(key) { it.copy(mode = mode) } } }
+    fun addImage(image: OutgoingImageAttachment, key: String? = state().composerKey()) { key?.let { editComposer(it) { c -> c.copy(images = (c.images + image).take(10)) } } }
+    fun removeImage(id: String) { state().composerKey()?.let { key -> editComposer(key) { it.copy(images = it.images.filterNot { a -> a.id == id }) } } }
+
+    private fun cancelSend(key: String) {
+        unconfirmed.remove(SendSlot(key, fromDraft = true))
+        unconfirmed.remove(SendSlot(key, fromDraft = false))
+        val job = sendingJobs.remove(key) ?: return
+        job.cancel()
+        edit(key) { it.copy(sending = false) }
+    }
+
+    private fun confirmEcho(key: String, message: ChatMessage) {
+        val id = message.clientMessageId?.takeIf { it.isNotBlank() } ?: return
+        if (message.isFromMe || message.id.isBlank() || message.sender != state().currentUser?.id) return
+        if (message.chatJid != key && message.chatJid != SessionAddress.split(key).first) return
+        val (slot, send) = unconfirmed.entries.firstOrNull { (slot, send) ->
+            slot.key == key && send.identity == state().identity && send.clientId == id
+        } ?: return
+        confirmSend(slot, send)
+    }
+
+    private fun confirmSend(slot: SendSlot, send: PendingSend) {
+        // A late acknowledgment cannot consume an edited draft or a new send.
+        if (!unconfirmed.remove(slot, send)) return
+        val otherPending = unconfirmed.containsKey(slot.copy(fromDraft = !slot.fromDraft))
+        edit(slot.key) { current ->
+            current.copy(
+                draft = if (slot.fromDraft) "" else current.draft,
+                images = if (slot.fromDraft) emptyList() else current.images,
+                mode = if (otherPending) current.mode else FollowUpMode.queue,
+                error = if (otherPending) current.error else null,
+            )
+        }
+    }
+
+    private fun sendFailed(slot: SendSlot, send: PendingSend, rejected: Boolean, detail: String? = null) {
+        // An echo can confirm the send while the HTTP request is still waiting.
+        if (unconfirmed[slot] !== send) return
+        if (rejected) unconfirmed.remove(slot)
+        val message = if (rejected) detail ?: text(R.string.request_failed) else text(R.string.send_unconfirmed)
+        edit(slot.key) { it.copy(error = message) }
+    }
+
+    // Timeouts, rate limits, 5xx (including a failure after storage) and unreadable replies
+    // cannot rule out acceptance. Keep the ID until a user retry, an edit or confirmation.
+    private fun definitelyRejected(error: Exception) = when (error) {
+        is HappyClawApiError.ServerError -> error.status in 400..499 && error.status !in setOf(408, 429)
+        is HappyClawApiError.Unauthorized, is HappyClawApiError.UnsupportedEndpoint,
+        is HappyClawApiError.InvalidBaseUrl, is HappyClawApiError.MissingSessionToken -> true
+        else -> false
+    }
+
     fun send(override: String? = null): Job? {
         val ws = state().data.selectedWorkspaceJid ?: state().data.workspaces.firstOrNull()?.jid ?: return null
         val sid = state().data.selectedSessionId ?: state().data.sessionsByWorkspace[ws]?.firstOrNull()?.id
@@ -523,35 +603,77 @@ class WorkflowStore(
         if ((text.isEmpty() && images.isEmpty()) || c.sending && !state().isDemo) return null
         val identity = state().identity
         val requestGeneration = generation
-        return scope().launch(start = CoroutineStart.UNDISPATCHED) {
-            edit(key) { it.copy(sending = true, error = null, mode = FollowUpMode.queue) }
+        if (state().isDemo) return scope().launch(start = CoroutineStart.UNDISPATCHED) {
+            edit(key) { it.copy(sending = true, error = null, mode = FollowUpMode.queue,
+                draft = if (override == null) "" else it.draft, images = if (override == null) emptyList() else it.images) }
             try {
-                if (state().isDemo) {
-                    edit(key) { it.copy(draft = if (override == null) "" else it.draft, images = if (override == null) emptyList() else it.images) }
-                    if (c.streaming) {
-                        val id = "demo-q-${UUID.randomUUID()}"
-                        edit(key) { it.copy(followUps = it.followUps + QueuedFollowUp(id, key, "demo", text(R.string.demo_self), text, now(key), "queued", c.mode.rawValue, attachments = images.map { a -> a.asMessageAttachment() })) }
-                    } else simulate(key, text, images)
-                } else {
-                    val response = guarded { requireNotNull(service()).send(ws, sid, text, images, c.mode, UUID.randomUUID().toString()) }
-                    edit(key) { it.copy(draft = if (override == null && it.draft == c.draft) "" else it.draft, images = if (override == null) it.images.filterNot { a -> a.id in images.map { i -> i.id } } else it.images) }
-                    if (response.cleared == true) {
-                        reducer(key).reset()
-                        edit(key) { it.copy(messages = emptyList(), followUps = emptyList(), hasMore = false, olderPageLoaded = false) }
-                        publish(key)
-                    } else {
-                        val pending = response.disposition in setOf("queued", "steered")
-                        val msg = ChatMessage(response.messageId ?: UUID.randomUUID().toString(), key, state().currentUser?.id ?: "me", state().currentUser?.displayName ?: text(R.string.demo_self), text, response.timestamp ?: now(key), attachments = images.map { it.asMessageAttachment() }, deliveryStatus = if (pending) "queued" else null,
-                            deliveryMode = when (response.disposition) { "queued" -> "queue"; "steered" -> "steer"; else -> null })
-                        // Like Web, a send acknowledgment must not overwrite a newer WS delivery for this id.
-                        if (chat(key).messages.none { it.id == msg.id }) insert(key, msg)
-                        if (response.disposition == "started") start(key, response.runId)
-                        if (pending && chat(key).messages.any { it.id == msg.id && it.deliveryStatus in setOf("queued", "promoting") } && chat(key).followUps.none { it.id == msg.id }) edit(key) { it.copy(followUps = it.followUps + QueuedFollowUp(msg.id, key, msg.sender, msg.senderName, text, msg.timestamp, "queued", msg.deliveryMode, attachments = msg.attachments)) }
+                if (c.streaming) {
+                    val id = "demo-q-${UUID.randomUUID()}"
+                    edit(key) { it.copy(followUps = it.followUps + QueuedFollowUp(id, key, "demo", text(R.string.demo_self), text, now(key), "queued", c.mode.rawValue, attachments = images.map { a -> a.asMessageAttachment() })) }
+                } else simulate(key, text, images)
+            } finally {
+                if (state().identity == identity && generation == requestGeneration) edit(key) { it.copy(sending = false) }
+            }
+        }
+        val api = service() ?: return null
+        val slot = SendSlot(key, fromDraft = override == null)
+        val payload = SendPayload(text, images, c.mode)
+        return scope().launch(start = CoroutineStart.UNDISPATCHED) {
+            ensureActive()
+            val send = unconfirmed[slot]?.takeIf { it.identity == identity && it.payload == payload }
+                ?: PendingSend(identity, payload).also { unconfirmed[slot] = it }
+            sendingJobs[key] = coroutineContext.job
+            edit(key) { it.copy(sending = true, error = null) }
+            try {
+                val response = guarded { api.send(ws, sid, text, images, c.mode, send.clientId) }
+                if (state().identity != identity || generation != requestGeneration) return@launch
+                when {
+                    response.success == false -> sendFailed(slot, send, rejected = true)
+                    response.success == true || response.cleared == true || response.deduplicated == true || !response.messageId.isNullOrBlank() -> {
+                        confirmSend(slot, send)
+                        applySendResponse(key, send, response)
                     }
+                    else -> sendFailed(slot, send, rejected = false)
                 }
             } catch (e: CancellationException) { throw e }
-            catch (e: Exception) { e.rethrowIfCancellation(); ensureActive(); if (e is HappyClawApiError.Unauthorized) unauthorized() else edit(key) { it.copy(error = e.message) } }
-            finally { if (state().identity == identity && generation == requestGeneration) edit(key) { it.copy(sending = false) } }
+            catch (e: Exception) {
+                e.rethrowIfCancellation()
+                ensureActive()
+                if (state().identity != identity || generation != requestGeneration) return@launch
+                if (e is HappyClawApiError.Unauthorized) {
+                    unconfirmed.remove(slot, send)
+                    unauthorized()
+                } else sendFailed(slot, send, definitelyRejected(e), e.message)
+            } finally {
+                if (sendingJobs.remove(key, coroutineContext.job) && state().identity == identity && generation == requestGeneration) {
+                    edit(key) { it.copy(sending = false) }
+                }
+            }
+        }
+    }
+
+    private fun applySendResponse(key: String, send: PendingSend, response: MessageCreateResponse) {
+        if (response.cleared == true) {
+            reducer(key).reset()
+            edit(key) { it.copy(messages = emptyList(), followUps = emptyList(), hasMore = false, olderPageLoaded = false) }
+            publish(key)
+            return
+        }
+        // Never invent a server ID. A later WS echo or history row would create a second bubble.
+        val id = response.messageId?.takeIf { it.isNotBlank() } ?: return refreshHistory(key)
+        val queued = response.disposition in setOf("queued", "steered")
+        val msg = ChatMessage(id, key, state().currentUser?.id ?: "me", state().currentUser?.displayName ?: text(R.string.demo_self),
+            send.payload.text, response.timestamp ?: now(key), clientMessageId = send.clientId,
+            attachments = send.payload.images.map { it.asMessageAttachment() }, deliveryStatus = if (queued) "queued" else null,
+            deliveryMode = when (response.disposition) { "queued" -> "queue"; "steered" -> "steer"; else -> null })
+        // The WS delivery may already have advanced past the stored response.
+        if (chat(key).messages.none { it.id == id || it.sameUserSend(msg) }) insert(key, msg)
+        if (response.deduplicated == true) {
+            refreshHistory(key)
+        } else if (response.disposition == "started") {
+            start(key, response.runId)
+        } else if (queued && chat(key).messages.any { it.id == id && it.deliveryStatus in setOf("queued", "promoting") } && chat(key).followUps.none { it.id == id }) {
+            edit(key) { it.copy(followUps = it.followUps + QueuedFollowUp(id, key, msg.sender, msg.senderName, msg.content, msg.timestamp, "queued", msg.deliveryMode, attachments = msg.attachments)) }
         }
     }
     private suspend fun simulate(key: String, prompt: String, images: List<OutgoingImageAttachment>) {

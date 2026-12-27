@@ -254,6 +254,7 @@ data class ChatMessage(
     val attachments: List<MessageAttachment>? = null,
     @SerialName("workflow_runs") val workflowRuns: List<WorkflowRunSnapshot>? = null,
     @SerialName("ingest_sequence") val ingestSequence: Long? = null,
+    @SerialName("client_message_id") val clientMessageId: String? = null,
 ) {
     val isHiddenFollowUpInTimeline
         get() = !isFromMe && deliveryStatus in setOf("queued", "promoting", "cancelled", "subsumed")
@@ -289,6 +290,7 @@ internal data class ChatMessageWire(
     val attachments: List<MessageAttachment>? = null,
     @SerialName("workflow_runs") val workflowRuns: List<WorkflowRunSnapshot>? = null,
     @SerialName("ingest_sequence") val ingestSequence: Long? = null,
+    @SerialName("client_message_id") val clientMessageId: String? = null,
 )
 
 object ChatMessageSerializer : KSerializer<ChatMessage> {
@@ -324,6 +326,7 @@ object ChatMessageSerializer : KSerializer<ChatMessage> {
             attachments = v.attachments,
             workflowRuns = v.workflowRuns,
             ingestSequence = v.ingestSequence,
+            clientMessageId = v.clientMessageId,
         )
     }
 
@@ -353,6 +356,7 @@ object ChatMessageSerializer : KSerializer<ChatMessage> {
                 attachments = v.attachments,
                 workflowRuns = v.workflowRuns,
                 ingestSequence = v.ingestSequence,
+                clientMessageId = v.clientMessageId,
             ),
         )
     }
