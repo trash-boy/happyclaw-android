@@ -14,6 +14,8 @@ data class ChatSessionState(
     val loading: Boolean = false,
     // Runtime-only: cached messages and older pages cannot complete initial positioning.
     val latestPageLoaded: Boolean = false,
+    // Once paginated, only the oldest page can tell us whether more history exists.
+    val olderPageLoaded: Boolean = false,
     val sending: Boolean = false,
     val draft: String = "",
     val images: List<OutgoingImageAttachment> = emptyList(),
@@ -70,19 +72,28 @@ internal fun sameReply(a: ChatMessage, b: ChatMessage) = a.isFromMe && b.isFromM
     a.messageKind() == MessageKind.Assistant && b.messageKind() == MessageKind.Assistant &&
     ((!a.turnId.isNullOrEmpty() && a.turnId == b.turnId) || (a.content.isNotBlank() && a.content.trim() == b.content.trim()))
 
-internal fun mergeMessageLists(fresh: List<ChatMessage>, existing: List<ChatMessage>): List<ChatMessage> {
+internal fun mergeMessageLists(
+    fresh: List<ChatMessage>,
+    existing: List<ChatMessage>,
+    paginated: Boolean = false,
+): List<ChatMessage> {
     if (fresh.isEmpty()) return existing
     val oldest = fresh.minOf { it.displayTimestamp }
     val newest = fresh.maxOf { it.displayTimestamp }
+    val firstSequence = if (paginated) fresh.mapNotNull { it.ingestSequence }.minOrNull() else null
     val merged = fresh.map { msg ->
         val old = existing.find { it.id == msg.id }
             ?: existing.find { msg.isFromMe && it.isFromMe && msg.messageKind() == MessageKind.Assistant && it.messageKind() == MessageKind.Assistant && !msg.turnId.isNullOrEmpty() && it.turnId == msg.turnId }
             ?: existing.find { msg.isFromMe && it.isFromMe && it.id.startsWith("reply-") && sameReply(it, msg) }
         if (old == null) msg else mergeMessage(msg, old)
     }.distinctBy { it.id }.toMutableList()
+    // A page boundary can split rows with identical timestamps, including the scroll anchor.
     existing.forEach { old ->
+        val sequence = old.ingestSequence
+        val beforePage = if (firstSequence != null && sequence != null) sequence < firstSequence
+            else old.displayTimestamp < oldest || (paginated && old.displayTimestamp == oldest)
         if (merged.none { it.id == old.id || (old.id.startsWith("reply-") && sameReply(it, old)) } &&
-            (old.id.startsWith("reply-") || old.displayTimestamp < oldest || old.displayTimestamp > newest)) merged += old
+            (old.id.startsWith("reply-") || beforePage || old.displayTimestamp > newest)) merged += old
     }
     return merged.sortedWith(compareBy<ChatMessage> { it.displayTimestamp }.thenBy { it.id })
 }
@@ -117,9 +128,24 @@ class WorkflowStore(
     private val unmatched = mutableMapOf<String, String>()
     private val started = mutableMapOf<String, MutableList<String>>()
     private val demoJobs = mutableMapOf<String, Job>()
+    // Main-dispatcher confined. Only server reconciliation sets the trailing refresh bit.
+    private class SessionLoad(val job: Job, var pendingLatest: Boolean = false)
+    private val sessionLoads = mutableMapOf<String, SessionLoad>()
+    private val finishRefreshes = mutableMapOf<String, Job>()
     var generation: Long = 0
         private set
-    fun reset() { imageLoader = null; flushJob?.cancel(); flushJob = null; pendingDeltas.clear(); lastFlushAt = Long.MIN_VALUE / 2; generation++; reducers.clear(); started.clear(); synthetic.clear(); unmatched.clear(); demoJobs.clear() }
+    fun reset() {
+        generation++
+        (sessionLoads.keys + finishRefreshes.keys).forEach(::cancelSessionLoads)
+        imageLoader = null; flushJob?.cancel(); flushJob = null; pendingDeltas.clear(); lastFlushAt = Long.MIN_VALUE / 2
+        reducers.clear(); started.clear(); synthetic.clear(); unmatched.clear(); demoJobs.clear()
+    }
+    private fun cancelSessionLoads(key: String) {
+        finishRefreshes.remove(key)?.cancel()
+        val load = sessionLoads.remove(key) ?: return
+        load.job.cancel()
+        if (chat(key).loading) edit(key) { it.copy(loading = false) }
+    }
     private fun chat(key: String) = state().workflow.chats[key] ?: ChatSessionState()
     private fun edit(key: String, block: (ChatSessionState) -> ChatSessionState) = update { it.copy(workflow = it.workflow.copy(chats = it.workflow.chats + (key to block(it.workflow.chats[key] ?: ChatSessionState())))) }
     private fun work(block: (WorkflowState) -> WorkflowState) = update { it.copy(workflow = block(it.workflow)) }
@@ -205,6 +231,9 @@ class WorkflowStore(
         }
         // Terminal events and snapshots must see every buffered delta before reconciliation.
         flushDeltas()
+        if (event is HappyClawSocketEvent.SessionUpdated && event.removed) {
+            cancelSessionLoads(SessionAddress.runtimeJid(event.workspaceJid, event.sessionId))
+        }
         when (event) {
             is HappyClawSocketEvent.ContextUpdated -> edit(event.chatJid) { it.copy(context = event.usage) }
             is HappyClawSocketEvent.SessionUpdated -> update { current ->
@@ -225,7 +254,7 @@ class WorkflowStore(
             is HappyClawSocketEvent.CredentialLogin, is HappyClawSocketEvent.AutomationChanged, is HappyClawSocketEvent.AutomationRunUpdated -> Unit
             HappyClawSocketEvent.Connected -> { update { it.copy(wsConnected = true) }; loadSession() }
             is HappyClawSocketEvent.Disconnected -> update { it.copy(wsConnected = false) }
-            is HappyClawSocketEvent.Resumed -> if (event.gap) loadSession()
+            is HappyClawSocketEvent.Resumed -> if (event.gap) state().activeKey()?.let { refreshHistory(it) }
             is HappyClawSocketEvent.StreamEvent -> { reducer(event.chatJid).apply(event.payload); publish(event.chatJid); lastFlushAt = clockMs() }
             is HappyClawSocketEvent.RunStarted -> start(event.chatJid, event.runId)
             is HappyClawSocketEvent.StreamSnapshot -> { start(event.chatJid, event.runId); reducer(event.chatJid).applySnapshot(event.snapshot); publish(event.chatJid) }
@@ -242,7 +271,7 @@ class WorkflowStore(
                     if (hadStreamState) {
                         reducer(key).reset()
                         publish(key, clearRunId = true)
-                        loadSession(key)
+                        refreshHistory(key)
                     } else if (r != null) {
                         r.reset()
                     }
@@ -269,21 +298,53 @@ class WorkflowStore(
                         deliveryUpdatedAt = t?.deliveryUpdatedAt ?: item?.deliveryUpdatedAt ?: m.deliveryUpdatedAt,
                         deliveryRunId = t?.deliveryRunId ?: m.deliveryRunId)
                 }) }
-                if (event.transition?.deliveryStatus == "released" && chat(event.chatJid).messages.none { it.id == event.transition?.id }) loadSession(event.chatJid)
+                if (event.transition?.deliveryStatus == "released" && chat(event.chatJid).messages.none { it.id == event.transition?.id }) refreshHistory(event.chatJid)
             }
             is HappyClawSocketEvent.AgentReply -> if (event.runId == null || chat(event.chatJid).runId == null || event.runId == chat(event.chatJid).runId) commitReply(event.chatJid, event.text.ifEmpty { reducer(event.chatJid).partialText }, event.runId)
             is HappyClawSocketEvent.RunFinished -> {
                 if (event.runId != null && chat(event.chatJid).runId != null && event.runId != chat(event.chatJid).runId) return
                 val r = reducer(event.chatJid)
                 if (r.partialText.isNotBlank()) commitReply(event.chatJid, r.partialText, event.runId, clearRunId = true) else { r.reset(); publish(event.chatJid, clearRunId = true) }
-                loadSession(event.chatJid)
-                if (!state().isDemo) scope().launch { delay(700); loadSession(event.chatJid) }
+                refreshHistory(event.chatJid, afterRun = true)
             }
             is HappyClawSocketEvent.AgentError -> {
                 val r = reducer(event.chatJid); commitReply(event.chatJid, r.partialText, chat(event.chatJid).runId)
                 edit(event.chatJid) { it.copy(error = event.message, runId = null) }
             }
         }
+    }
+
+    private fun canRefreshHistory(key: String, beforeBootstrap: Boolean): Boolean {
+        val current = state()
+        if (current.isDemo || current.offline) return false
+        val (ws, sid) = SessionAddress.split(key)
+        if (sid == null) return false
+        // An empty list after a workspace was removed is different from an early socket event.
+        return current.data.sessionsByWorkspace[ws]?.any { it.id == sid }
+            ?: (beforeBootstrap && current.data.workspaces.isEmpty())
+    }
+
+    private fun refreshHistory(key: String, afterRun: Boolean = false) {
+        val beforeBootstrap = state().data.sessionsByWorkspace.isEmpty()
+        val api = service() ?: return
+        fun requestLatest() {
+            val load = sessionLoads[key]
+            if (load != null) load.pendingLatest = true else loadSession(key)
+        }
+        if (!canRefreshHistory(key, beforeBootstrap)) return
+        if (afterRun) {
+            // The server may persist the reply shortly after RunFinished. Keep one delayed check.
+            val identity = state().identity
+            val requestGeneration = generation
+            finishRefreshes.remove(key)?.cancel()
+            finishRefreshes[key] = scope().launch {
+                delay(700)
+                finishRefreshes.remove(key)
+                if (generation == requestGeneration && state().identity == identity && service() === api &&
+                    canRefreshHistory(key, beforeBootstrap)) requestLatest()
+            }
+        }
+        requestLatest()
     }
 
     fun loadSession(key: String? = state().activeKey(), older: Boolean = false): Job? {
@@ -294,18 +355,26 @@ class WorkflowStore(
         val (ws, sid) = SessionAddress.split(key); sid ?: return null
         val identity = state().identity
         val requestGeneration = generation
+        val beforeBootstrap = state().data.sessionsByWorkspace.isEmpty()
         return scope().launch(start = CoroutineStart.UNDISPATCHED) {
-            edit(key) { it.copy(loading = true, error = null) }
-            try {
+            ensureActive()
+            val load = SessionLoad(coroutineContext.job)
+            sessionLoads[key] = load
+            suspend fun loadPage(older: Boolean, historyOnly: Boolean) {
                 val before = if (older) chat(key).messages.firstOrNull()?.timestamp else null
                 val beforeSequence = if (older) chat(key).messages.mapNotNull { it.ingestSequence }.minOrNull() else null
                 val hydration = if (older) null else guarded { api.hydrate(ws, sid) }
                 val page = hydration?.let { HappyClawApiClient.MessagesPage(it.messages, it.hasMore) } ?: guarded { api.messages(ws, sid, before, beforeSequence) }
                 edit(key) { c ->
-                    val new = page.messages.map { it.copy(chatJid = key) }.filter { m -> c.messages.none { it.id == m.id } }
-                    c.copy(messages = if (older) (new + c.messages).sortedBy { it.displayTimestamp } else mergeMessageLists(page.messages.map { it.copy(chatJid = key) }, c.messages),
-                        hasMore = if (older) page.hasMore && new.isNotEmpty() else page.hasMore || c.hasMore,
-                        latestPageLoaded = c.latestPageLoaded || !older)
+                    val rows = page.messages.map { it.copy(chatJid = key) }
+                    if (older) {
+                        val new = rows.filter { m -> c.messages.none { it.id == m.id } }
+                        c.copy(messages = (new + c.messages).sortedBy { it.displayTimestamp },
+                            hasMore = page.hasMore && new.isNotEmpty(), olderPageLoaded = true)
+                    } else {
+                        c.copy(messages = mergeMessageLists(rows, c.messages, paginated = c.olderPageLoaded), latestPageLoaded = true,
+                            hasMore = if (c.olderPageLoaded) c.hasMore else page.hasMore || c.hasMore)
+                    }
                 }
                 if (!older) {
                     // Older servers may lack one metadata endpoint; retain the healthy parts.
@@ -319,11 +388,13 @@ class WorkflowStore(
                     if (hydration != null) {
                         handle(HappyClawSocketEvent.FollowUpUpdate(key, hydration.followUps, null))
                         edit(key) { it.copy(context = hydration.contextUsage, model = hydration.modelSelection) }
-                    } else {
+                    } else if (!historyOnly) {
                         part { val queue = guarded { api.followUps(key) }; handle(HappyClawSocketEvent.FollowUpUpdate(key, queue, null)) }
                         part { val context = guarded { api.context(ws, sid) }; edit(key) { it.copy(context = context) } }
                         part { val model = guarded { api.model(ws, sid) }; edit(key) { it.copy(model = model) } }
                     }
+                    // A trailing refresh must not wait a second time for unrelated metadata.
+                    if (historyOnly) return
                     part {
                         // Session root files power @ autocomplete independently of the file browser's active subdirectory;
                         // only mirror into the file browser listing while it is still at the workspace root.
@@ -339,9 +410,37 @@ class WorkflowStore(
                     }
                     part { val skills = guarded { api.skills() }; work { it.copy(skills = skills) } }
                 }
-            } catch (e: CancellationException) { throw e }
-            catch (e: Exception) { e.rethrowIfCancellation(); ensureActive(); if (e is HappyClawApiError.Unauthorized) unauthorized() else edit(key) { it.copy(error = e.message) } }
-            finally { if (state().identity == identity && generation == requestGeneration) edit(key) { it.copy(loading = false) } }
+            }
+            try {
+                edit(key) { it.copy(loading = true, error = null) }
+                var trailing = false
+                while (true) {
+                    try {
+                        loadPage(older = older && !trailing, historyOnly = trailing)
+                    } catch (e: CancellationException) { throw e }
+                    catch (e: Exception) {
+                        e.rethrowIfCancellation()
+                        ensureActive()
+                        if (e is HappyClawApiError.Unauthorized) {
+                            unauthorized()
+                            break
+                        }
+                        if (!load.pendingLatest) edit(key) { it.copy(error = e.message) }
+                    }
+                    if (!load.pendingLatest) break
+                    // Coalesce through the next dispatch, then allow new gaps during that request.
+                    yield()
+                    if (generation != requestGeneration || state().identity != identity || service() !== api ||
+                        !canRefreshHistory(key, beforeBootstrap)) break
+                    load.pendingLatest = false
+                    trailing = true
+                }
+            } finally {
+                if (sessionLoads[key] === load) {
+                    sessionLoads.remove(key)
+                    if (state().identity == identity && generation == requestGeneration) edit(key) { it.copy(loading = false) }
+                }
+            }
         }
     }
     fun draft(text: String) { state().composerKey()?.let { key -> edit(key) { it.copy(draft = text) } } }
@@ -436,8 +535,11 @@ class WorkflowStore(
                 } else {
                     val response = guarded { requireNotNull(service()).send(ws, sid, text, images, c.mode, UUID.randomUUID().toString()) }
                     edit(key) { it.copy(draft = if (override == null && it.draft == c.draft) "" else it.draft, images = if (override == null) it.images.filterNot { a -> a.id in images.map { i -> i.id } } else it.images) }
-                    if (response.cleared == true) { reducer(key).reset(); edit(key) { it.copy(messages = emptyList(), followUps = emptyList()) }; publish(key) }
-                    else {
+                    if (response.cleared == true) {
+                        reducer(key).reset()
+                        edit(key) { it.copy(messages = emptyList(), followUps = emptyList(), hasMore = false, olderPageLoaded = false) }
+                        publish(key)
+                    } else {
                         val pending = response.disposition in setOf("queued", "steered")
                         val msg = ChatMessage(response.messageId ?: UUID.randomUUID().toString(), key, state().currentUser?.id ?: "me", state().currentUser?.displayName ?: text(R.string.demo_self), text, response.timestamp ?: now(key), attachments = images.map { it.asMessageAttachment() }, deliveryStatus = if (pending) "queued" else null,
                             deliveryMode = when (response.disposition) { "queued" -> "queue"; "steered" -> "steer"; else -> null })
