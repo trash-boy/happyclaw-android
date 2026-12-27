@@ -19,7 +19,7 @@ import io.happyclaw.kit.*
 @Retention(AnnotationRetention.BINARY)
 internal annotation class DesignPreviews
 
-enum class PreviewScreen { VaultLoginMethods, VaultLoginPhone, VaultLoginSubmitted, VaultLoginCookie, VaultEntryEdit, VaultEntryEditLegacy, VaultLoginError, VaultAudit, VaultAutoRenew, VaultLoginQr, VaultLoginSms, VaultExpiry, VaultSources, VaultList, VaultDetail, Login, Chat, Sessions, Workspaces, Automations, Platform, Agents, Appearance, Account, ChatEmpty, ChatDraft, ShellChat, ShellWorkspaces, ShellAgents, ShellAutomations, ShellPlatform, Memory, WorkItems, Skills, McpServers, Plugins, Channels, Usage, Monitor, Registry, Inbox, OrganizedSessions, AutomationChat, MessageSources, LongUserMessage }
+enum class PreviewScreen { VaultLoginMethods, VaultLoginPhone, VaultLoginSubmitted, VaultLoginCookie, VaultEntryEdit, VaultEntryEditLegacy, VaultLoginError, VaultAudit, VaultAutoRenew, VaultLoginQr, VaultLoginSms, VaultExpiry, VaultSources, VaultList, VaultDetail, Login, Chat, Sessions, Workspaces, Automations, Platform, Agents, Appearance, Account, ChatEmpty, ChatDraft, ShellChat, ShellWorkspaces, ShellAgents, ShellAutomations, ShellPlatform, Memory, WorkItems, Skills, McpServers, Plugins, Channels, Usage, UsagePopulated, Monitor, MonitorPopulated, Registry, Inbox, OrganizedSessions, AutomationChat, MessageSources, LongUserMessage }
 
 /** Uses the production screen composables with offline ported fixtures, never a network service. */
 @Composable
@@ -77,7 +77,8 @@ internal fun DesignPreview(screen: PreviewScreen, dark: Boolean? = null, preview
                     PreviewScreen.VaultSources -> Column(Modifier.fillMaxSize().padding(16.dp)) { VaultSources(HappyClawFixtures.credentialApps.first().sources, false, {}) }
                     PreviewScreen.VaultList -> VaultContent(VaultState(apps = HappyClawFixtures.credentialApps))
                     PreviewScreen.VaultDetail -> VaultContent(VaultState(apps = HappyClawFixtures.credentialApps, selected = HappyClawFixtures.credentialApps.first()))
-                    PreviewScreen.Memory, PreviewScreen.WorkItems, PreviewScreen.Skills, PreviewScreen.McpServers, PreviewScreen.Plugins, PreviewScreen.Channels, PreviewScreen.Usage, PreviewScreen.Monitor, PreviewScreen.Registry, PreviewScreen.Inbox -> {
+                    PreviewScreen.Memory, PreviewScreen.WorkItems, PreviewScreen.Skills, PreviewScreen.McpServers, PreviewScreen.Plugins, PreviewScreen.Channels,
+                    PreviewScreen.Usage, PreviewScreen.UsagePopulated, PreviewScreen.Monitor, PreviewScreen.MonitorPopulated, PreviewScreen.Registry, PreviewScreen.Inbox -> {
                         val destination = when (screen) {
                             PreviewScreen.Memory -> PlatformDestination.memory
                             PreviewScreen.WorkItems -> PlatformDestination.workItems
@@ -85,12 +86,19 @@ internal fun DesignPreview(screen: PreviewScreen, dark: Boolean? = null, preview
                             PreviewScreen.McpServers -> PlatformDestination.mcpServers
                             PreviewScreen.Plugins -> PlatformDestination.plugins
                             PreviewScreen.Channels -> PlatformDestination.channels
-                            PreviewScreen.Usage -> PlatformDestination.usage
-                            PreviewScreen.Monitor -> PlatformDestination.monitor
+                            PreviewScreen.Usage, PreviewScreen.UsagePopulated -> PlatformDestination.usage
+                            PreviewScreen.Monitor, PreviewScreen.MonitorPopulated -> PlatformDestination.monitor
                             PreviewScreen.Registry -> PlatformDestination.webParityRegistry
                             else -> null
                         }
-                        PlatformPage(destination, screen == PreviewScreen.Inbox, state, platformStore, {}) { _, _ -> }
+                        val pageState = when (screen) {
+                            PreviewScreen.UsagePopulated -> state.copy(platform = state.platform.copy(
+                                usage = HappyClawFixtures.usageSummary, billing = HappyClawFixtures.billingBalance))
+                            PreviewScreen.MonitorPopulated -> state.copy(wsConnected = true,
+                                platform = state.platform.copy(monitor = HappyClawFixtures.monitorStatus))
+                            else -> state
+                        }
+                        PlatformPage(destination, screen == PreviewScreen.Inbox, pageState, platformStore, {}) { _, _ -> }
                     }
                     PreviewScreen.Agents -> Column(Modifier.padding(16.dp)) { AgentsScreen(state) }
                     PreviewScreen.Appearance -> AppearanceScreen(preferences, {}, {})

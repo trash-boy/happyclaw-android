@@ -3,6 +3,7 @@ package io.happyclaw.android
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.GridItemSpan
+import androidx.compose.foundation.lazy.grid.LazyGridScope
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.material.icons.Icons
@@ -22,7 +23,9 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import io.happyclaw.domain.*
 import io.happyclaw.kit.*
@@ -163,13 +166,12 @@ internal fun PlatformPage(destination: PlatformDestination?, inbox: Boolean, sta
             PlatformDestination.mcpServers -> state.platform.mcp.isEmpty()
             PlatformDestination.plugins -> state.platform.plugins.isEmpty()
             PlatformDestination.channels -> state.platform.channels.isEmpty()
-            PlatformDestination.usage -> state.platform.usage == null && state.platform.billing == null
             PlatformDestination.monitor -> state.platform.monitor == null
             else -> false
         }
         if (empty && cap?.name in state.platform.busy) LoadingSkeleton()
         when (destination) {
-            PlatformDestination.usage -> UsagePage(state)
+            PlatformDestination.usage -> UsagePage(state) { store.load(PlatformDestination.usage, true) }
             PlatformDestination.monitor -> MonitorPage(state)
             PlatformDestination.webParityRegistry -> ParityPage()
             else -> {
@@ -333,30 +335,114 @@ private fun WorkDetail(original: WorkItem, state: AppState, store: PlatformStore
     action?.let { approve -> ConfirmAction(if (approve) R.string.platform_work_approve_confirm else R.string.platform_work_stop_confirm, if (approve) R.string.platform_work_approve_message else R.string.platform_work_stop_message, { action = null }) { store.workItem(item, approve); action = null } }
 }
 
+internal fun platformMetricColumns(availableWidthDp: Float) = if (availableWidthDp >= 720f) 2 else 1
+
 @Composable
-private fun UsagePage(state: AppState) {
-    LazyColumn(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-        item { DomainMessages(state, "billing") }
-        if (ServerCapability.billing in state.workflow.unsupported) item { Text(stringResource(R.string.server_unsupported)) }
-        state.platform.billing?.let { billing -> item {
-            Text(stringResource(R.string.platform_billing), style = MaterialTheme.typography.titleLarge)
-            Text(stringResource(R.string.platform_plan, billing.planName.ifEmpty { stringResource(R.string.platform_no_plan) }))
-            Text(stringResource(R.string.platform_balance, billing.balanceDisplay))
-            LinearProgressIndicator(progress = { billing.quotaUsedRatio.toFloat().coerceIn(0f, 1f) }, modifier = Modifier.fillMaxWidth())
-            Text(stringResource(R.string.platform_quota, (billing.quotaUsedRatio * 100).toInt()))
-            Text(stringResource(if (billing.autoRenew) R.string.platform_auto_renew else R.string.platform_no_plan))
-        } }
-        state.platform.usage?.let { usage ->
-            item { Text(stringResource(R.string.platform_token_total, usage.totalTokens)); Text(stringResource(R.string.platform_requests, usage.totalRequests)); usage.cacheHitRate?.let { Text(stringResource(R.string.platform_cache, (it * 100).toInt())) }; usage.estimatedCostUSD?.let { Text(stringResource(R.string.platform_cost, it)) } }
-            item { Text(stringResource(R.string.platform_model_usage), style = MaterialTheme.typography.titleLarge) }
-            items(usage.byModel, key = { it.id }) { model -> Column {
-                Text(model.model, style = MaterialTheme.typography.titleMedium)
-                LinearProgressIndicator(progress = { (model.totalTokens.toFloat() / (usage.byModel.maxOfOrNull { it.totalTokens } ?: 1).coerceAtLeast(1)).coerceIn(0f, 1f) }, modifier = Modifier.fillMaxWidth())
-                Text(stringResource(R.string.platform_model_tokens, model.inputTokens, model.outputTokens)); model.costUSD?.let { Text(stringResource(R.string.platform_cost, it)) }
-            } }
-        } ?: item { Text(stringResource(R.string.platform_empty)) }
+private fun MetricGrid(content: LazyGridScope.() -> Unit) {
+    BoxWithConstraints(Modifier.fillMaxSize()) {
+        LazyVerticalGrid(
+            columns = GridCells.Fixed(platformMetricColumns(maxWidth.value)),
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+            content = content,
+        )
     }
 }
+
+@Composable
+private fun MetricCard(title: String, content: @Composable ColumnScope.() -> Unit) {
+    PaperCard(Modifier.fillMaxWidth()) {
+        Text(title, style = MaterialTheme.typography.titleMedium)
+        content()
+    }
+}
+
+@Composable
+private fun MetricRow(label: Int, value: String) {
+    Row(Modifier.fillMaxWidth().semantics(mergeDescendants = true) {}, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+        Text(stringResource(label), style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        Text(value.ifBlank { stringResource(R.string.not_set) }, Modifier.weight(1f),
+            style = MaterialTheme.typography.titleSmall, textAlign = TextAlign.End)
+    }
+}
+
+// Billing and usage load independently. Keep any available card visible during a refresh.
+internal val PlatformState.loadingUsage: Boolean
+    get() = usage == null && (ServerCapability.usage.name in busy || (billing == null && ServerCapability.billing.name in busy))
+
+@Composable
+private fun UsagePage(state: AppState, refresh: () -> Unit) {
+    val platform = state.platform
+    val usage = platform.usage
+    MetricGrid {
+        if ("billing" in platform.errors || ServerCapability.billing in state.workflow.unsupported) {
+            item(span = { GridItemSpan(maxLineSpan) }) {
+                Column {
+                    DomainMessages(state, "billing")
+                    if (ServerCapability.billing in state.workflow.unsupported) Text(stringResource(R.string.server_unsupported))
+                }
+            }
+        }
+        platform.billing?.let { billing ->
+            item {
+                MetricCard(stringResource(R.string.platform_billing)) {
+                    MetricRow(R.string.platform_plan, billing.planName.ifBlank { stringResource(R.string.platform_no_plan) })
+                    MetricRow(R.string.platform_balance, billing.balanceDisplay)
+                    MetricRow(R.string.platform_billing_method, stringResource(if (billing.autoRenew) R.string.platform_auto_renew else R.string.platform_no_plan))
+                    val ratio = billing.quotaUsedRatio
+                    if (ratio.isFinite()) {
+                        MetricRow(R.string.platform_quota, stringResource(R.string.platform_percentage, (ratio * 100).toInt()))
+                        LinearProgressIndicator(progress = { ratio.toFloat().coerceIn(0f, 1f) }, modifier = Modifier.fillMaxWidth())
+                    }
+                }
+            }
+        }
+        item(span = { GridItemSpan(if (platform.billing == null) maxLineSpan else 1) }) {
+            when {
+                platform.loadingUsage -> LoadingSkeleton()
+                usage == null -> EmptyState(
+                    Icons.Rounded.BarChart, stringResource(R.string.platform_usage_empty),
+                    stringResource(R.string.platform_refresh), refresh,
+                )
+                else -> MetricCard(stringResource(R.string.platform_usage_overview)) {
+                    MetricRow(R.string.platform_token_total, usage.totalTokens.toString())
+                    MetricRow(R.string.platform_requests, stringResource(R.string.platform_request_count, usage.totalRequests))
+                    usage.cacheHitRate?.takeIf { it.isFinite() }?.let {
+                        MetricRow(R.string.platform_cache, stringResource(R.string.platform_percentage, (it * 100).toInt()))
+                    }
+                    usage.estimatedCostUSD?.takeIf { it.isFinite() }?.let {
+                        MetricRow(R.string.platform_cost, stringResource(R.string.platform_usd, it))
+                    }
+                }
+            }
+        }
+        val models = usage?.byModel.orEmpty()
+        if (models.isNotEmpty()) {
+            val maxTokens = models.maxOf { it.totalTokens }.coerceAtLeast(1)
+            item(span = { GridItemSpan(maxLineSpan) }) {
+                Text(stringResource(R.string.platform_model_usage), style = MaterialTheme.typography.titleLarge)
+            }
+            items(models, key = { it.id }) { model ->
+                MetricCard(model.model) {
+                    LinearProgressIndicator(
+                        progress = { (model.totalTokens.toFloat() / maxTokens).coerceIn(0f, 1f) },
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    Text(stringResource(R.string.platform_model_tokens, model.inputTokens, model.outputTokens), style = MaterialTheme.typography.bodyMedium)
+                    model.costUSD?.takeIf { it.isFinite() }?.let {
+                        MetricRow(R.string.platform_cost, stringResource(R.string.platform_usd, it))
+                    }
+                }
+            }
+        }
+    }
+}
+
+internal fun HCDiagnosticEvent.logMetadata(): String = listOfNotNull(
+    timestamp.toString(),
+    statusCode?.toString(),
+    durationMs?.let { "$it ms" },
+).joinToString(" · ")
 
 @Composable
 private fun MonitorPage(state: AppState) {
@@ -368,24 +454,43 @@ private fun MonitorPage(state: AppState) {
     var clear by rememberSaveable { mutableStateOf(false) }
     val clipboard = LocalClipboardManager.current
     LaunchedEffect(state.platform.monitor, state.platform.busy, state.wsConnected, demoCleared) { events = if (state.isDemo) if (demoCleared) emptyList() else listOf(HCDiagnosticEvent(timestamp = demoTimestamp, category = HCDiagnosticEvent.Category.network, level = HCDiagnosticEvent.Level.info, title = demoTitle)) else HCDiagnosticsLog.shared.snapshot(60) }
-    LazyColumn(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-        item {
-            state.platform.serverVersion?.display?.takeIf { it.isNotBlank() }?.let { Text(stringResource(R.string.server_version) + "：" + it) }
-            state.platform.monitor?.let { monitor ->
-                Text(stringResource(if (monitor.healthy) R.string.platform_healthy else R.string.platform_unhealthy), style = MaterialTheme.typography.titleLarge)
-                Text(stringResource(R.string.platform_version, monitor.version, monitor.uptimeDisplay))
-                Text(stringResource(R.string.platform_active_sessions, monitor.activeSessions)); Text(stringResource(R.string.platform_containers, monitor.activeContainers))
+    MetricGrid {
+        state.platform.monitor?.let { monitor ->
+            item {
+                MetricCard(stringResource(if (monitor.healthy) R.string.platform_healthy else R.string.platform_unhealthy)) {
+                    MetricRow(R.string.version, monitor.version)
+                    MetricRow(R.string.platform_uptime, monitor.uptimeDisplay)
+                    MetricRow(R.string.platform_active_sessions, monitor.activeSessions.toString())
+                    MetricRow(R.string.platform_containers, monitor.activeContainers.toString())
+                }
             }
-            Text(state.serverURL.ifEmpty { stringResource(R.string.not_set) })
-            Text(stringResource(if (state.isDemo) R.string.demo_mode else R.string.real_server))
-            Text(stringResource(if (state.wsConnected) R.string.connected else R.string.reconnecting))
-            Text(stringResource(if (state.offline) R.string.offline_retry else R.string.connected))
         }
-        item { Text(stringResource(R.string.platform_diagnostics), style = MaterialTheme.typography.titleLarge)
-            Row { TextButton(onClick = { clipboard.setText(AnnotatedString(if (state.isDemo) events.joinToString("\n") { it.title } else HCDiagnosticsLog.shared.formattedReport())) }, enabled = events.isNotEmpty()) { Text(stringResource(R.string.platform_copy)) }; TextButton(onClick = { clear = true }, enabled = events.isNotEmpty()) { Text(stringResource(R.string.platform_clear)) } }
+        item(span = { GridItemSpan(if (state.platform.monitor == null) maxLineSpan else 1) }) {
+            MetricCard(stringResource(R.string.platform_connection_diagnostics)) {
+                MetricRow(R.string.server_url, state.serverURL)
+                state.platform.serverVersion?.display?.takeIf { it.isNotBlank() }?.let { MetricRow(R.string.server_version, it) }
+                MetricRow(R.string.connection_mode, stringResource(if (state.isDemo) R.string.demo_mode else R.string.real_server))
+                MetricRow(R.string.websocket, stringResource(if (state.wsConnected) R.string.connected else R.string.reconnecting))
+                MetricRow(R.string.platform_network, stringResource(if (state.offline) R.string.offline_retry else R.string.connected))
+            }
         }
-        if (events.isEmpty()) item { Text(stringResource(R.string.platform_diagnostics_empty)) }
-        items(events, key = { it.id.toString() }) { event -> InfoCard(event.title, listOfNotNull(event.detail, stringResource(R.string.platform_log_meta, event.timestamp.toString(), event.statusCode?.toString().orEmpty(), event.durationMs?.toString().orEmpty())).joinToString("\n")) }
+        item(span = { GridItemSpan(maxLineSpan) }) {
+            Column {
+                Text(stringResource(R.string.platform_diagnostics), style = MaterialTheme.typography.titleLarge)
+                Row {
+                    TextButton(onClick = {
+                        val report = if (state.isDemo) events.joinToString("\n") { it.title } else HCDiagnosticsLog.shared.formattedReport()
+                        clipboard.setText(AnnotatedString(report))
+                    }, enabled = events.isNotEmpty()) { Text(stringResource(R.string.platform_copy)) }
+                    TextButton(onClick = { clear = true }, enabled = events.isNotEmpty()) { Text(stringResource(R.string.platform_clear)) }
+                }
+                if (events.isEmpty()) Text(stringResource(R.string.platform_diagnostics_empty))
+            }
+        }
+        items(events, key = { it.id.toString() }, span = { GridItemSpan(maxLineSpan) }) { event ->
+            val detail = event.detail?.takeIf { it.isNotBlank() }
+            InfoCard(event.title, listOfNotNull(detail, event.logMetadata()).joinToString("\n"))
+        }
     }
     if (clear) ConfirmAction(R.string.platform_log_clear, R.string.platform_log_clear_message, { clear = false }) { if (state.isDemo) demoCleared = true else HCDiagnosticsLog.shared.clear(); events = emptyList(); clear = false }
 }
