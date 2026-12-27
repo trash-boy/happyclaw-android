@@ -55,6 +55,19 @@ class HappyClawWebSocketTest {
     }
 
     @Test
+    fun newMessagePreservesOptionalClientMessageId() {
+        for (field in listOf("", ",\"client_message_id\":null", ",\"client_message_id\":\"retry-id\"")) {
+            val message = """{"id":"server-id","chat_jid":"web:w#agent:s","sender":"u","sender_name":"User","timestamp":"now"$field}"""
+            val event = parse("""{"type":"new_message","message":$message}""") as HappyClawSocketEvent.NewMessage
+            val expected = if ("retry-id" in field) "retry-id" else null
+            assertEquals(expected, event.message.clientMessageId)
+            val encoded = HappyClawJson.encodeToString(ChatMessage.serializer(), event.message)
+            assertEquals(event.message, HappyClawJson.decodeFromString(ChatMessage.serializer(), encoded))
+            if (expected != null) assertTrue(encoded.contains("\"client_message_id\":\"retry-id\""))
+        }
+    }
+
+    @Test
     fun newMessageRuntimeJidResolution() {
         val message =
             """{"id":"m","chat_jid":"web:w1","sender":"u","sender_name":"Alice","content":"hello","timestamp":"2026-12-05T08:00:00Z","is_from_me":false}"""

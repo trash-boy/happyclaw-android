@@ -3,9 +3,16 @@ package io.happyclaw.android
 import io.happyclaw.domain.*
 import io.happyclaw.kit.*
 import java.io.IOException
+import java.net.SocketTimeoutException
+import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.test.*
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import okhttp3.mockwebserver.MockResponse
+import okhttp3.mockwebserver.MockWebServer
+import okhttp3.mockwebserver.RecordedRequest
 import org.junit.After
 import org.junit.Assert.*
 import org.junit.Test
@@ -24,7 +31,13 @@ class WorkflowStoreTest {
     private fun TestScope.store(): AppStore = AppStore(credentials, MemoryAppearance(), { _, _ -> api }, snapshots,
         socketFactory = { object : AppSocket { override val events = this@WorkflowStoreTest.events; override fun close() {} } },
         scope = CoroutineScope(SupervisorJob() + StandardTestDispatcher(testScheduler)), autoRestore = false,
-        networkMonitor = object : NetworkMonitor { override val available = network }, streamClock = { testScheduler.currentTime }, text = { if (it == R.string.demo_reply_request) "%s" else "Demo" },
+        networkMonitor = object : NetworkMonitor { override val available = network }, streamClock = { testScheduler.currentTime },
+        text = { when (it) {
+            R.string.demo_reply_request -> "%s"
+            R.string.send_unconfirmed -> "unconfirmed"
+            R.string.request_failed -> "failed"
+            else -> "Demo"
+        } },
     ).also { stores += it }
     private suspend fun TestScope.live(): AppStore { val s = store(); s.signIn("https://claw.example", "alice", "pw"); advanceUntilIdle(); return s }
     private fun AppStore.chat(k: String = key) = state.value.workflow.chats[k] ?: ChatSessionState()
@@ -558,13 +571,378 @@ class WorkflowStoreTest {
         s.workflows.draft("不要丢失"); s.workflows.addImage(image); api.sendError = IOException("offline")
         s.workflows.send(); advanceUntilIdle(); assertEquals("不要丢失", s.chat().draft); assertEquals(listOf(image), s.chat().images); assertFalse(s.chat().sending)
         api.sendError = null; s.workflows.send(); advanceUntilIdle(); assertEquals("", s.chat().draft); assertTrue(s.chat().images.isEmpty()); assertEquals("不要丢失", s.chat().messages.single().content)
+        assertEquals(2, api.clientIds.size)
+        assertEquals(api.clientIds.first(), api.clientIds.last())
     }
+
+    @Test fun lostStoredResponseAndAutomaticRetryThenManualRetryUseOneWireId() = runTest {
+        val s = live()
+        val stored = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+        val bodies = java.util.concurrent.CopyOnWriteArrayList<String>()
+        val responses = AtomicInteger()
+        MockWebServer().use { server ->
+            server.dispatcher = object : okhttp3.mockwebserver.Dispatcher() {
+                override fun dispatch(request: RecordedRequest): MockResponse {
+                    val body = request.body.readUtf8()
+                    bodies += body
+                    val id = HappyClawJson.parseToJsonElement(body).jsonObject.getValue("clientMessageId").jsonPrimitive.content
+                    val duplicate = !stored.add(id)
+                    return MockResponse().setBody("""{"success":true,"messageId":"stored","disposition":"started","deduplicated":$duplicate}""")
+                }
+            }
+            server.start()
+            val http = HappyClawApiClient.defaultClient.newBuilder().addInterceptor { chain ->
+                val response = chain.proceed(chain.request()) // Lose the response only after storage.
+                if (responses.incrementAndGet() <= 2) {
+                    response.close()
+                    throw SocketTimeoutException("response lost")
+                }
+                response
+            }.build()
+            HappyClawApiClient(server.url("/").toString(), "test", http).use { client ->
+                api.sendService = ApiWorkflowService(client)
+                s.workflows.draft("  执行一次  ")
+                s.workflows.addImage(OutgoingImageAttachment(data = "YWJj"))
+                s.workflows.mode(FollowUpMode.steer)
+                s.workflows.send()!!.join()
+                assertEquals(2, server.requestCount)
+                assertEquals("  执行一次  ", s.chat().draft)
+                assertEquals(FollowUpMode.steer, s.chat().mode)
+                assertFalse(s.chat().sending)
+                assertTrue(s.chat().messages.isEmpty())
+                s.event(HappyClawSocketEvent.Connected)
+                advanceUntilIdle()
+                assertEquals(2, server.requestCount)
+                s.workflows.send()!!.join()
+                advanceUntilIdle()
+                assertEquals(3, server.requestCount)
+                assertEquals(3, bodies.size)
+                assertEquals(1, bodies.distinct().size)
+                assertTrue(stored.single().isNotBlank())
+                assertEquals(listOf(stored.single(), stored.single()), api.clientIds)
+                assertEquals("stored", s.chat().messages.single().id)
+                assertEquals("执行一次", s.chat().messages.single().content)
+                assertEquals("", s.chat().draft)
+                assertTrue(s.chat().images.isEmpty())
+                assertEquals(FollowUpMode.queue, s.chat().mode)
+                assertFalse(s.chat().streaming)
+            }
+        }
+    }
+    @Test fun unknownOutcomesKeepIdButRejectionAndIntentionalRepeatsGetNewIds() = runTest {
+        val s = live()
+        s.workflows.draft("repeat")
+        for (error in listOf(IOException("reset"), HappyClawApiError.DecodingError("broken"),
+            HappyClawApiError.ServerError(408, "timeout"), HappyClawApiError.ServerError(429, "busy"),
+            HappyClawApiError.ServerError(500, "possibly stored"), HappyClawApiError.ServerError(504, "gateway"))) {
+            api.sendError = error
+            s.workflows.send()!!.join()
+            assertEquals("repeat", s.chat().draft)
+            assertNotNull(s.chat().error)
+            assertEquals("unconfirmed", s.chat().error)
+        }
+        api.sendError = null
+        api.sendResponse = MessageCreateResponse(messageId = " ")
+        s.workflows.send()!!.join()
+        assertTrue(s.chat().messages.isEmpty())
+        assertEquals("repeat", s.chat().draft)
+        assertEquals("unconfirmed", s.chat().error)
+        api.sendResponse = MessageCreateResponse(success = false, messageId = "ignored")
+        s.workflows.send()!!.join()
+        assertEquals("failed", s.chat().error)
+        assertEquals(1, api.clientIds.distinct().size)
+        assertTrue(s.chat().messages.isEmpty())
+        assertEquals("repeat", s.chat().draft)
+        val rejected = api.clientIds.last()
+        api.sendError = HappyClawApiError.ServerError(422, "invalid")
+        s.workflows.send()!!.join()
+        assertNotEquals(rejected, api.clientIds.last())
+        assertEquals("invalid", s.chat().error)
+        val invalid = api.clientIds.last()
+        api.sendError = null
+        for (id in listOf("first", "repeat")) {
+            s.workflows.draft("repeat")
+            api.sendResponse = MessageCreateResponse(messageId = id)
+            s.workflows.send()!!.join()
+            assertEquals("", s.chat().draft)
+            assertNull(s.chat().error)
+        }
+        assertEquals(3, (api.clientIds.takeLast(2) + invalid).distinct().size)
+        assertEquals(setOf("first", "repeat"), s.chat().messages.map { it.id }.toSet())
+    }
+
+    @Test fun changesAndRevertsInvalidateRetriesButNoOpEditsDoNot() = runTest {
+        val s = live()
+        val image = OutgoingImageAttachment(data = "AA==")
+        api.sendError = IOException("lost")
+        suspend fun attempt(): String {
+            s.workflows.send()!!.join()
+            return api.clientIds.last()
+        }
+        assertNull(s.workflows.send())
+        s.workflows.draft("one")
+        val initial = attempt()
+        s.workflows.draft("one")
+        s.workflows.mode(FollowUpMode.queue)
+        s.workflows.removeImage("missing")
+        assertEquals(initial, attempt())
+        s.workflows.draft("two")
+        val edited = attempt()
+        s.workflows.addImage(image)
+        val added = attempt()
+        s.workflows.removeImage(image.id)
+        val removed = attempt()
+        s.workflows.mode(FollowUpMode.steer)
+        val steered = attempt()
+        assertEquals(FollowUpMode.steer, s.chat().mode)
+        assertEquals(steered, attempt())
+        s.workflows.mode(FollowUpMode.queue)
+        val queued = attempt()
+        s.workflows.draft("temporary"); s.workflows.draft("two")
+        val reverted = attempt()
+        s.workflows.addImage(image); s.workflows.removeImage(image.id)
+        val revertedImage = attempt()
+        s.workflows.mode(FollowUpMode.steer); s.workflows.mode(FollowUpMode.queue)
+        val revertedMode = attempt()
+        assertTrue(s.workflows.appendDictation(key, s.workflows.generation, "voice"))
+        val dictated = attempt()
+        assertEquals(10, setOf(initial, edited, added, removed, steered, queued, reverted, revertedImage, revertedMode, dictated).size)
+    }
+
+    @Test fun imageOnlyRetryAndStepActionAreIndependent() = runTest {
+        val s = live()
+        val image = OutgoingImageAttachment(data = "YWJj")
+        s.workflows.addImage(image)
+        s.workflows.mode(FollowUpMode.steer)
+        api.sendError = SocketTimeoutException()
+        s.workflows.send()!!.join()
+        s.workflows.send("step")!!.join()
+        val (draftId, stepId) = api.clientIds
+        assertNotEquals(draftId, stepId)
+        api.sendError = null
+        api.sendResponse = MessageCreateResponse(messageId = "step")
+        s.workflows.send("step")!!.join()
+        assertEquals(stepId, api.clientIds.last())
+        assertEquals(listOf(image), s.chat().images)
+        api.sendResponse = MessageCreateResponse(messageId = "image")
+        s.workflows.send()!!.join()
+        assertEquals(draftId, api.clientIds.last())
+        assertTrue(s.chat().images.isEmpty())
+        assertEquals(2, s.chat().messages.size)
+    }
+
     @Test fun imageOnlySendAndSendingWhileStreamingUseSteerOnce() = runTest {
         val s = live(); s.event(HappyClawSocketEvent.RunStarted(key, "r1"))
         s.workflows.addImage(OutgoingImageAttachment(data = "YWJj")); s.workflows.mode(FollowUpMode.steer)
         s.workflows.send(); advanceUntilIdle()
         assertEquals(FollowUpMode.steer, api.sentMode); assertEquals("", api.sentText); assertEquals(1, api.sentImages.size); assertEquals(FollowUpMode.queue, s.chat().mode)
     }
+    @Test fun onlyMatchingHumanEchoAcknowledgesTimeoutAndRepeatedEchoDoesNotClearNewDraft() = runTest {
+        val s = live()
+        s.workflows.draft("same")
+        s.workflows.addImage(OutgoingImageAttachment(data = "AA=="))
+        s.workflows.mode(FollowUpMode.steer)
+        api.sendError = IOException("lost")
+        s.workflows.send()!!.join()
+        val id = api.clientIds.single()
+        val confirmed = msg("stored", 1, "same").copy(clientMessageId = id)
+        s.event(HappyClawSocketEvent.NewMessage("$ws#agent:s2", confirmed.copy(chatJid = "$ws#agent:s2")))
+        for (unrelated in listOf(confirmed.copy(id = "other", clientMessageId = "other"),
+            confirmed.copy(id = "missing", clientMessageId = null), confirmed.copy(id = "other-user", sender = "other"),
+            confirmed.copy(id = "assistant", isFromMe = true))) {
+            s.event(HappyClawSocketEvent.NewMessage(key, unrelated))
+        }
+        assertEquals("same", s.chat().draft)
+        assertEquals(1, s.chat().images.size)
+        s.workflows.send()!!.join()
+        assertEquals(id, api.clientIds.last())
+        s.event(HappyClawSocketEvent.NewMessage(key, confirmed))
+        assertEquals("", s.chat().draft)
+        assertTrue(s.chat().images.isEmpty())
+        assertNull(s.chat().error)
+        assertEquals(FollowUpMode.queue, s.chat().mode)
+        s.workflows.draft("same")
+        s.event(HappyClawSocketEvent.NewMessage(key, confirmed))
+        assertEquals("same", s.chat().draft)
+        assertEquals(1, s.chat().messages.count { it.id == "stored" })
+        s.workflows.send()!!.join()
+        assertNotEquals(id, api.clientIds.last())
+    }
+
+    @Test fun responseThenEchoAndHistoryMatchOnlySameSenderAndClientId() = runTest {
+        val s = live()
+        s.workflows.draft("same"); s.workflows.send()!!.join()
+        val clientId = api.clientIds.single()
+        val echo = msg("echo", 1, "same").copy(clientMessageId = clientId)
+        s.event(HappyClawSocketEvent.NewMessage(key, echo))
+        assertEquals("echo", s.chat().messages.single().id)
+        val history = echo.copy(id = "history", timestamp = msg("time", 2).timestamp)
+        val row = mergeMessageLists(listOf(history), s.chat().messages).single()
+        assertEquals("history", row.id)
+        assertEquals(clientId, mergeMessage(row.copy(clientMessageId = null), row).clientMessageId)
+        for (different in listOf(echo.copy(sender = "other"), echo.copy(chatJid = "$ws#agent:s2"),
+            echo.copy(clientMessageId = null), echo.copy(clientMessageId = ""), echo.copy(clientMessageId = "another"))) {
+            assertEquals(2, mergeMessageLists(listOf(history), listOf(different)).size)
+        }
+    }
+
+    @Test fun echoDuringSendBeatsLateTimeoutAndCannotConsumeNextDraft() = runTest {
+        val s = live()
+        val gate = CompletableDeferred<Unit>()
+        api.beforeSend = { gate.await() }
+        api.sendError = SocketTimeoutException("lost")
+        s.workflows.draft("same")
+        val sending = s.workflows.send()!!
+        assertNull(s.workflows.send())
+        val id = api.clientIds.single()
+        val echo = msg("stored", 1, "same").copy(clientMessageId = id)
+        s.event(HappyClawSocketEvent.NewMessage(key, echo))
+        assertEquals("", s.chat().draft)
+        s.workflows.draft("same")
+        gate.complete(Unit); sending.join()
+        assertFalse(s.chat().sending)
+        assertNull(s.chat().error)
+        assertEquals("same", s.chat().draft)
+        assertEquals(echo, s.chat().messages.single())
+        s.workflows.send()!!.join()
+        assertNotEquals(id, api.clientIds.last())
+    }
+
+    @Test fun cancellationKeepsRetryIdAndHistoryConfirmsWithoutASecondBubble() = runTest {
+        val s = live()
+        s.workflows.draft("cancelled")
+        api.beforeSend = { awaitCancellation() }
+        val sending = s.workflows.send()!!
+        assertNull(s.workflows.send("step"))
+        sending.cancelAndJoin()
+        assertFalse(s.chat().sending)
+        assertNull(s.chat().error)
+        val id = api.clientIds.single()
+        val gate = CompletableDeferred<Unit>()
+        api.beforeSend = { gate.await() }
+        val retry = s.workflows.send()!!
+        assertEquals(id, api.clientIds.last())
+        val stored = msg("sent", 1, "cancelled").copy(clientMessageId = id)
+        api.page = HappyClawApiClient.MessagesPage(listOf(stored), false)
+        s.workflows.loadSession()!!.join()
+        assertEquals("", s.chat().draft)
+        s.workflows.draft("new")
+        gate.complete(Unit); retry.join()
+        assertEquals("new", s.chat().draft)
+        assertEquals(stored, s.chat().messages.single())
+    }
+
+    @Test fun lateSuccessAfterEditsDoesNotClearNewComposerOrReviveOldRetry() = runTest {
+        val s = live()
+        val gate = CompletableDeferred<Unit>()
+        api.beforeSend = { gate.await() }
+        s.workflows.draft("old")
+        val sending = s.workflows.send()!!
+        val id = api.clientIds.single()
+        s.workflows.draft("new")
+        val image = OutgoingImageAttachment(data = "AA==")
+        s.workflows.addImage(image)
+        s.workflows.mode(FollowUpMode.steer)
+        s.event(HappyClawSocketEvent.NewMessage(key, msg("sent", 1, "old").copy(clientMessageId = id)))
+        gate.complete(Unit); sending.join()
+        assertEquals("new", s.chat().draft)
+        assertEquals(listOf(image), s.chat().images)
+        assertEquals(FollowUpMode.steer, s.chat().mode)
+        assertEquals("old", s.chat().messages.single().content)
+        s.workflows.send()!!.join()
+        assertNotEquals(id, api.clientIds.last())
+    }
+
+    @Test fun successWithoutServerIdWaitsForEchoAndClearResetsRetry() = runTest {
+        val s = live()
+        s.workflows.draft("hello")
+        api.sendResponse = MessageCreateResponse(success = true)
+        s.workflows.send()!!.join()
+        advanceUntilIdle()
+        assertEquals("", s.chat().draft)
+        assertTrue(s.chat().messages.isEmpty())
+        val echo = msg("server", 1).copy(clientMessageId = api.clientIds.single())
+        s.event(HappyClawSocketEvent.NewMessage(key, echo))
+        assertEquals(echo, s.chat().messages.single())
+        api.sendResponse = MessageCreateResponse(cleared = true)
+        repeat(2) {
+            s.workflows.draft("/clear")
+            s.workflows.send()!!.join()
+            assertTrue(s.chat().messages.isEmpty())
+            assertEquals("", s.chat().draft)
+        }
+        assertEquals(3, api.clientIds.distinct().size)
+    }
+
+    @Test fun sameDraftInTwoSessionsAndAfterLogoutNeverSharesAnId() = runTest {
+        val s = live()
+        api.sendError = IOException("lost")
+        s.workflows.draft("same"); s.workflows.send()!!.join()
+        val first = api.clientIds.single()
+        s.selectSession(ws, "s2"); advanceUntilIdle()
+        s.workflows.draft("same"); s.workflows.send()!!.join()
+        val second = api.clientIds.last()
+        assertNotEquals(first, second)
+        s.selectSession(ws, "s1"); advanceUntilIdle()
+        s.workflows.send()!!.join()
+        assertEquals(first, api.clientIds.last())
+        s.selectSession(ws, "s2"); advanceUntilIdle()
+        s.workflows.send()!!.join()
+        assertEquals(second, api.clientIds.last())
+        s.signOut().join()
+        assertTrue(s.state.value.workflow.chats.isEmpty())
+        s.signIn("https://claw.example", "bob", "pw"); advanceUntilIdle()
+        s.workflows.draft("same"); s.workflows.send()!!.join()
+        assertEquals(3, api.clientIds.distinct().size)
+        s.event(HappyClawSocketEvent.NewMessage(key, msg("late", 1).copy(clientMessageId = first)))
+        assertEquals("same", s.chat().draft)
+        s.workflows.reset()
+        s.workflows.send()!!.join()
+        assertEquals(4, api.clientIds.distinct().size)
+    }
+
+    @Test fun removedSessionAndExpiredLoginDropUnknownSends() = runTest {
+        val s = live()
+        api.sendError = IOException("lost")
+        s.workflows.draft("same"); s.workflows.send()!!.join()
+        s.event(HappyClawSocketEvent.SessionUpdated(ws, "s1", "one", "idle", "conversation", true))
+        s.event(HappyClawSocketEvent.SessionUpdated(ws, "s1", "one", "idle", "conversation", false))
+        s.selectSession(ws, "s1"); advanceUntilIdle()
+        s.workflows.draft("same"); s.workflows.send()!!.join()
+        assertEquals(2, api.clientIds.distinct().size)
+        api.sendError = HappyClawApiError.Unauthorized()
+        s.workflows.send()!!.join(); advanceUntilIdle()
+        assertEquals(ConnectionState.signedOut, s.state.value.connection)
+        assertTrue(s.state.value.workflow.chats.isEmpty())
+        s.signIn("https://claw.example", "alice", "pw"); advanceUntilIdle()
+        api.sendError = null
+        s.workflows.draft("same"); s.workflows.send()!!.join()
+        assertEquals(3, api.clientIds.distinct().size)
+        assertEquals("same", s.chat().messages.single().content)
+    }
+
+    @Test fun resetCancelsRetiredSendAndItsCompletionCannotUnlockNewRequest() = runTest {
+        val s = live()
+        val original = CompletableDeferred<Unit>()
+        api.beforeSend = { withContext(NonCancellable) { original.await() } }
+        s.workflows.draft("same")
+        val old = s.workflows.send()!!
+        s.workflows.reset()
+        assertTrue(old.isCancelled)
+        assertFalse(s.chat().sending)
+        val current = CompletableDeferred<Unit>()
+        api.beforeSend = { current.await() }
+        val fresh = s.workflows.send()!!
+        original.complete(Unit); old.join()
+        assertTrue(s.chat().sending)
+        assertEquals("same", s.chat().draft)
+        assertTrue(s.chat().messages.isEmpty())
+        assertEquals(2, api.clientIds.distinct().size)
+        current.complete(Unit); fresh.join()
+        assertFalse(s.chat().sending)
+        assertEquals("same", s.chat().messages.single().content)
+    }
+
     @Test fun switchingSessionsPreservesDraftAndImagesInEachSession() = runTest {
         val s = live(); s.workflows.draft("first"); s.workflows.addImage(OutgoingImageAttachment(data = "a"))
         s.selectSession(ws, "s2"); s.workflows.draft("second"); advanceUntilIdle()
@@ -898,6 +1276,9 @@ class WorkflowStoreTest {
         var page = HappyClawApiClient.MessagesPage(emptyList(), false); var older = page
         var beforeMessages: suspend () -> Unit = {}; var before: String? = null; var beforeSequence: Long? = null; var messageCalls = 0
         var beforeSend: suspend () -> Unit = {}; var sendError: Exception? = null; var sentMode: FollowUpMode? = null; var sentText: String? = null; var sentSid: String? = null; var sentImages = emptyList<OutgoingImageAttachment>()
+        val clientIds = mutableListOf<String>()
+        var sendService: WorkflowService? = null
+        var sendResponse: MessageCreateResponse? = null
         var sendDisposition = "started"
         var beforeMe: suspend () -> Unit = {}; var contextError: Exception? = null; var sessionError: String? = null
         var workItemsError: Exception? = null
@@ -917,7 +1298,14 @@ class WorkflowStoreTest {
         override suspend fun workspaces() = HappyClawApiClient.WorkspacesWithSessions(workspaceList, if (bundled) workspaceList.associate { it.jid to sessionList } else null)
         override suspend fun sessions(ws: String): List<SessionInfo> { sessionFetches++; fetchedWorkspaces += ws; if (ws == sessionError) throw IOException("session failed"); return sessionList }
         override suspend fun messages(ws: String, sid: String, before: String?, beforeSequence: Long?): HappyClawApiClient.MessagesPage { messageCalls++; this.before = before; this.beforeSequence = beforeSequence; beforeMessages(); return if (before == null) page else older }
-        override suspend fun send(ws: String, sid: String, text: String, images: List<OutgoingImageAttachment>, mode: FollowUpMode, clientId: String): MessageCreateResponse { beforeSend(); sendError?.let { throw it }; sentMode = mode; sentText = text; sentImages = images; sentSid = sid; return MessageCreateResponse(messageId = "sent", disposition = sendDisposition, runId = "r1") }
+        override suspend fun send(ws: String, sid: String, text: String, images: List<OutgoingImageAttachment>, mode: FollowUpMode, clientId: String): MessageCreateResponse {
+            clientIds += clientId
+            beforeSend()
+            sendError?.let { throw it }
+            sentMode = mode; sentText = text; sentImages = images; sentSid = sid
+            return sendService?.send(ws, sid, text, images, mode, clientId) ?: sendResponse
+                ?: MessageCreateResponse(messageId = "sent", disposition = sendDisposition, runId = "r1")
+        }
         override suspend fun followUps(key: String): List<QueuedFollowUp> { queueError?.let { throw it }; return queue }
         override suspend fun followUp(key: String, id: String, action: FollowUpQueueAction, run: String?, content: String?): FollowUpActionResponse { expectedRun = run; followError?.let { throw it }; return followResponse }
         override suspend fun trace(key: String, turn: String): TurnTraceData { traceCalls++; traceError?.let { throw it }; return TurnTraceData(turn, thinking = "thinking") }
