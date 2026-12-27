@@ -5,6 +5,7 @@ import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import android.util.Base64
 import io.happyclaw.kit.*
+import java.security.GeneralSecurityException
 import java.security.KeyStore
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
@@ -13,6 +14,8 @@ import javax.crypto.spec.GCMParameterSpec
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.encodeToString
+
+private const val ALIAS = "io.happyclaw.android.credentials.v1"
 
 /**
  * Credentials are one authenticated AES-GCM record; only ciphertext and the IV leave the Keystore.
@@ -44,6 +47,10 @@ class KeystoreCredentialStore(context: Context) : CredentialStore {
             .generateKey()
     }
 
+    private fun deleteKey() {
+        KeyStore.getInstance("AndroidKeyStore").apply { load(null) }.deleteEntry(ALIAS)
+    }
+
     override suspend fun read(): ServerCredentials? =
         withContext(Dispatchers.IO) {
             synchronized(lock) {
@@ -61,7 +68,7 @@ class KeystoreCredentialStore(context: Context) : CredentialStore {
                     clearRecord = {
                         preferences.edit().remove("record").commit()
                         // An invalidated key must not poison the next successful login write.
-                        runCatching { KeyStore.getInstance("AndroidKeyStore").apply { load(null) }.deleteEntry(ALIAS) }
+                        runCatching { deleteKey() }
                         Unit
                     },
                 )
@@ -71,12 +78,7 @@ class KeystoreCredentialStore(context: Context) : CredentialStore {
     override suspend fun save(credentials: ServerCredentials) {
         withContext(Dispatchers.IO) {
             synchronized(lock) {
-                val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-                cipher.init(Cipher.ENCRYPT_MODE, key())
-                cipher.updateAAD(ALIAS.toByteArray())
-                val bytes =
-                    cipher.iv +
-                        cipher.doFinal(HappyClawJson.encodeToString(credentials).toByteArray())
+                val bytes = encryptCredentialRecord(credentials, { key() }, ::deleteKey)
                 check(
                     preferences
                         .edit()
@@ -96,8 +98,27 @@ class KeystoreCredentialStore(context: Context) : CredentialStore {
             }
         }
     }
+}
 
-    private companion object {
-        const val ALIAS = "io.happyclaw.android.credentials.v1"
+internal fun encryptCredentialRecord(
+    credentials: ServerCredentials,
+    getOrCreateKey: () -> SecretKey,
+    deleteKey: () -> Unit,
+): ByteArray {
+    val plaintext = HappyClawJson.encodeToString(credentials).toByteArray()
+
+    fun encrypt(): ByteArray {
+        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+        cipher.init(Cipher.ENCRYPT_MODE, getOrCreateKey())
+        cipher.updateAAD(ALIAS.toByteArray())
+        return cipher.iv + cipher.doFinal(plaintext)
+    }
+
+    return try {
+        encrypt()
+    } catch (_: GeneralSecurityException) {
+        // A stale alias can survive logout with no record for read() to check.
+        deleteKey()
+        encrypt()
     }
 }
