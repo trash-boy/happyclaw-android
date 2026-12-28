@@ -1440,10 +1440,9 @@ internal fun AgentsScreen(state: AppState) {
 @Composable
 private fun AgentDetail(profile: AgentProfile, back: () -> Unit) {
     Column(Modifier.fillMaxHeight().centeredListWidth()) {
-        TextButton(onClick = back) { Text(stringResource(R.string.back)) }
+        PageTopBar("${profile.avatarEmoji.orEmpty()} ${profile.name}".trim(), back)
         LazyColumn(verticalArrangement = Arrangement.spacedBy(12.dp)) {
             item {
-                Text("${profile.avatarEmoji.orEmpty()} ${profile.name}", style = MaterialTheme.typography.titleLarge)
                 Text("${profile.modelSummary.orEmpty()} · ${profile.workspaceCount}")
                 Text(profile.tags.joinToString(" · "))
             }

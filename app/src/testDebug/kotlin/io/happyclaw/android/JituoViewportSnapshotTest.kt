@@ -136,6 +136,7 @@ class JituoViewportSnapshotTest(viewport: Viewport) {
         val back = nodes.icon("返回").action().visible("back", pane)
         val title = nodes.text("账号与服务器设置").visible("settings title", pane)
         assertTrue(back.right <= title.left)
+        assertEquals("Back and title share one row", back.center.y, title.center.y, 1f)
         val account = nodes.text("账号信息").visible("account", pane)
         val server = nodes.text("服务器与连接").visible("server", pane)
         assertTrue(title.bottom <= account.top && account.bottom <= server.top)

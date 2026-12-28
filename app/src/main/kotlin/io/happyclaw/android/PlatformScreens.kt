@@ -269,8 +269,14 @@ internal fun PlatformPage(destination: PlatformDestination?, inbox: Boolean, sta
     }
     PlatformPageLayout(searchable, limitWidth) { compactIme ->
         if (!compactIme) {
-            Row { ActionIcon(Icons.Rounded.ArrowBack, stringResource(R.string.back), onClick = back); Spacer(Modifier.weight(1f)); ActionIcon(Icons.Rounded.Refresh, stringResource(R.string.platform_refresh)) { if (inbox) store.inbox(true) else destination?.let { store.load(it, true) } } }
-            Text(stringResource(if (inbox) R.string.platform_inbox else FeatureRegistry.descriptor(destination!!)!!.titleResource()), style = MaterialTheme.typography.titleLarge)
+            PageTopBar(
+                title = stringResource(if (inbox) R.string.platform_inbox else FeatureRegistry.descriptor(destination!!)!!.titleResource()),
+                back = back,
+            ) {
+                ActionIcon(Icons.Rounded.Refresh, stringResource(R.string.platform_refresh)) {
+                    if (inbox) store.inbox(true) else destination?.let { store.load(it, true) }
+                }
+            }
             DomainMessages(state, cap?.name ?: "workItems", "inbox")
             if (cap in state.workflow.unsupported) {
                 Text(stringResource(R.string.server_unsupported))
@@ -298,7 +304,7 @@ internal fun PlatformPage(destination: PlatformDestination?, inbox: Boolean, sta
                 val results = rememberLazyListState()
                 // Keep the field at one composition site so changing the header never interrupts input.
                 Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                    if (compactIme) ActionIcon(Icons.Rounded.ArrowBack, stringResource(R.string.back), onClick = back)
+                    if (compactIme) PageBackAction(back)
                     OutlinedTextField(
                         query, { query = it; results.requestScrollToItem(0) },
                         label = { Text(stringResource(if (memory) R.string.memory_search else R.string.platform_search_items), maxLines = 1) },
@@ -489,7 +495,7 @@ private fun MemoryDetail(original: WorkspaceMemoryItem, ws: String?, state: AppS
     LaunchedEffect(item.id, ws) { ws?.let { store.memoryDetails(item, it); store.versions(item, it) } }
     val page = state.platform.versions[item.id]
     LazyColumn(Modifier.fillMaxSize().padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-        item { TextButton(onClick = back) { Text(stringResource(R.string.back)) }; Text(stringResource(R.string.memory_detail), style = MaterialTheme.typography.titleLarge) }
+        item { PageTopBar(stringResource(R.string.memory_detail), back) }
         item { DomainMessages(state, "memoryDetail:${item.id}", "versions:${item.id}", "memoryAction") }
         if (ServerCapability.memoryDetails in state.workflow.unsupported) item { Text(stringResource(R.string.server_unsupported)) }
         item { Text(stringResource(R.string.memory_revision, item.revision, item.title), style = MaterialTheme.typography.titleMedium); SelectionContainer { Text(item.content) } }
@@ -510,8 +516,7 @@ private fun WorkDetail(original: WorkItem, state: AppState, store: PlatformStore
     var action by rememberSaveable(item.id) { mutableStateOf<Boolean?>(null) }
     LaunchedEffect(item.id) { store.workItem(item) }
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-        TextButton(onClick = back) { Text(stringResource(R.string.back)) }
-        Text(item.title, style = MaterialTheme.typography.titleLarge)
+        PageTopBar(item.title, back)
         DomainMessages(state, "workItem:${item.id}")
         if (ServerCapability.workItemDetails in state.workflow.unsupported) Text(stringResource(R.string.server_unsupported))
         Text(workStage(item)); item.workspaceName?.let { Text(it) }
@@ -700,10 +705,14 @@ private fun AutomationRunsPage(id: String, state: AppState, store: PlatformStore
     var cancel by rememberSaveable { mutableStateOf<String?>(null) }
     LaunchedEffect(id) { store.runs(id) }
     LazyColumn(Modifier.fillMaxSize().padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-        item { TextButton(onClick = back) { Text(stringResource(R.string.back)) }; Text(state.data.automations.firstOrNull { it.id == id }?.name ?: stringResource(R.string.platform_runs), style = MaterialTheme.typography.titleLarge) }
+        item {
+            PageTopBar(state.data.automations.firstOrNull { it.id == id }?.name ?: stringResource(R.string.platform_runs), back) {
+                ActionIcon(Icons.Rounded.Refresh, stringResource(R.string.platform_refresh)) { store.runs(id) }
+            }
+        }
         item { DomainMessages(state, "runs:$id", "runAction:$id") }
         if (ServerCapability.automationRuns in state.workflow.unsupported || ServerCapability.automationRunActions in state.workflow.unsupported) item { Text(stringResource(R.string.server_unsupported)) }
-        item { TextButton(onClick = { store.runs(id) }) { Text(stringResource(R.string.platform_refresh)) }; TextButton(onClick = { store.markRunsRead(id) }, enabled = "runAction:$id" !in state.platform.busy && ServerCapability.automationRunActions !in state.workflow.unsupported) { Text(stringResource(R.string.platform_runs_read)) } }
+        item { TextButton(onClick = { store.markRunsRead(id) }, enabled = "runAction:$id" !in state.platform.busy && ServerCapability.automationRunActions !in state.workflow.unsupported) { Text(stringResource(R.string.platform_runs_read)) } }
         val runs = state.platform.runs[id].orEmpty()
         if (runs.isEmpty()) item { Text(stringResource(R.string.platform_no_run)) }
         items(runs, key = { it.id }) { run -> PaperCard(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(4.dp)) {
