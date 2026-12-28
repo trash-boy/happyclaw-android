@@ -1,0 +1,115 @@
+package io.happyclaw.android
+
+import android.graphics.Canvas
+import android.widget.FrameLayout
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.runtime.Composable
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.ComposeView
+import androidx.compose.ui.platform.ViewRootForTest
+import androidx.compose.ui.semantics.SemanticsActions
+import androidx.compose.ui.semantics.SemanticsNode
+import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.semantics.getOrNull
+import app.cash.paparazzi.DeviceConfig
+import app.cash.paparazzi.HtmlReportWriter
+import app.cash.paparazzi.Paparazzi
+import com.android.resources.Density
+import com.android.resources.ScreenOrientation
+import io.happyclaw.design.HappyClawTheme
+import io.happyclaw.domain.AppearancePreferences
+import io.happyclaw.domain.HappyClawAppearanceMode
+import okhttp3.HttpUrl
+import org.junit.Assert.*
+import org.junit.Rule
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.junit.runners.Parameterized
+
+@RunWith(Parameterized::class)
+class JituoUpdateUiTest(private val width: Int, private val height: Int, private val dark: Boolean) {
+    companion object {
+        @JvmStatic @Parameterized.Parameters(name = "{0}x{1} dark={2}")
+        fun cases() = listOf(arrayOf<Any>(1280, 720, true), arrayOf<Any>(640, 280, false), arrayOf<Any>(320, 620, true))
+    }
+
+    @get:Rule val paparazzi = Paparazzi(
+        deviceConfig = DeviceConfig.PIXEL_5.copy(
+            screenWidth = width, screenHeight = height, density = Density.MEDIUM,
+            orientation = if (width > height) ScreenOrientation.LANDSCAPE else ScreenOrientation.PORTRAIT,
+            xdpi = 160, ydpi = 160, softButtons = false, locale = "zh",
+        ),
+        theme = "android:style/Theme.Material.Light.NoActionBar", snapshotHandler = HtmlReportWriter(),
+    )
+
+    private fun descendants(node: SemanticsNode): List<SemanticsNode> = listOf(node) + node.children.flatMap(::descendants)
+    private fun SemanticsNode.text() = config.getOrNull(SemanticsProperties.Text)?.singleOrNull()?.text
+
+    private fun render(content: @Composable () -> Unit, verify: (List<SemanticsNode>) -> Unit) {
+        val mode = if (dark) HappyClawAppearanceMode.dark else HappyClawAppearanceMode.light
+        val view = ComposeView(paparazzi.context).apply {
+            setContent {
+                HappyClawTheme(AppearancePreferences(appearanceMode = mode), carMode = true) {
+                    Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { content() }
+                }
+            }
+        }
+        var checked = false
+        val root = object : FrameLayout(paparazzi.context) {
+            override fun dispatchDraw(canvas: Canvas) {
+                super.dispatchDraw(canvas)
+                val owner = (view.getChildAt(0) as ViewRootForTest).semanticsOwner
+                verify(descendants(owner.unmergedRootSemanticsNode))
+                checked = true
+            }
+        }
+        root.addView(view)
+        paparazzi.snapshot(root)
+        assertTrue(checked)
+    }
+
+    @Test fun longNotesScrollWhileBothLargeActionsRemainVisible() {
+        val notes = "修复连接问题，优化车机布局。\n".repeat(48)
+        val url = HttpUrl.Builder().scheme("https").host("localhost").build().toString()
+        val manifest = JituoManifest(42, "4.2", url, "a".repeat(64), notes)
+        render({ UpdatePrompt(manifest, {}, {}) }) { nodes ->
+            val labels = nodes.mapNotNull { it.text() }
+            assertTrue(labels.containsAll(listOf("发现新版本", "版本 4.2（42）", notes, "立即更新", "稍后再说")))
+            assertTrue(nodes.any { (it.config.getOrNull(SemanticsProperties.VerticalScrollAxisRange)?.maxValue() ?: 0f) > 0f })
+            val buttons = nodes.filter { it.config.contains(SemanticsActions.OnClick) }
+            assertEquals(2, buttons.size)
+            for (button in buttons) {
+                val bounds = button.boundsInRoot
+                assertTrue(bounds.height >= 64 && bounds.width >= 100)
+                assertTrue(bounds.left >= 0 && bounds.right <= width && bounds.top >= 0 && bounds.bottom <= height)
+                val label = descendants(button).single { it.text() != null }
+                assertTrue(label.boundsInRoot.width > 0 && label.boundsInRoot.height > 0)
+            }
+        }
+    }
+
+    @Test fun progressDisplaysPercentOrByteCountAndAllowsCancellation() {
+        val progress = if (dark) UpdateState.Downloading(1024, 4096) else UpdateState.Downloading(1024, -1)
+        render({ UpdateProgress(progress, {}) }) { nodes ->
+            val labels = nodes.mapNotNull { it.text() }
+            assertTrue(labels.containsAll(listOf("正在下载更新", if (dark) "已下载 25%" else "已下载 1 KB", "取消")))
+            assertTrue(nodes.single { it.config.contains(SemanticsActions.OnClick) }.boundsInRoot.height >= 64)
+        }
+    }
+
+    @Test fun settingsOnlyOffersManualCheckWhenConfigured() {
+        val enabled = width == 1280
+        render({
+            AccountContent(AppState(), {}, null, {}, {}, false, {}, checkUpdates = if (enabled) ({}) else null)
+        }) { nodes ->
+            val checks = nodes.filter { it.text() == "检查更新" }
+            assertEquals(if (enabled) 1 else 0, checks.size)
+            if (enabled) assertTrue(nodes.any { node ->
+                node.config.contains(SemanticsActions.OnClick) && node.size.height >= 60 &&
+                    descendants(node).any { it.text() == "检查更新" }
+            })
+        }
+    }
+}

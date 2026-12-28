@@ -1,3 +1,5 @@
+import groovy.json.JsonOutput
+
 plugins {
     alias(libs.plugins.paparazzi)
     alias(libs.plugins.android.application)
@@ -15,11 +17,26 @@ android {
     defaultConfig {
         applicationId = "io.happyclaw.android"
         targetSdk = 35
-        versionCode = if (jituo) 2 else 1
-        versionName = if (jituo) "0.1.1-jituo" else "0.1.0"
+        versionCode = if (jituo) {
+            providers.gradleProperty("jituoVersionCode").orNull?.takeIf { it.isNotBlank() }?.toInt() ?: 2
+        } else 1
+        versionName = if (jituo) {
+            providers.gradleProperty("jituoVersionName").orNull?.takeIf { it.isNotBlank() } ?: "0.1.1-jituo"
+        } else "0.1.0"
+        val updateUrl = if (jituo) providers.gradleProperty("jituoUpdateUrl").getOrElse("") else ""
+        buildConfigField("String", "JITUO_UPDATE_URL", JsonOutput.toJson(updateUrl))
         manifestPlaceholders["launcherLabel"] = if (jituo) "@string/car_app_name" else "@string/app_name"
         buildConfigField("boolean", "JITUO", jituo.toString())
         minSdk = 28
+    }
+    if (jituo) {
+        // Keep package-install permission and the APK FileProvider path out of phone builds.
+        listOf("debug", "release").forEach { variant ->
+            sourceSets.getByName(variant) {
+                manifest.srcFile("src/jituo/AndroidManifest.xml")
+                res.srcDir("src/jituo/res")
+            }
+        }
     }
     buildTypes {
         release {
