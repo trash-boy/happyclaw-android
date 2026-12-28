@@ -2,8 +2,14 @@ package io.happyclaw.android
 
 import android.annotation.SuppressLint
 import android.media.AudioFormat
+import android.media.AudioManager
 import android.media.AudioRecord
+import android.media.AudioRecordingConfiguration
+import android.media.AudioRecordingMonitor
 import android.media.MediaRecorder
+import android.os.Build
+import androidx.annotation.ChecksSdkIntAtLeast
+import androidx.annotation.RequiresApi
 import io.happyclaw.kit.Pcm16WavCodec
 import java.io.File
 import java.io.FileOutputStream
@@ -45,15 +51,80 @@ internal interface CarAudioRecorder {
     ): AudioRecordingSession
 }
 
+internal class RecordingSilencedException : IOException("Recording client silenced by Android")
+
 internal interface PcmAudioSource {
+    // API 28 only has window/lifecycle events and read errors. Quiet PCM is valid speech input.
+    fun observeSilencing(onSilenced: () -> Unit) {}
+    fun start() {}
+    fun isSilenced(): Boolean = false
     fun read(buffer: ByteArray, offset: Int, size: Int): Int
     fun stop()
     fun release()
 }
 
-private class AndroidAudioRecordSource(
-    private val audioRecord: AudioRecord,
+// Keep the native microphone behind a small boundary. The monitor and PCM stream must
+// belong to the same AudioRecord, even on devices with several active input clients.
+internal interface AudioRecordDevice {
+    val audioSessionId: Int
+    val recordingState: Int
+    @get:RequiresApi(Build.VERSION_CODES.Q)
+    val monitor: AudioRecordingMonitor
+    fun startRecording()
+    fun read(buffer: ByteArray, offset: Int, size: Int): Int
+    fun stop()
+    fun release()
+}
+
+private class PlatformAudioRecord(private val record: AudioRecord) : AudioRecordDevice {
+    override val audioSessionId get() = record.audioSessionId
+    override val recordingState get() = record.recordingState
+    @get:RequiresApi(Build.VERSION_CODES.Q)
+    override val monitor: AudioRecordingMonitor get() = record
+    @SuppressLint("MissingPermission")
+    override fun startRecording() = record.startRecording()
+    override fun read(buffer: ByteArray, offset: Int, size: Int) = record.read(buffer, offset, size)
+    override fun stop() = record.stop()
+    override fun release() = record.release()
+}
+
+internal class AndroidAudioRecordSource(
+    private val audioRecord: AudioRecordDevice,
+    private val sdkInt: Int = Build.VERSION.SDK_INT,
 ) : PcmAudioSource {
+    @get:ChecksSdkIntAtLeast(api = Build.VERSION_CODES.Q)
+    private val supportsMonitoring get() = sdkInt >= Build.VERSION_CODES.Q
+    private var callback: AudioManager.AudioRecordingCallback? = null
+
+    override fun observeSilencing(onSilenced: () -> Unit) {
+        if (!supportsMonitoring) return
+        val sessionId = audioRecord.audioSessionId
+        val listener = object : AudioManager.AudioRecordingCallback() {
+            override fun onRecordingConfigChanged(configs: List<AudioRecordingConfiguration>) {
+                if (configs.any { it.clientAudioSessionId == sessionId && it.isClientSilenced }) {
+                    onSilenced()
+                }
+            }
+        }
+        // AudioRecord scopes events to this client. Latch them on its callback thread, even
+        // when the UI thread is busy processing a simultaneous duration limit.
+        audioRecord.monitor.registerAudioRecordingCallback({ it.run() }, listener)
+        callback = listener
+    }
+
+    override fun start() {
+        audioRecord.startRecording()
+        if (audioRecord.recordingState != AudioRecord.RECORDSTATE_RECORDING) {
+            throw IOException("AudioRecord did not enter RECORDSTATE_RECORDING")
+        }
+    }
+
+    override fun isSilenced(): Boolean {
+        if (!supportsMonitoring) return false
+        val config = audioRecord.monitor.activeRecordingConfiguration ?: return false
+        return config.clientAudioSessionId == audioRecord.audioSessionId && config.isClientSilenced
+    }
+
     override fun read(buffer: ByteArray, offset: Int, size: Int): Int =
         audioRecord.read(buffer, offset, size)
 
@@ -64,7 +135,13 @@ private class AndroidAudioRecordSource(
     }
 
     override fun release() {
-        audioRecord.release()
+        try {
+            if (supportsMonitoring) {
+                callback?.let { audioRecord.monitor.unregisterAudioRecordingCallback(it) }
+            }
+        } finally {
+            audioRecord.release()
+        }
     }
 }
 
@@ -131,19 +208,8 @@ internal class AndroidWavAudioRecorder(
             throw e
         }
 
-        try {
-            audioRecord.startRecording()
-            if (audioRecord.recordingState != AudioRecord.RECORDSTATE_RECORDING) {
-                throw IOException("AudioRecord did not enter RECORDSTATE_RECORDING")
-            }
-        } catch (e: Exception) {
-            runCatching { audioRecord.release() }
-            deleteTempAudioFileQuietly(tempFile)
-            throw e
-        }
-
         return AndroidWavRecordingSession(
-            audioSource = AndroidAudioRecordSource(audioRecord),
+            audioSource = AndroidAudioRecordSource(PlatformAudioRecord(audioRecord)),
             sampleRate = sampleRate,
             bufferSize = bufferSize,
             tempFile = tempFile,
@@ -200,12 +266,40 @@ internal class AndroidWavRecordingSession(
     ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
 ) : AudioRecordingSession {
     private val recordLock = Any()
+    private var stopped = false
     private var released = false
     private val recording = AtomicBoolean(true)
     private val cancelled = AtomicBoolean(false)
     private val completedResult = AtomicReference<RecordedAudioFile?>(null)
     private val failure = AtomicReference<Throwable?>(null)
     private val scope = CoroutineScope(SupervisorJob() + ioDispatcher)
+
+    init {
+        try {
+            // Subscribe before capture begins, then check the initial configuration as well.
+            audioSource.observeSilencing(::onSilenced)
+            synchronized(recordLock) {
+                if (!stopped) {
+                    audioSource.start()
+                    if (audioSource.isSilenced()) onSilenced()
+                }
+            }
+        } catch (e: Exception) {
+            cancelled.set(true)
+            releaseRecorderSafely()
+            deleteTempAudioFileQuietly(tempFile)
+            scope.cancel()
+            throw e
+        }
+    }
+
+    private fun onSilenced() {
+        synchronized(recordLock) {
+            if (released || cancelled.get()) return
+            failure.compareAndSet(null, RecordingSilencedException())
+            stopRecorderSafely() // Unblock read even when Android continues returning valid byte counts.
+        }
+    }
 
     private val recordingJob = scope.launch {
         val maxPcmBytes = sampleRate.toLong() * 2L * maxDurationSeconds.toLong()
@@ -216,8 +310,9 @@ internal class AndroidWavRecordingSession(
             output = FileOutputStream(tempFile)
             output.write(Pcm16WavCodec.buildHeader(0L, sampleRate = sampleRate, channels = 1))
             val chunk = ByteArray(maxOf(bufferSize / 2, 2_048))
-            while (recording.get() && !cancelled.get()) {
+            while (recording.get() && !cancelled.get() && failure.get() == null) {
                 val read = audioSource.read(chunk, 0, chunk.size)
+                if (failure.get() != null || cancelled.get()) break
                 if (read > 0) {
                     val remaining = maxPcmBytes - totalPcmBytes
                     if (remaining <= 0L) {
@@ -233,14 +328,14 @@ internal class AndroidWavRecordingSession(
                     }
                 } else if (read < 0) {
                     if (recording.get() && !cancelled.get()) {
-                        failure.set(IOException("AudioRecord read failed: $read"))
+                        failure.compareAndSet(null, IOException("AudioRecord read failed: $read"))
                     }
                     break
                 }
             }
         } catch (t: Throwable) {
             if (!cancelled.get()) {
-                failure.set(t)
+                failure.compareAndSet(null, t)
             }
         } finally {
             runCatching { output?.flush() }
@@ -266,7 +361,7 @@ internal class AndroidWavRecordingSession(
                         completedResult.set(null)
                     }
                 } catch (t: Throwable) {
-                    failure.set(t)
+                    failure.compareAndSet(null, t)
                     deleteTempAudioFileQuietly(tempFile)
                 }
             }
@@ -302,14 +397,10 @@ internal class AndroidWavRecordingSession(
     }
 
     override fun cancelAndDelete() {
-        cancelled.set(true)
+        if (!cancelled.compareAndSet(false, true)) return
         recording.set(false)
         stopRecorderSafely()
         recordingJob.invokeOnCompletion {
-            deleteTempAudioFileQuietly(tempFile)
-            scope.cancel()
-        }
-        if (recordingJob.isCompleted) {
             deleteTempAudioFileQuietly(tempFile)
             scope.cancel()
         }
@@ -317,19 +408,27 @@ internal class AndroidWavRecordingSession(
 
     private fun stopRecorderSafely() {
         synchronized(recordLock) {
-            if (!released) {
-                runCatching { audioSource.stop() }
+            if (stopped) return
+            stopped = true
+            // A configuration event may still be queued when either duration limit fires.
+            // After stop() the active configuration is no longer available.
+            if (!cancelled.get() && failure.get() == null) {
+                try {
+                    if (audioSource.isSilenced()) failure.compareAndSet(null, RecordingSilencedException())
+                } catch (e: Exception) {
+                    failure.compareAndSet(null, e)
+                }
             }
+            runCatching { audioSource.stop() }
         }
     }
 
     private fun releaseRecorderSafely() {
+        stopRecorderSafely()
         synchronized(recordLock) {
-            if (!released) {
-                runCatching { audioSource.stop() }
-                runCatching { audioSource.release() }
-                released = true
-            }
+            if (released) return
+            released = true
         }
+        runCatching { audioSource.release() }
     }
 }
