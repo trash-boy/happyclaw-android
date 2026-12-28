@@ -143,6 +143,43 @@ class CarVisualComponentsUiTest(private val car: Boolean, private val wide: Bool
         assertTrue(checked)
     }
 
+    @Test fun creatingSessionShowsProgressAndOnlyDisablesSendUntilRetry() {
+        val ws = HappyClawFixtures.workspaces.first()
+        val key = "${ws.jid}#draft"
+        var sending by mutableStateOf(true)
+        val view = ComposeView(paparazzi.context).apply { setContent {
+            val scope = rememberCoroutineScope()
+            val chat = ChatSessionState(draft = "继续输入", sending = sending)
+            val state = AppState(data = StateSnapshot(workspaces = listOf(ws), selectedWorkspaceJid = ws.jid),
+                workflow = WorkflowState(chats = mapOf(key to chat)))
+            val store = remember { WorkflowStore({ null }, { scope }, { state }, {}, {}) }
+            HappyClawTheme(preferences, carMode = car) {
+                Column(Modifier.fillMaxSize()) { ChatConversation(state, store, { _, _ -> }, compactHeight = wide) }
+            }
+        } }
+        var checks = 0
+        frames(view) { frame ->
+            if (frame != 4 && frame != 10) return@frames
+            val all = nodes(view)
+            fun label(value: String) = all.first { node ->
+                node.config.getOrNull(SemanticsProperties.Text)?.any { it.text == value } == true ||
+                    node.config.getOrNull(SemanticsProperties.ContentDescription)?.contains(value) == true
+            }
+            fun disabled(value: String) = generateSequence(label(value)) { it.parent }
+                .first { it.config.contains(SemanticsActions.OnClick) }.config.contains(SemanticsProperties.Disabled)
+            assertEquals(frame == 4, all.any { node ->
+                node.config.getOrNull(SemanticsProperties.Text)?.any { it.text == "正在创建会话…" } == true
+            })
+            assertEquals(frame == 4, disabled("发送"))
+            assertFalse(disabled("图片"))
+            if (BuildConfig.JITUO) assertFalse(disabled("语音输入"))
+            assertTrue(all.any { it.config.contains(SemanticsActions.SetText) && !it.config.contains(SemanticsProperties.Disabled) })
+            sending = false
+            checks++
+        }
+        assertEquals(2, checks)
+    }
+
     @Test fun sessionMenuUsesAnIndependentCarButtonAndKeepsRowGestures() {
         var selections = 0
         var expanded = false

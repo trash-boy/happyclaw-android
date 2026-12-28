@@ -954,7 +954,338 @@ class WorkflowStoreTest {
         api.sessionList = emptyList(); val s = live(); s.workflows.draft("create and send")
         s.workflows.send(); advanceUntilIdle()
         assertEquals("created", s.state.value.data.selectedSessionId); assertEquals("create and send", api.sentText); assertEquals("created", api.sentSid)
+        assertEquals(ws, api.sentWorkspace)
+        assertEquals(ws, s.state.value.data.selectedWorkspaceJid)
+        assertEquals("", s.state.value.activeChat().draft)
+        assertEquals("create and send", s.state.value.activeChat().messages.single().content)
+        assertFalse(s.state.value.activeChat().sending)
     }
+
+    private suspend fun TestScope.emptyWorkspace(gate: CompletableDeferred<Unit>): AppStore {
+        api.sessionList = emptyList()
+        api.beforeCreate = { gate.await() }
+        return live()
+    }
+
+    @Test fun firstSendFreezesPayloadAndKeepsEditsWhileCreating() = runTest {
+        val gate = CompletableDeferred<Unit>()
+        val s = emptyWorkspace(gate)
+        val original = OutgoingImageAttachment(data = "YQ==")
+        val added = OutgoingImageAttachment(data = "Yg==")
+        s.workflows.draft("  first  ")
+        s.workflows.addImage(original)
+        s.workflows.mode(FollowUpMode.steer)
+        val job = s.workflows.send()!!
+        assertTrue(s.state.value.activeChat().sending)
+        assertNull(s.state.value.data.selectedSessionId)
+        assertTrue(api.clientIds.isEmpty())
+        s.workflows.draft("next")
+        s.workflows.mode(FollowUpMode.queue)
+        s.workflows.addImage(added)
+        assertNull(s.workflows.send())
+        assertNull(s.workflows.send("step"))
+        gate.complete(Unit); job.join()
+        assertEquals(listOf(ws), api.createRequests)
+        assertEquals(1, api.clientIds.size)
+        assertEquals("first", api.sentText)
+        assertEquals(listOf(original), api.sentImages)
+        assertEquals(FollowUpMode.steer, api.sentMode)
+        assertEquals("$ws#agent:created", s.state.value.activeKey())
+        val chat = s.state.value.activeChat()
+        assertEquals("next", chat.draft)
+        assertEquals(listOf(added), chat.images)
+        assertEquals(FollowUpMode.queue, chat.mode)
+        assertFalse(chat.sending)
+    }
+
+    @Test fun dictationDuringCreationSurvivesEchoAndDelayedHttpConfirmation() = runTest {
+        val gate = CompletableDeferred<Unit>()
+        val s = emptyWorkspace(gate)
+        val response = CompletableDeferred<Unit>()
+        api.beforeSend = { response.await() }
+        s.workflows.draft("第一句")
+        val job = s.workflows.send()!!
+        assertTrue(s.workflows.appendDictation("$ws#draft", s.workflows.generation, "补充"))
+        gate.complete(Unit); runCurrent()
+        val created = "$ws#agent:created"
+        assertEquals(created, s.state.value.activeKey())
+        assertTrue(s.chat(created).sending)
+        assertNull(s.workflows.send())
+        s.event(HappyClawSocketEvent.NewMessage(created, msg("sent", 1, "第一句").copy(
+            chatJid = created, clientMessageId = api.clientIds.single())))
+        assertEquals("第一句 补充", s.chat(created).draft)
+        s.workflows.draft("第三句")
+        response.complete(Unit); job.join()
+        assertEquals("第一句", api.sentText)
+        assertEquals("第三句", s.chat(created).draft)
+        assertEquals(1, s.chat(created).messages.size)
+    }
+
+    @Test fun pickerAndSpeechResultsFollowTheDraftAfterFirstSendCompletes() = runTest {
+        val gate = CompletableDeferred<Unit>()
+        val s = emptyWorkspace(gate)
+        val sent = OutgoingImageAttachment(data = "YQ==")
+        s.workflows.draft("first")
+        s.workflows.addImage(sent)
+        val job = s.workflows.send()!!
+        val target = s.state.value.composerKey()!!
+        val generation = s.workflows.generation
+        val early = OutgoingImageAttachment(data = "Yg==")
+        val late = OutgoingImageAttachment(data = "Yw==")
+        s.workflows.addImage(early, target)
+        gate.complete(Unit); job.join()
+
+        assertEquals("$ws#draft", target)
+        assertEquals("$ws#agent:created", s.state.value.composerKey())
+        s.workflows.addImage(late, target)
+        s.workflows.addImage(sent, null)
+        assertFalse(s.workflows.appendDictation(target, generation, "   "))
+        assertFalse(s.workflows.appendDictation(target, generation, "wrong", visibleTarget = key))
+        assertTrue(s.workflows.appendDictation(target, generation, " 第二句 ", visibleTarget = target))
+        assertTrue(s.workflows.appendDictation(target, generation, "第三句"))
+        assertEquals("第二句 第三句", s.state.value.activeChat().draft)
+        assertEquals(listOf(early, late), s.state.value.activeChat().images)
+        assertFalse(target in s.state.value.workflow.chats)
+        assertEquals(listOf(sent), api.sentImages)
+        assertEquals("first", api.sentText)
+        assertEquals(1, api.clientIds.size)
+
+        s.workflows.reset()
+        assertFalse(s.workflows.appendDictation(target, generation, "stale"))
+        assertFalse(s.workflows.appendDictation(target, s.workflows.generation, "unrelated"))
+        assertEquals("第二句 第三句", s.state.value.activeChat().draft)
+    }
+
+    @Test fun aNewWorkspaceDraftDoesNotSendAttachmentsBackToTheRemovedSession() = runTest {
+        val gate = CompletableDeferred<Unit>()
+        val s = emptyWorkspace(gate)
+        s.workflows.draft("first")
+        val first = s.workflows.send()!!
+        gate.complete(Unit); first.join()
+        s.event(HappyClawSocketEvent.SessionUpdated(ws, "created", "", "idle", "conversation", true))
+        val target = s.state.value.composerKey()!!
+        assertEquals("$ws#draft", target)
+        val image = OutgoingImageAttachment(data = "YQ==")
+        s.workflows.addImage(image, target)
+        assertEquals(listOf(image), s.state.value.activeChat().images)
+        api.createdId = "next"
+        s.workflows.send()!!.join()
+        val late = OutgoingImageAttachment(data = "Yg==")
+        s.workflows.addImage(late, target)
+        assertEquals("next", api.sentSid)
+        assertEquals(listOf(image), api.sentImages)
+        assertEquals(listOf(late), s.chat("$ws#agent:next").images)
+        assertTrue(s.chat("$ws#agent:created").images.isEmpty())
+        assertFalse(target in s.state.value.workflow.chats)
+    }
+
+    @Test fun emptyInputDoesNotCreateAndImageOnlySendKeepsReplacementAndNewMode() = runTest {
+        val gate = CompletableDeferred<Unit>()
+        val s = emptyWorkspace(gate)
+        s.workflows.draft("   ")
+        assertNull(s.workflows.send())
+        assertTrue(api.createRequests.isEmpty())
+        val image = OutgoingImageAttachment(data = "YQ==")
+        val replacement = OutgoingImageAttachment(data = image.data)
+        s.workflows.addImage(image)
+        val job = s.workflows.send()!!
+        s.workflows.removeImage(image.id)
+        s.workflows.addImage(replacement)
+        s.workflows.mode(FollowUpMode.steer)
+        gate.complete(Unit); job.join()
+        assertEquals("", api.sentText)
+        assertEquals(listOf(image), api.sentImages)
+        assertEquals(FollowUpMode.queue, api.sentMode)
+        assertEquals(listOf(replacement), s.state.value.activeChat().images)
+        assertEquals(FollowUpMode.steer, s.state.value.activeChat().mode)
+        assertEquals("", s.state.value.activeChat().draft)
+    }
+
+    @Test fun firstSendStaysWithCreatedSessionAfterSwitchingWithinOrAcrossWorkspaces() = runTest {
+        for (other in listOf(ws, "web:other")) {
+            val gate = CompletableDeferred<Unit>()
+            val s = emptyWorkspace(gate)
+            s.workflows.draft("original")
+            val job = s.workflows.send()!!
+            val target = s.state.value.composerKey()!!
+            val generation = s.workflows.generation
+            s.workflows.draft("keep in original")
+            s.event(HappyClawSocketEvent.SessionUpdated(other, "s2", "Two", "idle", "conversation", false))
+            s.selectSession(other, "s2")
+            s.workflows.draft("other draft")
+            val image = OutgoingImageAttachment(data = "Yg==")
+            s.workflows.addImage(image)
+            val selected = s.state.value.activeChat()
+            assertFalse(selected.sending)
+            val loads = api.messageCalls
+            gate.complete(Unit); job.join()
+            val late = OutgoingImageAttachment(data = "Yw==")
+            s.workflows.addImage(late, target)
+            assertFalse(s.workflows.appendDictation(target, generation, "wrong session"))
+            assertFalse(s.workflows.appendDictation(target, generation, "stale UI", visibleTarget = target))
+            assertEquals(listOf(late), s.chat("$ws#agent:created").images)
+            assertFalse(target in s.state.value.workflow.chats)
+            assertEquals(other, s.state.value.data.selectedWorkspaceJid)
+            assertEquals("s2", s.state.value.data.selectedSessionId)
+            assertEquals(selected, s.state.value.activeChat())
+            assertEquals(loads, api.messageCalls)
+            assertEquals(ws, api.sentWorkspace)
+            assertEquals("created", api.sentSid)
+            assertEquals("original", api.sentText)
+            assertTrue(api.sentImages.isEmpty())
+            assertEquals("keep in original", s.chat("$ws#agent:created").draft)
+            assertEquals("original", s.chat("$ws#agent:created").messages.single().content)
+            assertTrue(s.state.value.data.sessionsByWorkspace.getValue(ws).any { it.id == "created" })
+        }
+    }
+
+    @Test fun earlySessionAnnouncementDoesNotEnableDuplicateSendOrOverwriteTheOpenedComposer() = runTest {
+        val gate = CompletableDeferred<Unit>()
+        val s = emptyWorkspace(gate)
+        s.workflows.draft("original")
+        val job = s.workflows.send()!!
+        s.event(HappyClawSocketEvent.SessionUpdated(ws, "created", "Title", "idle", "conversation", false))
+        assertNull(s.workflows.send("duplicate"))
+        s.workflows.draft("workspace edit")
+        s.selectSession(ws, "created")
+        s.workflows.draft("next message")
+        val added = OutgoingImageAttachment(data = "Yg==")
+        s.workflows.addImage(added)
+        gate.complete(Unit); job.join()
+        assertEquals("Title", s.state.value.data.sessionsByWorkspace.getValue(ws).single().name)
+        assertEquals(1, api.clientIds.size)
+        assertEquals("original", api.sentText)
+        assertTrue(api.sentImages.isEmpty())
+        assertEquals("workspace edit\nnext message", s.state.value.activeChat().draft)
+        assertEquals(listOf(added), s.state.value.activeChat().images)
+    }
+
+    @Test fun creationWaitsForAnIndependentSendAlreadyRunningInTheAnnouncedSession() = runTest {
+        val gate = CompletableDeferred<Unit>()
+        val s = emptyWorkspace(gate)
+        s.workflows.draft("first")
+        val creating = s.workflows.send()!!
+        s.event(HappyClawSocketEvent.SessionUpdated(ws, "created", "Title", "idle", "conversation", false))
+        s.selectSession(ws, "created")
+        s.workflows.draft("separate draft")
+        val response = CompletableDeferred<Unit>()
+        api.beforeSend = { response.await() }
+        val action = s.workflows.send("step")!!
+        gate.complete(Unit); runCurrent()
+        assertTrue(creating.isActive)
+        assertTrue(s.state.value.activeChat().sending)
+        assertEquals(1, api.clientIds.size)
+        response.complete(Unit); action.join(); creating.join()
+        assertEquals(2, api.clientIds.distinct().size)
+        assertEquals("first", api.sentText)
+        assertEquals("separate draft", s.state.value.activeChat().draft)
+        assertFalse(s.state.value.activeChat().sending)
+    }
+
+    @Test fun creationRechecksTheSendSlotWhenAnEarlySendIsImmediatelyReplaced() = runTest {
+        val gate = CompletableDeferred<Unit>()
+        val s = emptyWorkspace(gate)
+        s.workflows.draft("first")
+        val creating = s.workflows.send()!!
+        s.event(HappyClawSocketEvent.SessionUpdated(ws, "created", "Title", "idle", "conversation", false))
+        s.selectSession(ws, "created")
+        val first = CompletableDeferred<Unit>()
+        val second = CompletableDeferred<Unit>()
+        api.beforeSend = { first.await() }
+        val action = s.workflows.send("step one")!!
+        var replacement: Job? = null
+        action.invokeOnCompletion {
+            api.beforeSend = { second.await() }
+            replacement = s.workflows.send("step two")
+        }
+        gate.complete(Unit); runCurrent()
+        assertEquals(1, api.clientIds.size)
+        first.complete(Unit); runCurrent()
+        assertTrue(replacement?.isActive == true)
+        assertTrue(creating.isActive)
+        assertTrue(s.chat("$ws#draft").sending)
+        assertEquals(2, api.clientIds.size)
+        second.complete(Unit); creating.join()
+        assertTrue(replacement?.isCompleted == true)
+        assertEquals(3, api.clientIds.distinct().size)
+        assertEquals("first", api.sentText)
+        assertFalse(s.state.value.activeChat().sending)
+        assertFalse("$ws#draft" in s.state.value.workflow.chats)
+    }
+
+    @Test fun failureAfterCreationRetriesInPlaceWithTheSameClientId() = runTest {
+        val gate = CompletableDeferred<Unit>()
+        val s = emptyWorkspace(gate)
+        val image = OutgoingImageAttachment(data = "YQ==")
+        s.workflows.draft("first")
+        s.workflows.addImage(image)
+        api.sendError = IOException("lost response")
+        val job = s.workflows.send()!!
+        gate.complete(Unit); job.join()
+        val id = api.clientIds.single()
+        assertEquals("first", s.state.value.activeChat().draft)
+        assertEquals(listOf(image), s.state.value.activeChat().images)
+        assertEquals("unconfirmed", s.state.value.activeChat().error)
+        api.sendError = null
+        s.workflows.send()!!.join()
+        assertEquals(listOf(ws), api.createRequests)
+        assertEquals(listOf(id, id), api.clientIds)
+        assertEquals("", s.state.value.activeChat().draft)
+        assertTrue(s.state.value.activeChat().images.isEmpty())
+    }
+
+    @Test fun failedOrInvalidCreationLeavesEditableDraftAndRetriesLatestInput() = runTest {
+        val gate = CompletableDeferred<Unit>()
+        val s = emptyWorkspace(gate)
+        val image = OutgoingImageAttachment(data = "YQ==")
+        s.workflows.draft("first")
+        s.workflows.addImage(image)
+        val job = s.workflows.send()!!
+        s.workflows.draft("updated")
+        gate.completeExceptionally(IOException("creation failed")); job.join()
+        assertEquals("creation failed", s.state.value.activeChat().error)
+        assertEquals("updated", s.state.value.activeChat().draft)
+        assertFalse(s.state.value.activeChat().sending)
+        api.beforeCreate = {}
+        api.createdId = " "
+        s.workflows.send()!!.join()
+        assertNull(s.state.value.data.selectedSessionId)
+        assertTrue(api.clientIds.isEmpty())
+        assertEquals(listOf(image), s.state.value.activeChat().images)
+        assertFalse(s.state.value.activeChat().sending)
+        api.createdId = "created"
+        s.workflows.draft("retry")
+        s.workflows.send()!!.join()
+        assertEquals("retry", api.sentText)
+        assertEquals(listOf(image), api.sentImages)
+        assertEquals(1, api.clientIds.size)
+        assertNull(s.state.value.activeChat().error)
+        assertTrue(s.state.value.activeChat().images.isEmpty())
+    }
+
+    @Test fun cancellationAndResetRetireCreationWithoutUnlockingTheNextAttempt() = runTest {
+        val gate = CompletableDeferred<Unit>()
+        val s = emptyWorkspace(gate)
+        s.workflows.draft("first")
+        s.workflows.send()!!.cancelAndJoin()
+        assertFalse(s.state.value.activeChat().sending)
+        api.beforeCreate = { withContext(NonCancellable) { gate.await() } }
+        val retired = s.workflows.send()!!
+        s.workflows.reset()
+        assertTrue(retired.isCancelled)
+        val retryGate = CompletableDeferred<Unit>()
+        api.beforeCreate = { retryGate.await() }
+        val retry = s.workflows.send()!!
+        gate.complete(Unit); retired.join()
+        assertTrue(s.state.value.activeChat().sending)
+        assertEquals("first", s.state.value.activeChat().draft)
+        assertNull(s.state.value.data.selectedSessionId)
+        assertTrue(api.clientIds.isEmpty())
+        retryGate.complete(Unit); retry.join()
+        assertEquals("first", api.sentText)
+        assertEquals(1, api.clientIds.size)
+    }
+
     @Test fun workspacesFallbackLoadPinAndCreateMutations() = runTest {
         api.bundled = false; val s = live(); assertTrue(api.sessionFetches > 0)
         s.workflows.pin(s.state.value.data.workspaces.first()); advanceUntilIdle(); assertTrue(s.state.value.data.workspaces.first().isPinned)
@@ -1422,6 +1753,10 @@ class WorkflowStoreTest {
         var beforeFiles: suspend () -> Unit = {}
         var beforeSkills: suspend () -> Unit = {}
         var sessionList = listOf(SessionInfo("s1", "one"), SessionInfo("s2", "two"))
+        var beforeCreate: suspend () -> Unit = {}
+        var createdId = "created"
+        val createRequests = mutableListOf<String>()
+        var sentWorkspace: String? = null
         var bundled = true; var sessionFetches = 0
         var workspaceList = listOf(WorkspaceGroup(ws, "Main", "main"))
         val fetchedWorkspaces = mutableListOf<String>()
@@ -1454,7 +1789,7 @@ class WorkflowStoreTest {
             clientIds += clientId
             beforeSend()
             sendError?.let { throw it }
-            sentMode = mode; sentText = text; sentImages = images; sentSid = sid
+            sentMode = mode; sentText = text; sentImages = images; sentSid = sid; sentWorkspace = ws
             return sendService?.send(ws, sid, text, images, mode, clientId) ?: sendResponse
                 ?: MessageCreateResponse(messageId = "sent", disposition = sendDisposition, runId = "r1")
         }
@@ -1467,7 +1802,11 @@ class WorkflowStoreTest {
         override suspend fun pinWorkspace(ws: String, pinned: Boolean) = if (pinned) "2026-12-06T00:00:00Z" else null
         override suspend fun pinSession(ws: String, sid: String, pinned: Boolean) = if (pinned) "2026-12-06T00:00:00Z" else null
         override suspend fun renameSession(ws: String, sid: String, name: String) { mutationError?.let { throw it }; renamed = name }
-        override suspend fun createSession(ws: String, name: String) = SessionInfo("created", name, createdAt = "2026-12-06T00:00:00Z")
+        override suspend fun createSession(ws: String, name: String): SessionInfo {
+            createRequests += ws
+            beforeCreate()
+            return SessionInfo(createdId, name, createdAt = "2026-12-06T00:00:00Z")
+        }
         override suspend fun files(ws: String, sid: String, path: String): List<WorkspaceFileEntry> {
             beforeFiles()
             return fileList

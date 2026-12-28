@@ -475,6 +475,56 @@ class CarDictationTest {
     }
 
     @Test
+    fun firstSendCompletingDuringPermissionOrTranscriptionKeepsTheRecordingOnItsComposer() = runTest {
+        api.sessionList = emptyList()
+        for (permissionPending in listOf(true, false)) {
+            val store = signedInStore()
+            val create = CompletableDeferred<Unit>()
+            val transcript = CompletableDeferred<Unit>()
+            api.beforeCreate = { create.await() }
+            api.beforeTranscribe = { transcript.await() }
+            val sendsBefore = api.sendCalls
+            store.workflows.draft("第一句")
+            val sending = store.workflows.send()!!
+            val target = store.state.value.composerKey()!!
+            val generation = store.workflows.generation
+            assertEquals("$ws#draft", target)
+            val audio = createTempAudioFile()
+            val messages = mutableListOf<Int>()
+            val controller = CarDictationSessionController(
+                store = store.workflows,
+                recorder = FakeCarAudioRecorder(nextFile = audio),
+                scope = newControllerScope(),
+                currentTarget = { store.state.value.composerKey() },
+                localeLanguage = { "zh" },
+                onFallbackToKeyboard = { fail("Unexpected keyboard fallback") },
+                onNotifyMessage = { messages += it },
+                onNotifyDetail = { fail(it) },
+                ioDispatcher = StandardTestDispatcher(testScheduler),
+            )
+            if (permissionPending) {
+                create.complete(Unit); sending.join()
+            }
+            controller.startRecording(target, generation)
+            assertEquals(CarDictationPhase.Recording, controller.uiState.value.phase)
+            controller.stopAndTranscribe(); runCurrent()
+            assertEquals(CarDictationPhase.Transcribing, controller.uiState.value.phase)
+            assertFalse(audio.exists())
+            if (!permissionPending) {
+                create.complete(Unit); sending.join()
+            }
+            assertEquals("$ws#agent:created", store.state.value.composerKey())
+            store.workflows.draft("补充")
+            transcript.complete(Unit); advanceUntilIdle()
+            assertEquals(CarDictationPhase.Idle, controller.uiState.value.phase)
+            assertTrue(messages.isEmpty())
+            assertEquals("补充 默认转写", store.state.value.activeChat().draft)
+            assertFalse(target in store.state.value.workflow.chats)
+            assertEquals(sendsBefore + 1, api.sendCalls)
+        }
+    }
+
+    @Test
     fun sessionSwitchDuringTranscriptionDiscardsTranscriptAndCleansTempFile() = runTest {
         val store = signedInStore()
         val tempFile = createTempAudioFile(3_200)
@@ -836,10 +886,18 @@ class CarDictationTest {
         override suspend fun logout() {}
         override fun close() {}
 
+        var sessionList = listOf(SessionInfo("s1", "one"), SessionInfo("s2", "two"))
+        var beforeCreate: suspend () -> Unit = {}
+
         override suspend fun workspaces() = HappyClawApiClient.WorkspacesWithSessions(
             workspaces = listOf(WorkspaceGroup(ws, "Main", "main")),
-            sessionsByWorkspace = mapOf(ws to listOf(SessionInfo("s1", "one"), SessionInfo("s2", "two"))),
+            sessionsByWorkspace = mapOf(ws to sessionList),
         )
+
+        override suspend fun createSession(ws: String, name: String): SessionInfo {
+            beforeCreate()
+            return SessionInfo("created", name)
+        }
 
         override suspend fun agents(): List<AgentProfile> = emptyList()
         override suspend fun automations(): List<AutomationItem> = emptyList()

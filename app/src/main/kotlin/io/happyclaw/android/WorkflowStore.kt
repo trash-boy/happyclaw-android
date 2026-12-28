@@ -136,12 +136,23 @@ class WorkflowStore(
     private val demoJobs = mutableMapOf<String, Job>()
     // Main-dispatcher confined and memory-only. Step actions must not consume a draft retry.
     private data class SendSlot(val key: String, val fromDraft: Boolean)
-    private data class SendPayload(val text: String, val images: List<OutgoingImageAttachment>, val mode: FollowUpMode)
+    private data class SendPayload(val rawText: String, val images: List<OutgoingImageAttachment>, val mode: FollowUpMode) {
+        val text = rawText.trim()
+
+        // The workspace composer may already have changed before the new session gets a send slot.
+        fun confirmed(current: ChatSessionState, fromDraft: Boolean, keepMode: Boolean = false) = current.copy(
+            draft = if (fromDraft && current.draft == rawText) "" else current.draft,
+            images = if (fromDraft) current.images.filterNot { image -> images.any { it.id == image.id } } else current.images,
+            mode = if (keepMode || current.mode != mode) current.mode else FollowUpMode.queue,
+        )
+    }
     private class PendingSend(val identity: Long, val payload: SendPayload) {
         val clientId = UUID.randomUUID().toString()
     }
     private val unconfirmed = mutableMapOf<SendSlot, PendingSend>()
     private val sendingJobs = mutableMapOf<String, Job>()
+    // Picker and speech callbacks can outlive the workspace draft they captured.
+    private val promotedDrafts = mutableMapOf<String, String>()
     // Main-dispatcher confined. Only server reconciliation sets the trailing refresh bit.
     private class SessionLoad(val job: Job, var pendingLatest: Boolean = false)
     private val sessionLoads = mutableMapOf<String, SessionLoad>()
@@ -150,6 +161,7 @@ class WorkflowStore(
         private set
     fun reset() {
         generation++
+        promotedDrafts.clear()
         unconfirmed.clear()
         sendingJobs.keys.toList().forEach(::cancelSend)
         (sessionLoads.keys + finishRefreshes.keys).forEach(::cancelSessionLoads)
@@ -249,6 +261,7 @@ class WorkflowStore(
         flushDeltas()
         if (event is HappyClawSocketEvent.SessionUpdated && event.removed) {
             val key = SessionAddress.runtimeJid(event.workspaceJid, event.sessionId)
+            promotedDrafts.remove("${event.workspaceJid}#draft", key)
             cancelSessionLoads(key)
             cancelSend(key)
         }
@@ -477,11 +490,29 @@ class WorkflowStore(
     }
     fun draft(text: String) { state().composerKey()?.let { key -> editComposer(key) { it.copy(draft = text) } } }
 
+    private fun resolveComposerTarget(target: String): String {
+        val promoted = promotedDrafts[target] ?: return target
+        val current = state()
+        // A workspace can become empty again before the user starts another send.
+        return if (target in current.workflow.chats || current.composerKey() == target) target else promoted
+    }
+
+    internal fun dictationTarget(target: String, startedAtGeneration: Long, visibleTarget: String?): String? {
+        if (generation != startedAtGeneration) return null
+        val key = resolveComposerTarget(target)
+        // Compose may still display the draft for one frame after the store selects its session.
+        if (visibleTarget != target && visibleTarget != key) return null
+        return key.takeIf { it == state().composerKey() }
+    }
+
     // Recognition may return after switching accounts or conversations. Never submit a transcript.
-    internal fun appendDictation(target: String, startedAtGeneration: Long, transcript: String): Boolean {
+    internal fun appendDictation(
+        target: String, startedAtGeneration: Long, transcript: String, visibleTarget: String? = state().composerKey(),
+    ): Boolean {
         val words = transcript.trim()
-        if (words.isEmpty() || generation != startedAtGeneration || state().composerKey() != target) return false
-        editComposer(target) { it.copy(draft = if (it.draft.isBlank()) words else "${it.draft} $words") }
+        if (words.isEmpty()) return false
+        val key = dictationTarget(target, startedAtGeneration, visibleTarget) ?: return false
+        editComposer(key) { it.copy(draft = if (it.draft.isBlank()) words else "${it.draft} $words") }
         return true
     }
 
@@ -539,14 +570,16 @@ class WorkflowStore(
     private val imageImports = Mutex()
 
     private fun remainingImageBytes(key: String): Int {
-        val images = chat(key).images
+        val images = chat(resolveComposerTarget(key)).images
         if (images.size >= AttachmentLimits.IMAGE_COUNT) return 0
         return AttachmentLimits.DRAFT_BYTES - images.sumOf { it.data.length }
     }
 
     fun addImage(image: OutgoingImageAttachment, key: String? = state().composerKey()): Boolean {
-        if (key == null || image.data.isEmpty() || image.data.length > remainingImageBytes(key)) return false
-        editComposer(key) { it.copy(images = it.images + image) }
+        if (key == null || image.data.isEmpty()) return false
+        val targetKey = resolveComposerTarget(key)
+        if (image.data.length > remainingImageBytes(targetKey)) return false
+        editComposer(targetKey) { it.copy(images = it.images + image) }
         return true
     }
 
@@ -611,12 +644,8 @@ class WorkflowStore(
         if (!unconfirmed.remove(slot, send)) return
         val otherPending = unconfirmed.containsKey(slot.copy(fromDraft = !slot.fromDraft))
         edit(slot.key) { current ->
-            current.copy(
-                draft = if (slot.fromDraft) "" else current.draft,
-                images = if (slot.fromDraft) emptyList() else current.images,
-                mode = if (otherPending) current.mode else FollowUpMode.queue,
-                error = if (otherPending) current.error else null,
-            )
+            send.payload.confirmed(current, slot.fromDraft, keepMode = otherPending)
+                .copy(error = if (otherPending) current.error else null)
         }
     }
 
@@ -637,46 +666,68 @@ class WorkflowStore(
         else -> false
     }
 
+    private suspend fun createForSend(ws: String, draftKey: String, submittedDraft: String?): SessionInfo? {
+        val job = currentCoroutineContext().job
+        promotedDrafts.remove(draftKey)
+        sendingJobs[draftKey] = job
+        edit(draftKey) { it.copy(sending = true, error = null) }
+        try {
+            val session = createSessionNow(ws, "", draftKey, submittedDraft)
+            onMutation()
+            return session
+        } catch (e: CancellationException) { throw e }
+        catch (e: Exception) {
+            e.rethrowIfCancellation()
+            currentCoroutineContext().ensureActive()
+            if (e is HappyClawApiError.Unauthorized) unauthorized() else {
+                if (e is HappyClawApiError.UnsupportedEndpoint) unsupported(e)
+                edit(draftKey) { it.copy(error = e.message ?: text(R.string.request_failed)) }
+            }
+            return null
+        } finally {
+            if (sendingJobs.remove(draftKey, job) && chat(draftKey).sending) edit(draftKey) { it.copy(sending = false) }
+        }
+    }
+
     fun send(override: String? = null): Job? {
-        val ws = state().data.selectedWorkspaceJid ?: state().data.workspaces.firstOrNull()?.jid ?: return null
-        val sid = state().data.selectedSessionId ?: state().data.sessionsByWorkspace[ws]?.firstOrNull()?.id
-        if (sid == null) {
-            val pending = chat("$ws#draft")
-            return command("send-create") {
-                val created = createSessionNow(ws, "")
-                edit(SessionAddress.runtimeJid(ws, created.id)) { it.copy(draft = pending.draft, images = pending.images, mode = pending.mode) }
-                edit("$ws#draft") { it.copy(draft = "", images = emptyList()) }
-                send(override)
-            }
-        }
-        val key = SessionAddress.runtimeJid(ws, sid)
-        val c = chat(key); val text = (override ?: c.draft).trim(); val images = if (override == null) c.images else emptyList()
-        if ((text.isEmpty() && images.isEmpty()) || c.sending && !state().isDemo) return null
-        val identity = state().identity
+        val current = state()
+        val ws = current.data.selectedWorkspaceJid ?: current.data.workspaces.firstOrNull()?.jid ?: return null
+        val draftKey = "$ws#draft"
+        // A socket announcement can populate the list without changing the visible workspace draft.
+        val sid = current.data.selectedSessionId ?: current.data.sessionsByWorkspace[ws]?.firstOrNull()?.id
+            ?.takeUnless { draftKey in current.workflow.chats }
+        val composer = chat(sid?.let { SessionAddress.runtimeJid(ws, it) } ?: draftKey)
+        val demo = current.isDemo
+        if (composer.sending && (!demo || sid == null)) return null
+        val fromDraft = override == null
+        val payload = SendPayload(override ?: composer.draft, if (fromDraft) composer.images else emptyList(), composer.mode)
+        if (payload.text.isEmpty() && payload.images.isEmpty()) return null
+        val api = if (demo) null else (service() ?: return null)
+        val identity = current.identity
         val requestGeneration = generation
-        if (state().isDemo) return scope().launch(start = CoroutineStart.UNDISPATCHED) {
-            edit(key) { it.copy(sending = true, error = null, mode = FollowUpMode.queue,
-                draft = if (override == null) "" else it.draft, images = if (override == null) emptyList() else it.images) }
-            try {
-                if (c.streaming) {
-                    val id = "demo-q-${UUID.randomUUID()}"
-                    edit(key) { it.copy(followUps = it.followUps + QueuedFollowUp(id, key, "demo", text(R.string.demo_self), text, now(key), "queued", c.mode.rawValue, attachments = images.map { a -> a.asMessageAttachment() })) }
-                } else simulate(key, text, images)
-            } finally {
-                if (state().identity == identity && generation == requestGeneration) edit(key) { it.copy(sending = false) }
-            }
-        }
-        val api = service() ?: return null
-        val slot = SendSlot(key, fromDraft = override == null)
-        val payload = SendPayload(text, images, c.mode)
         return scope().launch(start = CoroutineStart.UNDISPATCHED) {
             ensureActive()
+            val targetSid = sid ?: createForSend(ws, draftKey, composer.draft.takeIf { fromDraft })?.id ?: return@launch
+            val key = SessionAddress.runtimeJid(ws, targetSid)
+            if (api == null) {
+                edit(key) { payload.confirmed(it, fromDraft).copy(sending = true, error = null) }
+                try {
+                    if (composer.streaming) {
+                        val id = "demo-q-${UUID.randomUUID()}"
+                        edit(key) { it.copy(followUps = it.followUps + QueuedFollowUp(id, key, "demo", text(R.string.demo_self), payload.text, now(key), "queued", payload.mode.rawValue, attachments = payload.images.map { a -> a.asMessageAttachment() })) }
+                    } else simulate(key, payload.text, payload.images)
+                } finally {
+                    if (state().identity == identity && generation == requestGeneration) edit(key) { it.copy(sending = false) }
+                }
+                return@launch
+            }
+            val slot = SendSlot(key, fromDraft)
             val send = unconfirmed[slot]?.takeIf { it.identity == identity && it.payload == payload }
                 ?: PendingSend(identity, payload).also { unconfirmed[slot] = it }
             sendingJobs[key] = coroutineContext.job
             edit(key) { it.copy(sending = true, error = null) }
             try {
-                val response = guarded { api.send(ws, sid, text, images, c.mode, send.clientId) }
+                val response = guarded { api.send(ws, targetSid, payload.text, payload.images, payload.mode, send.clientId) }
                 if (state().identity != identity || generation != requestGeneration) return@launch
                 when {
                     response.success == false -> sendFailed(slot, send, rejected = true)
@@ -856,10 +907,53 @@ class WorkflowStore(
                 (ws to current.data.sessionsByWorkspace[ws].orEmpty().map { if (it.id == session.id) it.copy(name = trimmed) else it }))) }
         }
     }
-    private suspend fun createSessionNow(ws: String, name: String): SessionInfo {
+    private suspend fun createSessionNow(
+        ws: String, name: String, draftKey: String? = null, submittedDraft: String? = null,
+    ): SessionInfo {
         val session = if (state().isDemo) SessionInfo(UUID.randomUUID().toString(), name.trim(), createdAt = Instant.now().toString()) else guarded { service()!!.createSession(ws, name) }
-        update { it.copy(data = it.data.copy(sessionsByWorkspace = it.data.sessionsByWorkspace + (ws to SessionOrdering.sort(listOf(session) + it.data.sessionsByWorkspace[ws].orEmpty())), selectedWorkspaceJid = ws, selectedSessionId = session.id)) }
-        loadSession(); return session
+        check(session.id.isNotBlank()) { text(R.string.request_failed) }
+        val key = SessionAddress.runtimeJid(ws, session.id)
+        if (draftKey != null) {
+            // A send in the socket-announced session can be replaced before join resumes.
+            while (true) {
+                val active = sendingJobs[key] ?: break
+                active.join()
+                currentCoroutineContext().ensureActive()
+            }
+            promotedDrafts[draftKey] = key
+        }
+        update { current ->
+            val data = current.data
+            val select = draftKey == null || current.composerKey() == draftKey
+            val sessions = (data.sessionsByWorkspace[ws].orEmpty() + session).distinctBy { it.id }
+            // Publish the selection and the live composer together. Only the request uses the click-time payload.
+            val workflow = current.workflow
+            val chats = workflow.chats
+            val moved = if (draftKey == null) workflow else {
+                val source = chats.getValue(draftKey)
+                val target = chats[key] ?: ChatSessionState()
+                // The user can already be editing this session if its socket event arrived first.
+                val draft = when {
+                    target.draft.isEmpty() -> source.draft
+                    source.draft.isEmpty() || source.draft == submittedDraft -> target.draft
+                    else -> "${source.draft}\n${target.draft}"
+                }
+                val composer = target.copy(
+                    sending = true,
+                    draft = draft,
+                    images = (source.images + target.images).distinctBy { it.id },
+                    mode = if (target.mode == FollowUpMode.queue) source.mode else target.mode,
+                )
+                workflow.copy(chats = chats - draftKey + (key to composer))
+            }
+            current.copy(workflow = moved, data = data.copy(
+                sessionsByWorkspace = data.sessionsByWorkspace + (ws to SessionOrdering.sort(sessions)),
+                selectedWorkspaceJid = if (select) ws else data.selectedWorkspaceJid,
+                selectedSessionId = if (select) session.id else data.selectedSessionId,
+            ))
+        }
+        if (state().activeKey() == key) loadSession(key)
+        return session
     }
     fun createSession(ws: String, name: String) = command("create:$ws") { createSessionNow(ws, name) }
     fun toggle(item: AutomationItem) = command("automation:${item.id}") {
