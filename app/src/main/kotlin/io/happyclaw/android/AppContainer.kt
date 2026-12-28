@@ -6,6 +6,7 @@ import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import io.happyclaw.domain.AppearancePreferences
+import io.happyclaw.domain.HappyClawAppearanceMode
 import io.happyclaw.kit.*
 import java.io.File
 import java.io.IOException
@@ -26,9 +27,12 @@ class AppearanceStore(private val context: Context) : AppearanceRepository {
     }
 }
 
-internal fun decodeAppearance(raw: String?): AppearancePreferences =
+internal fun defaultAppearance(jituo: Boolean = BuildConfig.JITUO): AppearancePreferences =
+    if (jituo) AppearancePreferences(appearanceMode = HappyClawAppearanceMode.dark) else AppearancePreferences()
+
+internal fun decodeAppearance(raw: String?, jituo: Boolean = BuildConfig.JITUO): AppearancePreferences =
     raw?.let { runCatching { HappyClawJson.decodeFromString<AppearancePreferences>(it) }.getOrNull() }
-        ?: AppearancePreferences()
+        ?: defaultAppearance(jituo)
 
 class AppContainer(context: Context) {
     // Authenticated snapshots are account-scoped above. Avoid a shared HTTP disk cache across logins.

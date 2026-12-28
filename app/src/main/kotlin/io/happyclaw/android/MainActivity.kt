@@ -59,6 +59,7 @@ class AppViewModel(private val store: AppStore) : ViewModel() {
     fun refresh() { store.refresh(userInitiated = true) }
     fun reconnect() { store.reconnect(); refresh() }
     fun updateAppearance(value: AppearancePreferences) = store.updateAppearance(value)
+    fun setAppearanceMode(mode: HappyClawAppearanceMode) = store.setAppearanceMode(mode)
     fun incomingURL(raw: String) = store.handleIncomingURL(raw)
     fun confirmPairing() { store.confirmPairing() }
     fun dismissPairing() = store.dismissPairing()

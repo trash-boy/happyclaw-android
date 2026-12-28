@@ -12,6 +12,8 @@ val jituo = providers.gradleProperty("jituo").orNull == "true"
 android {
     namespace = "io.happyclaw.android"
     compileSdk = 35
+    // Android paints the starting window before Compose can read the saved appearance.
+    if (jituo) sourceSets.getByName("main").res.srcDir("src/jituo/res")
     defaultConfig {
         applicationId = "io.happyclaw.android"
         targetSdk = 35

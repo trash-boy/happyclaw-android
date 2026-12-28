@@ -1,6 +1,7 @@
 package io.happyclaw.design
 
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.compositeOver
 import androidx.compose.ui.graphics.luminance
 import io.happyclaw.domain.HappyClawColorScheme
 import org.junit.Assert.*
@@ -23,6 +24,24 @@ class HappyClawColorTokensTest {
             assertEquals(t.canvas, material.background)
             assertEquals(t.accent, material.primary)
             assertEquals(t.textPrimary, material.onSurface)
+        }
+    }
+
+    @Test
+    fun darkPalettesKeepMutedTextAndOutlinesLegibleOnEverySurface() {
+        for (scheme in HappyClawColorScheme.entries) {
+            val t = HappyClawColorTokens.resolve(scheme, true)
+            assertEquals(t.border, t.colorScheme().outline)
+            assertEquals(t.border, t.colorScheme().outlineVariant)
+            assertTrue("$scheme muted on canvas", contrast(t.textMuted, t.canvas) >= 7.0)
+            assertTrue("$scheme text hierarchy", t.textMuted.luminance() < t.textSecondary.luminance())
+            for (background in listOf(t.canvas, t.surface, t.elevated, t.codeBackground, t.userBubble)) {
+                for (text in listOf(t.textPrimary, t.textSecondary, t.textMuted)) {
+                    assertTrue("$scheme $text on $background", contrast(text, background) >= 4.5)
+                }
+                assertTrue("$scheme border on $background", contrast(t.border, background) >= 3.0)
+            }
+            assertTrue("$scheme selected card", contrast(t.textMuted, t.accentSoft.compositeOver(t.canvas)) >= 4.5)
         }
     }
 

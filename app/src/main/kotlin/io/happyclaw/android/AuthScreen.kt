@@ -22,6 +22,7 @@ import androidx.compose.ui.text.input.*
 import androidx.compose.ui.unit.dp
 import io.happyclaw.design.LocalCarMode
 import io.happyclaw.domain.AppearancePreferences
+import io.happyclaw.domain.HappyClawAppearanceMode
 import io.happyclaw.kit.ServerCapability
 import io.happyclaw.kit.ServerUrl
 
@@ -30,13 +31,14 @@ internal fun AppMessage.text(): String = if (detail == null) stringResource(reso
 
 @Composable
 internal fun ServerLoginScreen(model: AppViewModel, state: AppState, appearance: AppearancePreferences, scan: () -> Unit, openAppearance: () -> Unit, canScanQr: Boolean = true) {
-    LoginContent(state, scan, openAppearance, model::signIn, model::verify, model::cancelTwoFactor, model::enterDemo, canScanQr, model::incomingURL)
+    LoginContent(state, scan, openAppearance, model::signIn, model::verify, model::cancelTwoFactor, model::enterDemo,
+        canScanQr, model::incomingURL, model::setAppearanceMode)
 }
 
 @Composable
 internal fun LoginContent(state: AppState, scan: () -> Unit, openAppearance: () -> Unit,
     signIn: (String, String, String) -> Unit, verify: (String) -> Unit, cancelTwoFactor: () -> Unit, enterDemo: () -> Unit,
-    canScanQr: Boolean = true, pastePairing: (String) -> Unit = {}) {
+    canScanQr: Boolean = true, pastePairing: (String) -> Unit = {}, onModeChange: (HappyClawAppearanceMode) -> Unit = {}) {
     var server by rememberSaveable { mutableStateOf(state.serverURL) }
     var username by rememberSaveable { mutableStateOf("") }
     // Secrets intentionally stay out of saved instance state and disk snapshots.
@@ -60,6 +62,7 @@ internal fun LoginContent(state: AppState, scan: () -> Unit, openAppearance: () 
         runCatching { ServerUrl.normalize(server) }.getOrNull() != state.serverURL)
     LoginLayout(
         openAppearance = openAppearance,
+        onModeChange = onModeChange,
         enterDemo = enterDemo,
         pairing = { split ->
             if (pairingAvailable && canScanQr) {
@@ -153,6 +156,7 @@ internal fun LoginContent(state: AppState, scan: () -> Unit, openAppearance: () 
 @Composable
 private fun LoginLayout(
     openAppearance: () -> Unit,
+    onModeChange: (HappyClawAppearanceMode) -> Unit,
     enterDemo: () -> Unit,
     pairing: @Composable (split: Boolean) -> Unit,
     feedback: @Composable () -> Unit,
@@ -193,6 +197,9 @@ private fun LoginLayout(
                     if (!split) DemoButton(enterDemo)
                 }
             }
+        }
+        if (carMode) {
+            Box(Modifier.align(Alignment.TopStart).padding(12.dp)) { CarDayNightButton(onModeChange) }
         }
         Box(Modifier.align(Alignment.TopEnd).padding(12.dp)) {
             ActionIcon(Icons.Rounded.Palette, stringResource(R.string.appearance), onClick = openAppearance)
