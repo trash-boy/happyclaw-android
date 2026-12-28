@@ -1,15 +1,25 @@
 package io.happyclaw.android
 
 import android.content.ActivityNotFoundException
-import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.MutableState
 import kotlinx.coroutines.CancellationException
 import org.junit.Assert.*
 import org.junit.Test
 
 class SafePickerLauncherTest {
+    /**
+     * Plain MutableState double so JVM unit tests never write to Compose's GlobalSnapshotManager
+     * outside a Paparazzi RenderSession (which would leave `sent = true` and stall subsequent
+     * Paparazzi UI recomposition tests in the same test JVM).
+     */
+    private class FakeMutableState<T>(override var value: T) : MutableState<T> {
+        override fun component1(): T = value
+        override fun component2(): (T) -> Unit = { value = it }
+    }
+
     @Test
     fun missingPickerClearsTargetBeforeNotifyingAndAllowsRetry() {
-        val imageTarget = mutableStateOf<String?>(null)
+        val imageTarget = FakeMutableState<String?>(null)
         var notifications = 0
         imageTarget.launchPickerSafely("first", onUnavailable = {
             assertNull(imageTarget.value)
@@ -27,7 +37,7 @@ class SafePickerLauncherTest {
 
     @Test
     fun deniedFilePickerCanFailRepeatedlyWithoutRetainingAnUploadPath() {
-        val path = mutableStateOf<String?>(null)
+        val path = FakeMutableState<String?>(null)
         var notifications = 0
         for (directory in listOf("src", "")) {
             path.launchPickerSafely(directory, onUnavailable = { notifications++ }) {
@@ -41,7 +51,7 @@ class SafePickerLauncherTest {
 
     @Test
     fun successfulPhotoLaunchPreservesOriginalSessionUntilOneResultEvenOnDoubleTap() {
-        val imageTarget = mutableStateOf<Triple<String?, Any, Long>?>(null)
+        val imageTarget = FakeMutableState<Triple<String?, Any, Long>?>(null)
         val original = Triple<String?, Any, Long>("chat", Any(), 1L)
         var launches = 0
         imageTarget.launchPickerSafely(original, onUnavailable = { fail() }) { launches++ }
@@ -53,7 +63,7 @@ class SafePickerLauncherTest {
 
     @Test
     fun cancelledDocumentSelectionReleasesTargetAndRootIsAValidUploadPath() {
-        val path = mutableStateOf<String?>(null)
+        val path = FakeMutableState<String?>(null)
         val launches = mutableListOf<String>()
         path.launchPickerSafely("src", onUnavailable = { fail() }) { launches += "src" }
         // The result callback consumes the target even for a null document URI.
@@ -66,7 +76,7 @@ class SafePickerLauncherTest {
 
     @Test
     fun cancellationAndUnexpectedErrorsPropagateWithoutUnavailableMessage() {
-        val target = mutableStateOf<String?>(null)
+        val target = FakeMutableState<String?>(null)
         for (error in listOf(CancellationException(), IllegalStateException())) {
             val thrown = assertThrows(RuntimeException::class.java) {
                 target.launchPickerSafely("chat", onUnavailable = { fail() }) { throw error }
