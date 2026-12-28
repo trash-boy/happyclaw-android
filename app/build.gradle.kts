@@ -42,6 +42,21 @@ composeCompiler {
 
 kotlin { jvmToolchain(17) }
 
+if (jituo) {
+    val jituoSnapshotsDir = layout.projectDirectory.dir("src/test/snapshots-jituo").asFile
+    // Isolate Jituo car-variant Paparazzi goldens from phone goldens (`src/test/snapshots`).
+    // Register `doFirst` during script evaluation so PaparazziPlugin's later `onVariants` `doFirst`
+    // is prepended ahead of ours (LIFO), letting ours override `paparazzi.snapshot.dir` right
+    // before test execution.
+    tasks.withType<Test>().configureEach {
+        inputs.files(fileTree(jituoSnapshotsDir)).withPathSensitivity(PathSensitivity.RELATIVE)
+        doFirst {
+            jituoSnapshotsDir.mkdirs()
+            systemProperties["paparazzi.snapshot.dir"] = jituoSnapshotsDir.absolutePath
+        }
+    }
+}
+
 dependencies {
     implementation(project(":core:domain"))
     implementation(platform(libs.compose.bom))
