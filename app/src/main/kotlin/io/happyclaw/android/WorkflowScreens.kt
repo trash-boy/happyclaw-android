@@ -125,26 +125,29 @@ internal fun AdaptiveChat(state: AppState, store: WorkflowStore, select: (String
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun ColumnScope.ChatScreen(state: AppState, store: WorkflowStore, select: (String, String) -> Unit, compactHeight: Boolean = false) {
-    val chat = state.activeChat()
     val key = state.composerKey()
-    val context = LocalContext.current
+    val resolver = LocalContext.current.contentResolver
     val scope = rememberCoroutineScope()
-    var pickError by remember { mutableStateOf(false) }
+    var pickError by remember(key, store, store.generation) { mutableStateOf<Int?>(null) }
     // Capture target before asynchronous picker/codec work, so attachments never leak into another session.
-    var imageTarget by remember { mutableStateOf<Triple<String?, WorkflowStore, Long>?>(null) }
-    val photoPicker = rememberLauncherForActivityResult(ActivityResultContracts.PickMultipleVisualMedia(10)) { uris ->
+    var imageTarget by remember { mutableStateOf<Triple<String, WorkflowStore, Long>?>(null) }
+    val photoPicker = rememberLauncherForActivityResult(ActivityResultContracts.PickMultipleVisualMedia(AttachmentLimits.IMAGE_COUNT)) { uris ->
         val target = imageTarget
-        if (target != null) scope.launch {
-            uris.forEach { uri ->
-                try {
-                    val image = withContext(Dispatchers.IO) { context.contentResolver.openInputStream(uri)?.use { ChatImageCodec.encode(it.readBytes()) } }
-                    if (image == null) pickError = true
-                    else if (target.second.generation == target.third) target.second.addImage(image, target.first)
-                } catch (e: CancellationException) { throw e } catch (_: Exception) { pickError = true }
+        imageTarget = null
+        if (target != null && uris.isNotEmpty()) scope.launch {
+            val warning = target.second.importImages(target.first, target.third, uris) { uri, remaining ->
+                withContext(Dispatchers.IO) {
+                    val file = resolver.readPickedFile(uri, AttachmentLimits.IMAGE_BYTES)
+                    ensureActive()
+                    ChatImageCodec.encode(file.bytes, remaining)
+                }
             }
+            if (target.first == key && target.second === store && target.third == store.generation) pickError = warning
         }
     }
-    ChatConversation(state, store, select, pickError, compactHeight = compactHeight) {
+    ChatConversation(state, store, select, pickError, compactHeight = compactHeight, clearPickError = { pickError = null }) {
+        if (key == null) return@ChatConversation
+        pickError = null
         imageTarget = Triple(key, store, store.generation)
         photoPicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
     }
@@ -152,7 +155,15 @@ internal fun ColumnScope.ChatScreen(state: AppState, store: WorkflowStore, selec
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
-internal fun ColumnScope.ChatConversation(state: AppState, store: WorkflowStore, select: (String, String) -> Unit, pickError: Boolean = false, compactHeight: Boolean = false, attach: () -> Unit = {}) {
+internal fun ColumnScope.ChatConversation(
+    state: AppState,
+    store: WorkflowStore,
+    select: (String, String) -> Unit,
+    pickError: Int? = null,
+    compactHeight: Boolean = false,
+    clearPickError: () -> Unit = {},
+    attach: () -> Unit = {},
+) {
     val chat = state.activeChat()
     val key = state.composerKey()
     var inspector by remember { mutableStateOf(false) }
@@ -375,7 +386,7 @@ internal fun ColumnScope.ChatConversation(state: AppState, store: WorkflowStore,
                 }
             }
         }
-        if (pickError) Text(stringResource(R.string.image_failed), color = MaterialTheme.colorScheme.error)
+        pickError?.let { Text(stringResource(it), color = MaterialTheme.colorScheme.error) }
         val completionMatch = remember(chat.draft, state.workflow.skills, state.workflow.autocompleteFiles, state.workflow.files, state.data.selectedWorkspaceJid, state.data.selectedSessionId) {
             autocompleteMatches(chat.draft, state)
         }
@@ -383,7 +394,7 @@ internal fun ColumnScope.ChatConversation(state: AppState, store: WorkflowStore,
         FloatingComposer(chat, store, key, !state.offline && (!chat.sending || state.isDemo && chat.streaming),
             ServerCapability.followUps !in state.workflow.unsupported, store::draft,
             attach,
-            { store.send() }, { store.stop() }, { store.mode(it) }, { store.removeImage(it) },
+            { clearPickError(); store.send() }, { store.stop() }, { store.mode(it) }, { clearPickError(); store.removeImage(it) },
             compactHeight = imeOpen && compactHeight,
             applyCompletion = completionMatch?.let { (trigger, options) ->
                 options.firstOrNull()?.let { (_, replacement) ->
@@ -472,7 +483,7 @@ internal fun MessageCard(message: ChatMessage, state: AppState, store: WorkflowS
             else SelectionContainer { ChatMarkdown(message.content) }
             message.attachments.orEmpty().forEachIndexed { index, attachment ->
                 val bitmap by produceState<androidx.compose.ui.graphics.ImageBitmap?>(null, attachment.id) {
-                    value = withContext(Dispatchers.Default) { attachment.decodedData?.let(ChatImageCodec::preview) }
+                    value = withContext(Dispatchers.Default) { attachment.decodedData?.let { ChatImageCodec.preview(it, thumbnail = true) } }
                 }
                 bitmap?.let { Image(it, attachment.name ?: stringResource(R.string.original_image), Modifier.heightIn(max = 240.dp).fillMaxWidth().clickable { store.original(message, index) }) }
             }
@@ -1023,20 +1034,41 @@ internal fun WorkspacesScreen(state: AppState, store: WorkflowStore, select: (St
 private fun FilesBrowser(ws: String, sid: String, state: AppState, store: WorkflowStore, dismiss: () -> Unit = {}) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
-    var failed by remember { mutableStateOf(false) }
+    var fileError by remember(ws, sid) { mutableStateOf<Int?>(null) }
+    var reading by remember(ws, sid) { mutableStateOf(false) }
     val generation = remember { store.generation }
     // Capture destination directory before launching the document picker so foreground reconnects cannot redirect uploads.
     var uploadTargetPath by rememberSaveable(ws) { mutableStateOf("") }
-    val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri -> if (uri != null) scope.launch {
-        try {
-            val result = withContext(Dispatchers.IO) {
-                val name = context.contentResolver.query(uri, arrayOf(android.provider.OpenableColumns.DISPLAY_NAME), null, null, null)?.use { if (it.moveToFirst()) it.getString(0) else null } ?: uri.lastPathSegment ?: "file"
-                val bytes = context.contentResolver.openInputStream(uri)?.use { it.readBytes() } ?: error("read")
-                Triple(name, bytes, context.contentResolver.getType(uri) ?: "application/octet-stream")
+    val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri == null || reading || generation != store.generation) return@rememberLauncherForActivityResult
+        val destination = uploadTargetPath
+        reading = true
+        fileError = null
+        scope.launch {
+            try {
+                val file = context.contentResolver.readPickedFile(uri, AttachmentLimits.FILE_BYTES)
+                ensureActive()
+                if (generation != store.generation) return@launch
+                val upload = store.upload(ws, sid, file.name, file.bytes, file.mime, destination) ?: return@launch
+                try {
+                    upload.join()
+                } finally {
+                    if (!isActive) upload.cancel()
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: InputTooLarge) {
+                fileError = R.string.file_too_large
+            } catch (_: OutOfMemoryError) {
+                fileError = R.string.file_memory_low
+            } catch (e: Exception) {
+                e.rethrowIfCancellation()
+                fileError = R.string.file_failed
+            } finally {
+                reading = false
             }
-            if (generation == store.generation) store.upload(ws, sid, result.first, result.second, result.third, uploadTargetPath)
-        } catch (e: CancellationException) { throw e } catch (_: Exception) { failed = true }
-    } }
+        }
+    }
     var preview by remember(ws, sid) { mutableStateOf<MarkdownAsset.Workspace?>(null) }
     val mediaLoader = store.markdownImageLoader(context)
     preview?.let { asset ->
@@ -1047,8 +1079,9 @@ private fun FilesBrowser(ws: String, sid: String, state: AppState, store: Workfl
     FilesBrowserContent(
         path = path,
         entries = state.workflow.files[ws].orEmpty(),
-        uploading = "upload:$ws" in state.workflow.busy,
-        failed = failed,
+        uploading = reading || "upload:$ws" in state.workflow.busy,
+        failed = fileError != null,
+        failureMessage = fileError ?: R.string.file_failed,
         onNavigateParent = { store.files(ws, sid, path.substringBeforeLast('/', "")) },
         onUpload = { uploadTargetPath = path; picker.launch(arrayOf("*/*")) },
         onOpenEntry = { file ->
@@ -1070,6 +1103,7 @@ internal fun FilesBrowserContent(
     onOpenEntry: (WorkspaceFileEntry) -> Unit,
     onDismiss: () -> Unit = {},
     modifier: Modifier = Modifier,
+    failureMessage: Int = R.string.file_failed,
 ) {
     val tokens = LocalHappyClawTokens.current
     LazyColumn(
@@ -1147,7 +1181,7 @@ internal fun FilesBrowserContent(
         if (failed) {
             item(key = "error") {
                 Text(
-                    stringResource(R.string.file_failed),
+                    stringResource(failureMessage),
                     color = MaterialTheme.colorScheme.error,
                     style = MaterialTheme.typography.bodySmall,
                 )
