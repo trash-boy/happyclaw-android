@@ -68,6 +68,16 @@ class CarAdaptationAndHelpersTest {
         assertNotNull(autocompleteMatches("/dep", state))
     }
 
+    @Test fun compactImeRequiresAnOpenKeyboardAndEitherAShortPaneOrJituo() {
+        for (jituo in listOf(false, true)) {
+            assertFalse(useCompactIme(imeOpen = false, compactHeight = true, jituo = jituo))
+            assertFalse(useCompactIme(imeOpen = false, compactHeight = false, jituo = jituo))
+            assertTrue(useCompactIme(imeOpen = true, compactHeight = true, jituo = jituo))
+        }
+        assertFalse(useCompactIme(imeOpen = true, compactHeight = false, jituo = false))
+        assertTrue(useCompactIme(imeOpen = true, compactHeight = false, jituo = true))
+    }
+
     @Test fun splitSidebarStaysVisibleWithoutActiveConversation() {
         assertFalse(splitListHidden(putAway = false, hasConversation = true))
         assertTrue(splitListHidden(putAway = true, hasConversation = true))

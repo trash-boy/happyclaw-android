@@ -67,15 +67,16 @@ class JituoViewportSnapshotTest(viewport: Viewport) {
     @After fun restoreTimeZone() = TimeZone.setDefault(originalZone)
 
     @Test fun chat() = capture(PreviewScreen.ShellChat) { nodes, area ->
+        val expectSidebar = wide && ime == 0
         val editors = nodes.filter { it.config.contains(SemanticsProperties.EditableText) }
-        assertEquals("Only the wide window has a session search field", if (wide) 2 else 1, editors.size)
+        assertEquals("Wide window shows session search field when sidebar is open", if (expectSidebar) 2 else 1, editors.size)
         val editor = editors.maxBy { it.boundsInRoot.right }
         val input = editor.visible("composer", area)
         assertEquals(draft.orEmpty(), editor.config[SemanticsProperties.EditableText].text)
         val timeline = nodes.filter { it.config.contains(SemanticsActions.ScrollToIndex) }
             .maxBy { it.boundsInRoot.right }.visible("conversation", area)
         assertTrue(timeline.bottom <= input.top)
-        if (wide) {
+        if (expectSidebar) {
             val search = editors.minBy { it.boundsInRoot.left }.visible("session search", area)
             assertTrue(search.right <= timeline.left)
         }

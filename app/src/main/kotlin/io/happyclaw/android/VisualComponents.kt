@@ -186,22 +186,16 @@ internal fun SessionRow(
     selected: Boolean,
     select: () -> Unit,
     pin: () -> Unit,
-    rename: (String) -> Unit = {},
+    rename: () -> Unit,
     messages: List<ChatMessage> = emptyList(),
     containerColor: Color = MaterialTheme.colorScheme.surfaceContainerLow,
 ) {
-    var renaming by remember { mutableStateOf(false) }
-    var name by remember { mutableStateOf("") }
     SessionRowContent(session, selected, select, messages, containerColor) { expanded, dismiss ->
         DropdownMenu(expanded, dismiss) {
             DropdownMenuItem(text = { Text(stringResource(if (session.isPinned) R.string.unpin else R.string.pin)) }, onClick = { dismiss(); pin() })
-            if (session.canRename && ws.readOnly != true) DropdownMenuItem(text = { Text(stringResource(R.string.rename)) }, onClick = { dismiss(); name = session.name; renaming = true })
+            if (session.canRename && ws.readOnly != true) DropdownMenuItem(text = { Text(stringResource(R.string.rename)) }, onClick = { dismiss(); rename() })
         }
     }
-    if (renaming) AppAlertDialog(onDismissRequest = { renaming = false }, title = { Text(stringResource(R.string.rename_session)) },
-        text = { OutlinedTextField(name, { name = it.take(40) }, singleLine = true, label = { Text(stringResource(R.string.name)) }) },
-        confirmButton = { TextButton(onClick = { rename(name); renaming = false }, enabled = name.isNotBlank()) { Text(stringResource(R.string.save)) } },
-        dismissButton = { TextButton(onClick = { renaming = false }) { Text(stringResource(R.string.cancel)) } })
 }
 
 @OptIn(ExperimentalFoundationApi::class)

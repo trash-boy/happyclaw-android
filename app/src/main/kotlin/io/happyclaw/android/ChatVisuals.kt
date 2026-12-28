@@ -139,8 +139,15 @@ internal fun FloatingComposer(chat: ChatSessionState, store: WorkflowStore, targ
             val actionLabel = stringResource(if (stopping) R.string.stop else R.string.send)
             val actionEnabled = stopping || canSendNow
             val action = { haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove); if (stopping) stop() else send() }
+            // The composer is measured before the weighted timeline. Leave space for messages
+            // even when a multiline draft sits above a second row of controls.
+            val shortEditor = compactHeight && maxHeight < 200.dp && (stackedCarActions || (stopping && followUpsSupported))
             val editorModifier = Modifier
-                .heightIn(min = if (stackedCarActions) 44.dp else 0.dp, max = if (compactHeight) 80.dp else 168.dp)
+                .heightIn(min = if (stackedCarActions) 44.dp else 0.dp, max = when {
+                    shortEditor -> 48.dp
+                    compactHeight -> 80.dp
+                    else -> 168.dp
+                })
                 .padding(horizontal = if (stackedCarActions) 8.dp else 0.dp, vertical = 8.dp)
                 .focusRequester(inputFocus)
                 .onPreviewKeyEvent { event ->
@@ -171,7 +178,7 @@ internal fun FloatingComposer(chat: ChatSessionState, store: WorkflowStore, targ
                     } else false
                 }
                 .semantics { contentDescription = inputLabel }
-            Column(Modifier.padding(8.dp).animateContentSize(), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            Column(Modifier.padding(horizontal = 8.dp, vertical = if (shortEditor) 2.dp else 8.dp).animateContentSize(), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 Column(
                     modifier = Modifier.fillMaxWidth(),
                     verticalArrangement = Arrangement.spacedBy(4.dp),

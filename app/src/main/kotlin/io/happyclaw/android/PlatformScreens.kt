@@ -212,6 +212,23 @@ private fun platformBadge(destination: PlatformDestination, state: AppState): St
     }
 }
 
+/** Only searchable pages need the post-inset height. Keep other pages in the normal composition pass. */
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun PlatformPageLayout(searchable: Boolean, limitWidth: Boolean, content: @Composable ColumnScope.(Boolean) -> Unit) {
+    val modifier = Modifier.fillMaxSize().padding(horizontal = 16.dp).centeredListWidth(limitWidth)
+    val spacing = Arrangement.spacedBy(8.dp)
+    if (searchable) {
+        BoxWithConstraints(Modifier.fillMaxSize()) {
+            // The full memory header needs roughly 330dp plus room for the first result.
+            val compact = useCompactIme(WindowInsets.isImeVisible, compactHeight = maxHeight < 480.dp)
+            Column(modifier.padding(vertical = if (compact) 4.dp else 16.dp), verticalArrangement = spacing) { content(compact) }
+        }
+    } else {
+        Column(modifier.padding(vertical = 16.dp), verticalArrangement = spacing) { content(false) }
+    }
+}
+
 @Composable
 internal fun PlatformPage(destination: PlatformDestination?, inbox: Boolean, state: AppState, store: PlatformStore, back: () -> Unit, selectSession: (String, String) -> Unit) {
     var query by rememberSaveable { mutableStateOf("") }
@@ -246,11 +263,20 @@ internal fun PlatformPage(destination: PlatformDestination?, inbox: Boolean, sta
         PlatformDestination.skills, PlatformDestination.mcpServers, PlatformDestination.channels -> true
         else -> false
     }
-    Column(Modifier.fillMaxSize().padding(16.dp).centeredListWidth(limitWidth), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        Row { ActionIcon(Icons.Rounded.ArrowBack, stringResource(R.string.back), onClick = back); Spacer(Modifier.weight(1f)); ActionIcon(Icons.Rounded.Refresh, stringResource(R.string.platform_refresh)) { if (inbox) store.inbox(true) else destination?.let { store.load(it, true) } } }
-        Text(stringResource(if (inbox) R.string.platform_inbox else FeatureRegistry.descriptor(destination!!)!!.titleResource()), style = MaterialTheme.typography.titleLarge)
-        DomainMessages(state, cap?.name ?: "workItems", "inbox")
-        if (cap in state.workflow.unsupported) { Text(stringResource(R.string.server_unsupported)); if (destination != PlatformDestination.monitor && destination != PlatformDestination.usage) return@Column }
+    val searchable = cap !in state.workflow.unsupported && when (destination) {
+        PlatformDestination.usage, PlatformDestination.monitor, PlatformDestination.webParityRegistry -> false
+        else -> true
+    }
+    PlatformPageLayout(searchable, limitWidth) { compactIme ->
+        if (!compactIme) {
+            Row { ActionIcon(Icons.Rounded.ArrowBack, stringResource(R.string.back), onClick = back); Spacer(Modifier.weight(1f)); ActionIcon(Icons.Rounded.Refresh, stringResource(R.string.platform_refresh)) { if (inbox) store.inbox(true) else destination?.let { store.load(it, true) } } }
+            Text(stringResource(if (inbox) R.string.platform_inbox else FeatureRegistry.descriptor(destination!!)!!.titleResource()), style = MaterialTheme.typography.titleLarge)
+            DomainMessages(state, cap?.name ?: "workItems", "inbox")
+            if (cap in state.workflow.unsupported) {
+                Text(stringResource(R.string.server_unsupported))
+                if (destination != PlatformDestination.monitor && destination != PlatformDestination.usage) return@PlatformPageLayout
+            }
+        }
         val empty = when (destination) {
             PlatformDestination.memory -> state.platform.memories.isEmpty()
             PlatformDestination.workItems -> state.workflow.workItems.isEmpty()
@@ -261,24 +287,46 @@ internal fun PlatformPage(destination: PlatformDestination?, inbox: Boolean, sta
             PlatformDestination.monitor -> state.platform.monitor == null
             else -> false
         }
-        if (empty && cap?.name in state.platform.busy) LoadingSkeleton()
+        val loading = empty && cap?.name in state.platform.busy
+        if (loading && !compactIme) LoadingSkeleton()
         when (destination) {
             PlatformDestination.usage -> UsagePage(state) { store.load(PlatformDestination.usage, true) }
             PlatformDestination.monitor -> MonitorPage(state)
             PlatformDestination.webParityRegistry -> ParityPage()
             else -> {
-                OutlinedTextField(query, { query = it }, label = { Text(stringResource(if (destination == PlatformDestination.memory) R.string.memory_search else R.string.platform_search_items)) }, modifier = Modifier.fillMaxWidth())
-                if (destination == PlatformDestination.memory) {
-                    if (ws == null) { Text(stringResource(R.string.memory_no_workspace)); return@Column }
+                val memory = destination == PlatformDestination.memory
+                val results = rememberLazyListState()
+                // Keep the field at one composition site so changing the header never interrupts input.
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    if (compactIme) ActionIcon(Icons.Rounded.ArrowBack, stringResource(R.string.back), onClick = back)
+                    OutlinedTextField(
+                        query, { query = it; results.requestScrollToItem(0) },
+                        label = { Text(stringResource(if (memory) R.string.memory_search else R.string.platform_search_items), maxLines = 1) },
+                        modifier = Modifier.weight(1f), singleLine = true,
+                    )
+                    if (compactIme && memory && ws != null) {
+                        ActionIcon(Icons.Rounded.Search, stringResource(R.string.platform_search_go)) { store.memories(query) }
+                    }
+                }
+                if (memory && ws == null) { Text(stringResource(R.string.memory_no_workspace)); return@PlatformPageLayout }
+                val actionsUnsupported = memory && ServerCapability.memoryActions in state.workflow.unsupported
+                if (memory && !compactIme) {
                     Row(Modifier.horizontalScroll(rememberScrollState())) {
                         TextButton(onClick = { store.memories(query) }) { Text(stringResource(R.string.platform_search_go)) }
                         TextButton(onClick = { adding = true }) { Text(stringResource(R.string.memory_add)) }
                     }
                     ChoicePicker(stringResource(R.string.memory_kind), selectedKind, listOf(null) + MemoryKind.entries.map { it.name }, { name -> stringResource(name?.let { MemoryKind.valueOf(it).label() } ?: R.string.memory_all) }) { selectedKind = it }
                     DomainMessages(state, "memory", "memoryAction")
-                    if (ServerCapability.memoryActions in state.workflow.unsupported) Text(stringResource(R.string.server_unsupported))
+                    if (actionsUnsupported) Text(stringResource(R.string.server_unsupported))
                 }
-                LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                LazyColumn(state = results, verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    if (compactIme) {
+                        // Messages and loading indicators must scroll too, even for a long server error.
+                        val keys = listOfNotNull(cap?.name ?: "workItems", "inbox", if (memory) "memoryAction" else null)
+                        if (keys.any { it in state.platform.errors }) item { DomainMessages(state, *keys.toTypedArray()) }
+                        if (actionsUnsupported) item { Text(stringResource(R.string.server_unsupported)) }
+                        if (loading) item { LoadingSkeleton() }
+                    }
                     when (destination) {
                         PlatformDestination.memory -> {
                             val values = state.platform.memories.filter { (selectedKind == null || it.kind.name == selectedKind) && (it.title.contains(query, true) || it.content.contains(query, true)) }
