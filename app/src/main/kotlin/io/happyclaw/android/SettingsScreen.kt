@@ -110,7 +110,7 @@ internal fun AppearanceScreen(preferences: AppearancePreferences, update: (Appea
                     Modifier.widthIn(max = 1240.dp).fillMaxSize().padding(start = 24.dp, end = 24.dp, top = 16.dp),
                     verticalArrangement = Arrangement.spacedBy(16.dp),
                 ) {
-                    AppearanceHeader(back)
+                    PageTopBar(stringResource(R.string.appearance), back)
                     Row(Modifier.weight(1f).fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(24.dp)) {
                         Column(
                             Modifier.weight(0.38f).fillMaxHeight().verticalScroll(rememberScrollState()).padding(bottom = 16.dp),
@@ -132,19 +132,11 @@ internal fun AppearanceScreen(preferences: AppearancePreferences, update: (Appea
                 Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp),
                 verticalArrangement = Arrangement.spacedBy(16.dp),
             ) {
-                AppearanceHeader(back)
+                PageTopBar(stringResource(R.string.appearance), back)
                 AppearancePreviewCard(preferences)
                 AppearanceControls(preferences, update)
             }
         }
-    }
-}
-
-@Composable
-private fun AppearanceHeader(back: () -> Unit) {
-    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-        ActionIcon(Icons.Rounded.ArrowBack, stringResource(R.string.back), onClick = back)
-        Text(stringResource(R.string.appearance), style = MaterialTheme.typography.titleLarge)
     }
 }
 
@@ -415,10 +407,7 @@ internal fun AccountContent(
             Modifier.widthIn(max = 720.dp).fillMaxWidth().verticalScroll(rememberScrollState()).padding(vertical = 16.dp),
             verticalArrangement = Arrangement.spacedBy(16.dp),
         ) {
-            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                ActionIcon(Icons.Rounded.ArrowBack, stringResource(R.string.back), onClick = back)
-                Text(stringResource(R.string.settings), style = MaterialTheme.typography.titleLarge)
-            }
+            PageTopBar(stringResource(R.string.settings), back)
             AccountSection(R.string.account_info, Icons.Rounded.PersonOutline) {
                 val user = state.currentUser
                 val name = user?.displayName?.takeIf { it.isNotBlank() } ?: user?.username

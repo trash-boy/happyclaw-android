@@ -13,6 +13,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.ComposeView
 import androidx.compose.ui.platform.ViewRootForTest
 import androidx.compose.ui.semantics.*
+import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleRegistry
@@ -24,6 +25,7 @@ import com.android.resources.Density
 import com.android.resources.ScreenOrientation
 import io.happyclaw.design.HappyClawTheme
 import io.happyclaw.domain.AppearancePreferences
+import io.happyclaw.kit.CredentialApp
 import org.junit.Assert.*
 import org.junit.Rule
 import org.junit.Test
@@ -84,6 +86,8 @@ class PlatformAdaptiveUiTest {
         }) { step, nodes ->
             val detail = nodes.firstOrNull { it.hasText("IDENTITY · 身份与职责") }
             val listVisible = nodes.any { it.hasText("⚡ 运维值守") }
+            if (detail != null) nodes.checkTopBar("✦ 客户端架构师", refresh = false)
+            else assertFalse(nodes.any { it.describes("返回") })
             when (step) {
                 0, 2 -> {
                     assertTrue(listVisible)
@@ -113,6 +117,78 @@ class PlatformAdaptiveUiTest {
                     assertFalse(dispatcher.hasEnabledCallbacks())
                 }
             }
+        }
+    }
+
+    @Test fun memoryDetail() = checkDetail(
+        PreviewScreen.Memory, "工作区记忆", designPreviewState().platform.memories.first().title, "记忆详情",
+    )
+
+    @Test fun workDetail() = checkDetail(
+        PreviewScreen.WorkItems, "工作项队列", designPreviewState().workflow.workItems.first().title,
+    )
+
+    @Test fun automationRuns() = checkDetail(
+        PreviewScreen.Inbox, "待处理收件箱", designPreviewState().data.automations.first().name, refresh = true,
+    )
+
+    private fun checkDetail(screen: PreviewScreen, title: String, item: String, detail: String = item, refresh: Boolean = false) {
+        var width by mutableStateOf(320.dp)
+        render(4, { Box(Modifier.width(width)) { DesignPreview(screen, dark = true) } }) { step, nodes ->
+            if (step == 1 || step == 2) {
+                // The work and automation fixtures have long names. Both must fit in full after resizing.
+                nodes.checkTopBar(detail, refresh, ellipsized = step == 1 && screen != PreviewScreen.Memory)
+                assertFalse(nodes.any { it.config.contains(SemanticsProperties.EditableText) })
+                if (step == 1) width = 1100.dp
+                else assertTrue(nodes.iconButton("返回").config[SemanticsActions.OnClick].action!!.invoke())
+            } else {
+                nodes.checkTopBar(title, refresh = true)
+                val card = nodes.clickable(item)
+                if (step == 0) assertTrue(card.config[SemanticsActions.OnClick].action!!.invoke())
+            }
+        }
+    }
+
+    @Test fun vaultKeepsActionsVisibleForLongTitlesAndDisablesRefreshWhileBusy() {
+        val name = "很长的应用名称".repeat(20)
+        var busy by mutableStateOf(true)
+        var backs = 0
+        var refreshes = 0
+        render(2, {
+            HappyClawTheme(AppearancePreferences(), carMode = true) {
+                Box(Modifier.width(320.dp)) {
+                    VaultContent(
+                        VaultState(selected = CredentialApp("id", name, "app"), busy = busy), audit = !busy,
+                        back = { backs++ }, refresh = { refreshes++ },
+                    )
+                }
+            }
+        }) { step, nodes ->
+            val loading = step == 0
+            nodes.checkTopBar(if (loading) name else "审计记录", refresh = true, ellipsized = loading)
+            val refresh = nodes.iconButton("刷新")
+            assertEquals(loading, refresh.config.contains(SemanticsProperties.Disabled))
+            assertTrue(refresh.boundsInRoot.right <= 320f)
+            if (loading) {
+                assertTrue(nodes.iconButton("返回").config[SemanticsActions.OnClick].action!!.invoke())
+                busy = false
+            } else {
+                assertTrue(refresh.config[SemanticsActions.OnClick].action!!.invoke())
+            }
+        }
+        assertEquals(1, backs)
+        assertEquals(1, refreshes)
+    }
+
+    @Test fun settingsWithoutActionsFitBothPaneWidths() {
+        var wide by mutableStateOf(true)
+        render(2, {
+            Box(Modifier.width(if (wide) 1100.dp else 320.dp)) {
+                DesignPreview(PreviewScreen.Appearance, dark = wide)
+            }
+        }) { _, nodes ->
+            nodes.checkTopBar("外观与主题", refresh = false)
+            wide = false
         }
     }
 
@@ -148,6 +224,32 @@ class PlatformAdaptiveUiTest {
             if (step == 0) width = 393.dp
         }
     }
+
+    private fun List<SemanticsNode>.checkTopBar(title: String, refresh: Boolean, ellipsized: Boolean = false) {
+        assertFalse(any { it.hasText("返回") })
+        val back = iconButton("返回").boundsInRoot
+        // In the two-pane agent view the selected list item has the same name as the title.
+        val text = single { it.hasText(title) && it.boundsInRoot.left >= back.right }
+        val bounds = text.boundsInRoot
+        assertTrue(back.width > 0 && bounds.width > 0)
+        assertEquals(back.center.y, bounds.center.y, 1f)
+        val layouts = mutableListOf<TextLayoutResult>()
+        assertTrue(text.config[SemanticsActions.GetTextLayoutResult].action!!.invoke(layouts))
+        assertEquals(1, layouts.single().lineCount)
+        assertEquals(ellipsized, layouts.single().isLineEllipsized(0))
+        assertEquals(refresh, any { it.describes("刷新") })
+        if (refresh) {
+            val action = iconButton("刷新").boundsInRoot
+            assertTrue(bounds.right <= action.left && action.width > 0)
+            assertEquals(back.center.y, action.center.y, 1f)
+        }
+    }
+
+    private fun SemanticsNode.describes(label: String) =
+        config.getOrNull(SemanticsProperties.ContentDescription)?.contains(label) == true
+
+    private fun List<SemanticsNode>.iconButton(label: String) =
+        generateSequence(single { it.describes(label) }) { it.parent }.first { it.config.contains(SemanticsActions.OnClick) }
 
     private fun SemanticsNode.hasText(label: String) =
         config.getOrNull(SemanticsProperties.Text)?.any { it.text == label } == true

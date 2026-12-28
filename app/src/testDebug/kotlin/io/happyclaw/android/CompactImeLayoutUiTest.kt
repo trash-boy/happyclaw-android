@@ -257,6 +257,12 @@ class CompactImeLayoutUiTest {
             SnapshotWindowInsets(imeBottom = ime, landscape = true) { DesignPreview(PreviewScreen.Skills, dark = true) }
         }) { step, nodes ->
             val field = nodes.single { it.config.contains(SemanticsProperties.EditableText) }
+            val back = nodes.single { it.description("返回") }.boundsInRoot
+            if (step == 1) {
+                assertTrue(back.right <= field.boundsInRoot.left)
+                assertEquals(field.boundsInRoot.center.y, back.center.y, 1f)
+                assertFalse(nodes.any { it.text("Skills 技能库") })
+            }
             if (step == 0) {
                 assertEquals(!BuildConfig.JITUO, nodes.any { it.description("刷新") })
                 field.setText("浏览器")
