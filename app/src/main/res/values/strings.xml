@@ -176,6 +176,7 @@
     <string name="reset_model">恢复默认模型</string>
     <string name="model_unavailable">连接不可用或需要重新授权</string>
     <string name="search_workspaces">搜索工作区或会话</string>
+    <string name="clear_search">清空搜索</string>
     <string name="new_session">新建会话</string>
     <string name="pin">置顶</string>
     <string name="unpin">取消置顶</string>

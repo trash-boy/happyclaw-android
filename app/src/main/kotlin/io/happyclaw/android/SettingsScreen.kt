@@ -6,6 +6,7 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
@@ -85,16 +86,41 @@ private fun HCBrandAccentPreset.label() = when (this) {
     HCBrandAccentPreset.emerald -> R.string.accent_emerald
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun <T> ChoicePicker(title: String, selected: T, choices: List<T>, label: @Composable (T) -> String, select: (T) -> Unit) {
-    var expanded by remember { mutableStateOf(false) }
-    Column {
+    if (choices.isEmpty()) return
+    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
         Text(title, style = MaterialTheme.typography.labelLarge)
-        Box {
-            OutlinedButton(onClick = { expanded = true }, Modifier.fillMaxWidth()) { Text(label(selected)) }
-            DropdownMenu(expanded, { expanded = false }) {
+        if (choices.size <= 4) {
+            FlowRow(Modifier.selectableGroup(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 choices.forEach { option ->
-                    DropdownMenuItem(text = { Text(label(option)) }, onClick = { expanded = false; select(option) })
+                    val active = option == selected
+                    FilterChip(
+                        selected = active,
+                        onClick = { select(option) },
+                        label = { Text(label(option)) },
+                        leadingIcon = if (active) {
+                            { Icon(Icons.Rounded.Check, null, Modifier.size(FilterChipDefaults.IconSize)) }
+                        } else null,
+                    )
+                }
+            }
+        } else {
+            var expanded by remember { mutableStateOf(false) }
+            Box {
+                FilledTonalButton(onClick = { expanded = true }) {
+                    Text(label(selected), Modifier.weight(1f, fill = false), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Spacer(Modifier.width(8.dp))
+                    Icon(
+                        if (expanded) Icons.Rounded.ArrowDropUp else Icons.Rounded.ArrowDropDown,
+                        stringResource(if (expanded) R.string.message_collapse else R.string.message_expand),
+                    )
+                }
+                DropdownMenu(expanded, { expanded = false }) {
+                    choices.forEach { option ->
+                        DropdownMenuItem(text = { Text(label(option)) }, onClick = { expanded = false; select(option) })
+                    }
                 }
             }
         }
