@@ -7,6 +7,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.ComposeView
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.ViewRootForTest
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.*
@@ -43,19 +44,31 @@ class SessionInspectorViewportTest(private val car: Boolean, private val dark: B
         theme = "android:style/Theme.Material.Light.NoActionBar", snapshotHandler = HtmlReportWriter(),
     )
 
-    @Test fun compactHandleAndInspectorActionsFitBeforeScrolling() {
+    @Test fun compactHandleAndInspectorActionsFitBeforeScrolling() = checkInspector(fullHeight = false)
+
+    @Test fun fullHeightSheetKeepsSystemBarsAndCutoutsOutsideTheHeader() = checkInspector(fullHeight = true)
+
+    private fun checkInspector(fullHeight: Boolean) {
         val chat = designPreviewState().activeChat()
         val workspace = HappyClawFixtures.workspaces.first()
         val mode = if (dark) HappyClawAppearanceMode.dark else HappyClawAppearanceMode.light
         var opened = false
+        var status = -1
+        val sideCutout = car && fullHeight
         val view = ComposeView(paparazzi.context).apply { setContent {
-            HappyClawTheme(AppearancePreferences(appearanceMode = mode), carMode = car) {
-                // Render the two real sheet slots together in one Paparazzi root, above the navigation bar.
-                Box(Modifier.fillMaxSize().padding(bottom = 24.dp), contentAlignment = Alignment.BottomCenter) {
-                    Surface(Modifier.widthIn(max = 640.dp).fillMaxWidth().testTag("sheet")) {
-                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                            SheetDragHandle()
-                            SessionInspectorContent(workspace, chat, emptySet(), onDismiss = {}, onOpenModels = { opened = true })
+            SnapshotWindowInsets(landscape = sideCutout, onInsets = { top, _ -> status = top }) {
+                HappyClawTheme(AppearancePreferences(appearanceMode = mode), carMode = car) {
+                    // Check the raw value too, before the outer modifier consumes the top inset.
+                    val contentInsets = sheetContentWindowInsets
+                    assertEquals(0, contentInsets.getTop(LocalDensity.current))
+                    Box(Modifier.fillMaxSize().sheetTopPadding(), contentAlignment = Alignment.BottomCenter) {
+                        val size = Modifier.widthIn(max = 640.dp).fillMaxWidth()
+                        Surface((if (fullHeight) size.fillMaxHeight() else size).testTag("sheet")) {
+                            Column(Modifier.windowInsetsPadding(contentInsets).testTag("content"),
+                                horizontalAlignment = Alignment.CenterHorizontally) {
+                                SheetDragHandle()
+                                SessionInspectorContent(workspace, chat, emptySet(), onDismiss = {}, onOpenModels = { opened = true })
+                            }
                         }
                     }
                 }
@@ -64,14 +77,23 @@ class SessionInspectorViewportTest(private val car: Boolean, private val dark: B
         val root = object : FrameLayout(paparazzi.context) {
             override fun dispatchDraw(canvas: Canvas) {
                 super.dispatchDraw(canvas)
+                if (status != 24) return // Wait for the synthetic system bars and cutout.
                 val density = view.resources.displayMetrics.density
                 val owner = (view.getChildAt(0) as ViewRootForTest).semanticsOwner
                 val nodes = descendants(owner.unmergedRootSemanticsNode)
                 val sheet = nodes.single { it.config.getOrNull(SemanticsProperties.TestTag) == "sheet" }.boundsInRoot
+                val content = nodes.single { it.config.getOrNull(SemanticsProperties.TestTag) == "content" }.boundsInRoot
+                val safeTop = if (sideCutout) 24f else 32f
+                if (fullHeight) assertEquals(safeTop, sheet.top, 1f) else assertTrue(sheet.top > safeTop)
+                assertEquals(view.height.toFloat(), sheet.bottom, 1f)
+                assertEquals(24f, sheet.bottom - content.bottom, 1f)
+                assertEquals(if (sideCutout) 32f else 0f, content.left - sheet.left, 1f)
+                assertEquals(sheet.right, content.right, 1f)
                 val handle = nodes.single {
                     it.config.getOrNull(SemanticsProperties.ContentDescription)?.contains(context.getString(R.string.sheet_drag_handle)) == true
                 }.boundsInRoot
-                assertEquals(sheet.center.x, handle.center.x, 1f)
+                if (!sideCutout) assertEquals(sheet.center.x, handle.center.x, 1f)
+                assertEquals(content.center.x, handle.center.x, 1f)
                 assertEquals(8f * density, handle.top - sheet.top, 1f)
                 assertEquals(4f * density, handle.height, 1f)
                 val pane = nodes.single { it.config.contains(SemanticsProperties.VerticalScrollAxisRange) }
@@ -95,6 +117,7 @@ class SessionInspectorViewportTest(private val car: Boolean, private val dark: B
                     assertEquals("Clipped horizontally", node.size.width.toFloat(), bounds.width, 1f)
                     assertEquals("Clipped vertically", node.size.height.toFloat(), bounds.height, 1f)
                     assertTrue(bounds.top >= sheet.top && bounds.bottom <= sheet.bottom)
+                    assertTrue(bounds.left >= content.left && bounds.right <= content.right && bounds.bottom <= content.bottom)
                 }
                 assertTrue(rows.zipWithNext().all { (a, b) -> a.boundsInRoot.bottom <= b.boundsInRoot.top })
                 assertTrue(model.config[SemanticsActions.OnClick].action!!.invoke())
@@ -102,6 +125,7 @@ class SessionInspectorViewportTest(private val car: Boolean, private val dark: B
         }
         root.addView(view)
         paparazzi.snapshot(root)
+        assertEquals("Status bar inset", 24, status)
         assertTrue("The visible model button must open the picker", opened)
     }
 

@@ -35,6 +35,13 @@ internal fun InsetDialog(onDismissRequest: () -> Unit, content: @Composable () -
     }
 }
 
+// Constrain tall sheets from outside. Material applies content insets above the drag handle too.
+@Composable
+internal fun Modifier.sheetTopPadding(): Modifier = windowInsetsPadding(appSystemInsets.only(WindowInsetsSides.Top))
+
+internal val sheetContentWindowInsets: WindowInsets
+    @Composable get() = appSystemInsets.only(WindowInsetsSides.Horizontal + WindowInsetsSides.Bottom)
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun InsetBottomSheet(
@@ -42,13 +49,13 @@ internal fun InsetBottomSheet(
     skipPartiallyExpanded: Boolean = false,
     content: @Composable ColumnScope.() -> Unit,
 ) {
-    // Material 3 handles IME on the whole sheet window. Include top and horizontal cutouts as
-    // well as the bottom system bar in its content padding, including for scrollable forms.
+    // Material 3 handles IME on the whole sheet window.
     ModalBottomSheet(
         onDismissRequest = onDismissRequest,
+        modifier = Modifier.sheetTopPadding(),
         sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = skipPartiallyExpanded),
         dragHandle = { SheetDragHandle() },
-        contentWindowInsets = { appSystemInsets },
+        contentWindowInsets = { sheetContentWindowInsets },
     ) {
         DialogSystemBars()
         content()
