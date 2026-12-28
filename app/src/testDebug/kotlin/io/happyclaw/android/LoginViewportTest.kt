@@ -91,6 +91,20 @@ class LoginViewportTest(private val scenario: Scenario) {
         assertTrue(login.config.contains(SemanticsProperties.Disabled))
         assertFalse(pair.config.contains(SemanticsProperties.Disabled))
         assertFalse(demo.config.contains(SemanticsProperties.Disabled))
+        // Measure the controls themselves even when the IME clips the password field.
+        val density = scenario.dpi / 160f
+        val iconPx = (if (scenario.car) 24 else 20) * density
+        for (label in listOf(R.string.appearance, R.string.show_password)) {
+            val description = paparazzi.context.getString(label)
+            val icon = nodes.single { it.config.getOrNull(SemanticsProperties.ContentDescription)?.contains(description) == true }
+            assertEquals(description, iconPx, icon.size.width.toFloat(), .5f)
+            assertEquals(description, iconPx, icon.size.height.toFloat(), .5f)
+            if (scenario.car) {
+                val target = generateSequence(icon) { it.parent }.first { it.config.contains(SemanticsActions.OnClick) }
+                val minimum = (56 * density + .5f).toInt()
+                assertTrue("$description target ${target.size}", target.size.width >= minimum && target.size.height >= minimum)
+            }
+        }
         val scroll = pane.config[SemanticsProperties.VerticalScrollAxisRange]
         assertEquals(0f, scroll.value(), 0f)
         if (scenario.ime > 0) {

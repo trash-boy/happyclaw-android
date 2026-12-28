@@ -20,8 +20,11 @@ import androidx.compose.foundation.selection.selectable
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontFamily
+import io.happyclaw.design.CockpitMetrics
 import io.happyclaw.design.LocalCarMode
+import io.happyclaw.design.LocalCockpitMetrics
 import io.happyclaw.design.LocalHappyClawTokens
+import io.happyclaw.design.cockpitAction
 import androidx.compose.foundation.focusGroup
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.Image
@@ -587,7 +590,7 @@ internal fun StepsDisclosure(steps: List<StreamingStep>, initiallyExpanded: Bool
             TraceHeader(steps.size, expanded) { expanded = !expanded }
             if (expanded) { Steps(steps, answer, includeQuestions = false) }
             val questions = steps.flatMap { it.questions.orEmpty() }
-            if (questions.isNotEmpty()) PaperCard { ApprovalQuestions(questions, answer) }
+            if (questions.isNotEmpty()) ApprovalCard(questions, answer)
         }
     }
 }
@@ -627,11 +630,19 @@ private fun Steps(steps: List<StreamingStep>, answer: (String) -> Unit, includeQ
         }
     }
     val questions = steps.flatMap { it.questions.orEmpty() }
-    if (includeQuestions && questions.isNotEmpty()) PaperCard { ApprovalQuestions(questions, answer) }
+    if (includeQuestions && questions.isNotEmpty()) ApprovalCard(questions, answer)
+}
+
+@Composable
+private fun ApprovalCard(questions: List<StepQuestion>, answer: (String) -> Unit) {
+    val spacing = maxOf(8.dp, LocalCockpitMetrics.current.actionSpacing)
+    PaperCard(verticalArrangement = Arrangement.spacedBy(spacing)) { ApprovalQuestions(questions, answer) }
 }
 
 @Composable
 private fun ApprovalQuestions(questions: List<StepQuestion>, answer: (String) -> Unit) {
+    val metrics = LocalCockpitMetrics.current
+    val carMode = metrics == CockpitMetrics.Cockpit
     var picks by rememberSaveable(questions) { mutableStateOf(mapOf<Int, Set<Int>>()) }
     var custom by rememberSaveable(questions) { mutableStateOf(mapOf<Int, String>()) }
     questions.forEachIndexed { index, question ->
@@ -641,7 +652,9 @@ private fun ApprovalQuestions(questions: List<StepQuestion>, answer: (String) ->
                 val current = picks[index].orEmpty()
                 picks = picks + (index to if (question.multiSelect) if (optionIndex in current) current - optionIndex else current + optionIndex else setOf(optionIndex))
                 if (!question.multiSelect) custom = custom + (index to "")
-            }) {
+            }.cockpitAction().padding(vertical = if (carMode) 8.dp else 0.dp),
+                verticalAlignment = if (carMode) Alignment.CenterVertically else Alignment.Top,
+                horizontalArrangement = Arrangement.spacedBy(metrics.actionSpacing)) {
                 Checkbox(optionIndex in picks[index].orEmpty(), onCheckedChange = null)
                 Column {
                     Text(option)
@@ -654,7 +667,7 @@ private fun ApprovalQuestions(questions: List<StepQuestion>, answer: (String) ->
             if (!question.multiSelect && it.isNotBlank()) picks = picks + (index to emptySet())
         }, Modifier.fillMaxWidth(), label = { Text(stringResource(R.string.custom_answer)) })
     }
-    Button(onClick = { answer(formatApprovalAnswers(questions, picks, custom)) }, enabled = questions.indices.all { picks[it].orEmpty().isNotEmpty() || custom[it].orEmpty().isNotBlank() }) { Text(stringResource(R.string.submit_answer)) }
+    Button(modifier = Modifier.cockpitAction(), onClick = { answer(formatApprovalAnswers(questions, picks, custom)) }, enabled = questions.indices.all { picks[it].orEmpty().isNotEmpty() || custom[it].orEmpty().isNotBlank() }) { Text(stringResource(R.string.submit_answer)) }
 }
 
 @Composable

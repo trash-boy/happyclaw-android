@@ -37,8 +37,14 @@ import app.cash.paparazzi.HtmlReportWriter
 import app.cash.paparazzi.Paparazzi
 import com.android.resources.Density
 import com.android.resources.ScreenOrientation
+import io.happyclaw.design.CockpitMetrics
 import io.happyclaw.design.HappyClawTheme
+import io.happyclaw.design.LocalCockpitMetrics
 import io.happyclaw.domain.*
+import io.happyclaw.kit.AutomationItem
+import io.happyclaw.kit.StepKind
+import io.happyclaw.kit.StepQuestion
+import io.happyclaw.kit.StreamingStep
 import io.happyclaw.kit.ContextUsage
 import io.happyclaw.kit.CredentialApp
 import io.happyclaw.kit.CredentialEntry
@@ -355,6 +361,109 @@ class CarVisualComponentsUiTest(private val car: Boolean, private val wide: Bool
         assertEquals(2, checks)
     }
 
+    @Test fun cockpitMetricsSizeAutomationActionsAndWrapOnlyWhenNeeded() {
+        var edits = 0
+        val view = ComposeView(paparazzi.context).apply { setContent {
+            HappyClawTheme(preferences, carMode = car) {
+                assertEquals(if (car) CockpitMetrics.Cockpit else CockpitMetrics.Standard, LocalCockpitMetrics.current)
+                Box(Modifier.wrapContentWidth().width(if (wide) 720.dp else 210.dp)) {
+                    AutomationCard(AutomationItem("id", "自动化"), enabled = false,
+                        toggle = {}, run = {}, edit = { edits++ }, delete = {})
+                }
+            }
+        } }
+        var checked = false
+        frames(view) { frame ->
+            if (frame != 4) return@frames
+            val all = nodes(view)
+            val buttons = listOf("立即运行", "编辑", "删除").map { label ->
+                val icon = all.single { it.config.getOrNull(SemanticsProperties.ContentDescription)?.contains(label) == true }
+                assertEquals(if (car) 24f else 20f, icon.boundsInRoot.width, .5f)
+                assertEquals(icon.boundsInRoot.width, icon.boundsInRoot.height, .5f)
+                generateSequence(icon) { it.parent }.first { it.config.contains(SemanticsActions.OnClick) }
+            }
+            assertTrue(buttons.first().config.contains(SemanticsProperties.Disabled))
+            assertTrue(buttons[1].config[SemanticsActions.OnClick].action!!.invoke())
+            assertEquals(1, edits)
+            val (run, edit, delete) = buttons.map { it.boundsInRoot }
+            if (car) {
+                val toggle = all.single { it.config.contains(SemanticsProperties.ToggleableState) }
+                for (node in buttons + toggle) {
+                    val bounds = node.boundsInRoot
+                    assertTrue("Undersized action $bounds", bounds.width >= 56f && bounds.height >= 56f)
+                }
+                assertTrue(edit.left - run.right >= 12f)
+                if (wide) assertTrue(delete.left - edit.right >= 12f)
+                else assertTrue("Delete should wrap below edit: $delete, $edit", delete.top - edit.bottom >= 12f)
+            } else {
+                assertEquals(48f, edit.center.x - run.center.x, .5f)
+                assertEquals(48f, delete.center.x - edit.center.x, .5f)
+                assertEquals(run.top, delete.top, .5f)
+            }
+            checked = true
+        }
+        assertTrue(checked)
+    }
+
+    @Test fun approvalOptionsHaveRoomForDescriptionsAndStillSubmitTheSelectedAnswer() {
+        val question = StepQuestion("确认操作", options = listOf("允许", "拒绝"), descriptions = listOf("详细说明"))
+        val step = StreamingStep("step", StepKind.tool, questions = listOf(question))
+        var result: String? = null
+        val view = ComposeView(paparazzi.context).apply { setContent {
+            HappyClawTheme(preferences, carMode = car) {
+                StepsDisclosure(listOf(step)) { result = it }
+            }
+        } }
+        frames(view) { frame ->
+            if (frame != 3 && frame != 8) return@frames
+            val all = nodes(view)
+            val first = all.buttons("允许").single()
+            val second = all.buttons("拒绝").single()
+            val submit = all.buttons("提交回答").single()
+            assertEquals(frame == 3, submit.config.contains(SemanticsProperties.Disabled))
+            if (car) {
+                for (node in listOf(first, second, submit)) assertTrue(node.boundsInRoot.height >= 56f)
+                assertTrue(second.boundsInRoot.top - first.boundsInRoot.bottom >= 12f)
+            } else {
+                assertTrue(second.boundsInRoot.height < 56f)
+                assertEquals(8f, second.boundsInRoot.top - first.boundsInRoot.bottom, .5f)
+            }
+            val action = if (frame == 3) second else submit
+            assertTrue(action.config[SemanticsActions.OnClick].action!!.invoke())
+        }
+        assertEquals("拒绝", result)
+    }
+
+    @Test fun approvalLayoutFollowsMetricsEvenWhenOverriddenIndependentlyOfCarMode() {
+        val question = StepQuestion("确认操作", options = listOf("允许", "拒绝"), descriptions = listOf("第一行\n第二行"))
+        val step = StreamingStep("step", StepKind.tool, questions = listOf(question))
+        val metrics = if (car) CockpitMetrics.Cockpit else CockpitMetrics.Standard
+        val view = ComposeView(paparazzi.context).apply { setContent {
+            HappyClawTheme(preferences, carMode = !car) {
+                CompositionLocalProvider(LocalCockpitMetrics provides metrics) {
+                    StepsDisclosure(listOf(step)) {}
+                }
+            }
+        } }
+        var checked = false
+        frames(view) { frame ->
+            if (frame != 4) return@frames
+            val all = nodes(view)
+            fun text(label: String) = all.single { node ->
+                node.config.getOrNull(SemanticsProperties.Text)?.any { it.text == label } == true
+            }.boundsInRoot
+            val described = all.buttons("允许").single().boundsInRoot
+            val single = all.buttons("拒绝").single().boundsInRoot
+            val padding = if (car) 8f else 0f
+            assertEquals(padding, text("允许").top - described.top, .5f)
+            assertEquals(padding, described.bottom - text("第一行\n第二行").bottom, .5f)
+            if (car) assertEquals(single.center.y, text("拒绝").center.y, .5f)
+            else assertEquals(single.top, text("拒绝").top, .5f)
+            checked = true
+        }
+        assertTrue(checked)
+    }
+
     @Test fun sessionMenuUsesAnIndependentCarButtonAndKeepsRowGestures() {
         var selections = 0
         var expanded = false
@@ -379,10 +488,17 @@ class CarVisualComponentsUiTest(private val car: Boolean, private val wide: Bool
             when (frame) {
                 3 -> {
                     assertFalse(expanded)
+                    // The title starts after the leading inset, avatar and inter-column gap.
+                    val title = all.single { node -> node.config.getOrNull(SemanticsProperties.Text)?.any {
+                        it.text.startsWith("很长的会话名称")
+                    } == true }
+                    val avatarWidth = title.boundsInRoot.left - row.boundsInRoot.left - 12f - 12f
+                    assertEquals(if (car) 40f else 32f, avatarWidth, .5f)
                     if (car) {
+                        assertTrue(row.boundsInRoot.height >= 64f)
                         val button = generateSequence(requireNotNull(icon)) { it.parent }.first { it.config.contains(SemanticsActions.OnClick) }
                         assertNotEquals(row.id, button.id)
-                        assertTrue(button.boundsInRoot.width >= 48f && button.boundsInRoot.height >= 48f)
+                        assertTrue(button.boundsInRoot.width >= 56f && button.boundsInRoot.height >= 56f)
                         assertTrue(button.config[SemanticsActions.OnClick].action!!.invoke())
                     } else {
                         assertNull(icon)
@@ -596,6 +712,24 @@ class CarVisualComponentsUiTest(private val car: Boolean, private val wide: Bool
         }
     }
 
+    @Test fun vaultLoginMethodsAndActionsRespectTheSelectedMode() {
+        val view = ComposeView(paparazzi.context).apply { setContent {
+            DesignPreview(PreviewScreen.VaultLoginMethods, dark = wide, carMode = car)
+        } }
+        var checked = false
+        frames(view) { frame ->
+            if (frame != 4) return@frames
+            val all = nodes(view)
+            val buttons = listOf("短信验证码", "扫码", "粘贴 Cookie", "开始登录", "取消").map { all.buttons(it).single().boundsInRoot }
+            for (bounds in buttons) {
+                assertTrue("Unexpected action height $bounds", if (car) bounds.height >= 56f else bounds.height < 56f)
+            }
+            assertTrue(buttons[2].top - buttons[0].bottom >= 12f)
+            checked = true
+        }
+        assertTrue(checked)
+    }
+
     @Test fun vaultMasksStaleRevealsAndDisablesCopyAsSoonAsFocusLeaves() {
         val app = CredentialApp("a", "Tools", "tools", entries = listOf(CredentialEntry("e", "KEY")))
         var state by mutableStateOf(VaultState(selected = app, revealed = mapOf("e" to "demo-value")))
@@ -619,6 +753,23 @@ class CarVisualComponentsUiTest(private val car: Boolean, private val wide: Bool
             assertFalse(registry.performSave().toString().contains("demo-value"))
             assertEquals(frame != 3, "••••" in texts)
             assertEquals(frame != 3, button.config.contains(SemanticsProperties.Disabled))
+            val toolbar = listOf("添加条目", "批量更新", "审计记录").map { all.buttons(it).single() }
+            val entry = listOf("编辑条目", "删除").map { all.buttons(it).single() }
+            val revealIcon = all.single { node ->
+                node.config.getOrNull(SemanticsProperties.ContentDescription)?.contains(view.context.getString(R.string.vault_reveal)) == true
+            }
+            val reveal = generateSequence(revealIcon) { it.parent }.first { it.config.contains(SemanticsActions.OnClick) }
+            if (car) {
+                for (group in listOf(toolbar, entry, listOf(reveal, button))) {
+                    assertTrue(group.all { it.boundsInRoot.height >= 56f && it.boundsInRoot.width >= 56f })
+                    group.map { it.boundsInRoot }.zipWithNext { a, b ->
+                        assertTrue(b.left - a.right >= 12f || b.top - a.bottom >= 12f)
+                    }
+                }
+            } else {
+                assertTrue((toolbar + entry).all { it.boundsInRoot.height < 56f })
+                assertEquals(48f, button.boundsInRoot.center.x - reveal.boundsInRoot.center.x, .5f)
+            }
             when (frame) {
                 3 -> focused = false // Keep the stale flow value for the next frame.
                 6 -> {
