@@ -377,7 +377,8 @@ internal fun ColumnScope.ChatConversation(
     }
     // Insets are owned by the shell NavHost (and preview root), avoiding double IME consumption.
     Column(Modifier.fillMaxWidth().padding(bottom = 8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        if (chat.streaming) RunStatusPill(localizedPhase(chat.phase))
+        if (chat.sending && state.data.selectedSessionId == null) RunStatusPill(stringResource(R.string.phase_creating_session))
+        else if (chat.streaming) RunStatusPill(localizedPhase(chat.phase))
         if (chat.followUps.isNotEmpty() && ServerCapability.followUps !in state.workflow.unsupported) {
             var queueExpanded by remember { mutableStateOf(true) }
             Surface(shape = RoundedCornerShape(12.dp), color = MaterialTheme.colorScheme.surfaceContainerLow) {

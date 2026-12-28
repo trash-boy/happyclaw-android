@@ -176,7 +176,7 @@ internal class CarDictationSessionController(
 
     fun startRecording(target: String, startedAtGeneration: Long) {
         if (_uiState.value.phase != CarDictationPhase.Idle) return
-        if (store.generation != startedAtGeneration || currentTarget() != target) {
+        if (store.dictationTarget(target, startedAtGeneration, currentTarget()) == null) {
             onNotifyMessage(R.string.car_voice_changed)
             return
         }
@@ -258,7 +258,7 @@ internal class CarDictationSessionController(
 
                 if (localToken != token) return@launch
                 if (generation == null || originalTarget == null ||
-                    store.generation != generation || currentTarget() != originalTarget
+                    store.dictationTarget(originalTarget, generation, currentTarget()) == null
                 ) {
                     onNotifyMessage(R.string.car_voice_changed)
                     return@launch
@@ -275,8 +275,7 @@ internal class CarDictationSessionController(
                 val transcript = response.text.trim()
                 when {
                     transcript.isEmpty() -> onNotifyMessage(R.string.car_voice_empty)
-                    originalTarget != currentTarget() ||
-                        !store.appendDictation(originalTarget, generation, transcript) ->
+                    !store.appendDictation(originalTarget, generation, transcript, currentTarget()) ->
                         onNotifyMessage(R.string.car_voice_changed)
                 }
             } catch (e: CancellationException) {
@@ -432,8 +431,8 @@ internal fun rememberCarDictation(store: WorkflowStore, target: String?, keyboar
         val words = result.data?.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS)?.firstOrNull()
         when {
             words.isNullOrBlank() -> notify(R.string.car_voice_empty)
-            generation == null || originalTarget == null || originalTarget != currentTarget ||
-                !store.appendDictation(originalTarget, generation, words) ->
+            generation == null || originalTarget == null ||
+                !store.appendDictation(originalTarget, generation, words, currentTarget) ->
                 notify(R.string.car_voice_changed)
         }
     }
