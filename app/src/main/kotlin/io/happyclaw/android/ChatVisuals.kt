@@ -11,6 +11,7 @@ import androidx.compose.material.icons.automirrored.rounded.VolumeUp
 import androidx.compose.material.icons.rounded.*
 import androidx.compose.material3.*
 import io.happyclaw.design.HappyClawSwitch
+import io.happyclaw.design.cockpitAction
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -402,7 +403,7 @@ internal fun AutomationCard(item: AutomationItem, enabled: Boolean, toggle: () -
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
             Icon(Icons.Rounded.Schedule, null, tint = MaterialTheme.colorScheme.primary)
             Text(item.name, Modifier.weight(1f), style = MaterialTheme.typography.titleMedium)
-            HappyClawSwitch(item.isActive, { toggle() }, enabled = enabled, modifier = Modifier.semanticsSwitch(item.name))
+            HappyClawSwitch(item.isActive, { toggle() }, enabled = enabled, modifier = Modifier.cockpitAction().semanticsSwitch(item.name))
         }
         FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             MetaChip(scheduleSummary(item.schedule), Icons.Rounded.Repeat)
@@ -410,8 +411,8 @@ internal fun AutomationCard(item: AutomationItem, enabled: Boolean, toggle: () -
             item.lastRunStatus?.let { MetaChip(stringResource(R.string.last_run, workflowStatus(it)), if (it in setOf("failed", "error")) Icons.Rounded.ErrorOutline else Icons.Rounded.CheckCircleOutline) }
         }
         var expanded by remember { mutableStateOf(false) }
-        Text(item.prompt.orEmpty(), Modifier.fillMaxWidth().clickable { expanded = !expanded }, maxLines = if (expanded) Int.MAX_VALUE else 2, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
-        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+        Text(item.prompt.orEmpty(), Modifier.fillMaxWidth().clickable { expanded = !expanded }.cockpitAction(), maxLines = if (expanded) Int.MAX_VALUE else 2, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        ActionRow(Modifier.fillMaxWidth(), Alignment.End) {
             ActionIcon(Icons.Rounded.PlayArrow, stringResource(R.string.run_now), enabled, onClick = run)
             ActionIcon(Icons.Rounded.Edit, stringResource(R.string.edit), onClick = edit)
             ActionIcon(Icons.Rounded.DeleteOutline, stringResource(R.string.delete), onClick = delete)
