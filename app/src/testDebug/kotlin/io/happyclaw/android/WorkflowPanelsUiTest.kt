@@ -11,6 +11,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.ComposeView
 import androidx.compose.ui.platform.ViewRootForTest
 import androidx.compose.ui.semantics.*
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.unit.dp
 import app.cash.paparazzi.DeviceConfig
 import app.cash.paparazzi.HtmlReportWriter
@@ -381,6 +383,62 @@ class WorkflowPanelsUiTest {
             }
         }
         assertEquals(2, checks)
+    }
+
+    @Test fun floatingComposerKeepsLocalEditsUntilEchoAndResetsSelectionOnSessionSwitch() {
+        var target by mutableStateOf<String?>("first")
+        var external by mutableStateOf("前后")
+        val published = mutableListOf<String>()
+        val view = ComposeView(paparazzi.context).apply {
+            setContent {
+                val scope = rememberCoroutineScope()
+                val store = remember { WorkflowStore({ null }, { scope }, { AppState() }, {}, {}) }
+                HappyClawTheme(AppearancePreferences()) {
+                    FloatingComposer(
+                        chat = ChatSessionState(draft = external), store = store, target = target,
+                        canSend = true, followUpsSupported = true, draft = { published += it },
+                        attach = {}, send = {}, stop = {}, mode = {}, removeImage = {},
+                    )
+                }
+            }
+        }
+        fun field() = nodes(view).single { it.config.contains(SemanticsProperties.EditableText) }.config
+        fun assertField(text: String, cursor: Int) {
+            assertEquals(text, field()[SemanticsProperties.EditableText].text)
+            assertEquals(TextRange(cursor), field()[SemanticsProperties.TextSelectionRange])
+        }
+        var finished = false
+        frames(view) { frame ->
+            when (frame) {
+                3 -> {
+                    assertField("前后", 2)
+                    assertTrue(field()[SemanticsActions.SetText].action!!.invoke(AnnotatedString("前中后")))
+                }
+                6 -> {
+                    assertField("前中后", 3)
+                    assertTrue(field()[SemanticsActions.SetSelection].action!!.invoke(2, 2, false))
+                }
+                9 -> {
+                    assertField("前中后", 2)
+                    external = published.single()
+                }
+                12 -> {
+                    assertField("前中后", 2)
+                    target = "second"
+                }
+                15 -> {
+                    assertField("前中后", 3)
+                    target = null
+                    external = ""
+                }
+                18 -> {
+                    assertField("", 0)
+                    assertEquals(listOf("前中后"), published)
+                    finished = true
+                }
+            }
+        }
+        assertTrue(finished)
     }
 
     @Test fun floatingComposerQueueTogglePreservesLabelsAndSwitchesModeWithoutTabRole() {

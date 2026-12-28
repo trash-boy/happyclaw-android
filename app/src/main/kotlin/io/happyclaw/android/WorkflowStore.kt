@@ -491,6 +491,7 @@ class WorkflowStore(
                 error = if (clearWarning) null else it.error) }
         }
     }
+    internal fun currentDraft(target: String?): String? = target?.let { state().workflow.chats[it]?.draft }
     fun draft(text: String) { state().composerKey()?.let { key -> editComposer(key) { it.copy(draft = text) } } }
 
     private fun resolveComposerTarget(target: String): String {

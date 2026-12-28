@@ -192,6 +192,31 @@ internal fun RunStatusPill(phase: String) {
     }
 }
 
+internal class ComposerDraftState(initialDraft: String) {
+    private var lastObservedDraft = initialDraft
+    var value by mutableStateOf(atEnd(initialDraft))
+        private set
+
+    fun edit(next: TextFieldValue, publish: (String) -> Unit) {
+        val textChanged = next.text != value.text
+        value = next
+        if (textChanged) publish(next.text)
+    }
+
+    fun observeDraft(draft: String, currentDraft: () -> String? = { null }) {
+        val changed = draft != lastObservedDraft
+        lastObservedDraft = draft
+        if (draft == value.text) return
+
+        // StateFlow can skip a local edit followed by a send clear back to the same draft.
+        // The synchronous store distinguishes that clear from a stale frame or partial echo.
+        val shouldApply = currentDraft()?.let { it == draft } ?: changed
+        if (shouldApply) value = atEnd(draft)
+    }
+
+    private fun atEnd(text: String) = TextFieldValue(text, TextRange(text.length))
+}
+
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun FloatingComposer(chat: ChatSessionState, store: WorkflowStore, target: String?, canSend: Boolean, followUpsSupported: Boolean,
@@ -207,14 +232,11 @@ internal fun FloatingComposer(chat: ChatSessionState, store: WorkflowStore, targ
     val inputLabel = stringResource(R.string.car_message)
     val tokens = LocalHappyClawTokens.current
     val haptics = LocalHapticFeedback.current
-    val hasDraft = chat.draft.isNotBlank() || chat.images.isNotEmpty()
+    val editor = remember(target) { ComposerDraftState(chat.draft) }
+    SideEffect { editor.observeDraft(chat.draft) { store.currentDraft(target) } }
+    val hasDraft = editor.value.text.isNotBlank() || chat.images.isNotEmpty()
     val stopping = chat.streaming
     val canSendNow = hasTarget && canSend && hasDraft
-    // Track TextFieldValue so IME composing text (e.g., Chinese Pinyin) is never submitted early on hardware Enter.
-    var fieldValue by remember(target) { mutableStateOf(TextFieldValue(chat.draft, TextRange(chat.draft.length))) }
-    if (fieldValue.text != chat.draft) {
-        fieldValue = TextFieldValue(chat.draft, TextRange(chat.draft.length))
-    }
     Surface(
         modifier = Modifier.fillMaxWidth(),
         shape = RoundedCornerShape(24.dp),
@@ -248,7 +270,7 @@ internal fun FloatingComposer(chat: ChatSessionState, store: WorkflowStore, targ
                             isHardwareKeyboard = event.isFromHardwareKeyboard,
                             isShiftPressed = event.isShiftPressed,
                             isAltPressed = event.isAltPressed,
-                            isComposing = fieldValue.composition != null,
+                            isComposing = editor.value.composition != null,
                             hasCompletion = applyCompletion != null,
                         )
                         if (actionKind == HardwareReturnAction.Ignore) {
@@ -283,16 +305,13 @@ internal fun FloatingComposer(chat: ChatSessionState, store: WorkflowStore, targ
                             ActionIcon(Icons.Rounded.AddPhotoAlternate, stringResource(R.string.attach_image), enabled = hasTarget && chat.images.size < AttachmentLimits.IMAGE_COUNT, onClick = attach)
                         }
                         BasicTextField(
-                            value = fieldValue,
-                            onValueChange = { next ->
-                                fieldValue = next
-                                if (next.text != chat.draft) draft(next.text)
-                            },
+                            value = editor.value,
+                            onValueChange = { next -> editor.edit(next, draft) },
                             modifier = Modifier.weight(1f).then(editorModifier),
                             textStyle = MaterialTheme.typography.bodyLarge.copy(color = tokens.textPrimary),
                             cursorBrush = SolidColor(tokens.accent),
                             maxLines = if (compactHeight) 3 else 6,
-                            decorationBox = { inner -> Box { if (chat.draft.isEmpty()) Text(if (carMode) inputLabel else stringResource(R.string.composer_hint), maxLines = 1, style = MaterialTheme.typography.bodyLarge, color = tokens.textMuted); inner() } },
+                            decorationBox = { inner -> Box { if (editor.value.text.isEmpty()) Text(if (carMode) inputLabel else stringResource(R.string.composer_hint), maxLines = 1, style = MaterialTheme.typography.bodyLarge, color = tokens.textMuted); inner() } },
                         )
                         if (!stackedCarActions) {
                             if (carMode && imeOpen) {
