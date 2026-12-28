@@ -33,6 +33,7 @@ internal fun decodeAppearance(raw: String?): AppearancePreferences =
 class AppContainer(context: Context) {
     // Authenticated snapshots are account-scoped above. Avoid a shared HTTP disk cache across logins.
     private val http = HappyClawApiClient.defaultClient
+    internal val vaultClipboard: VaultClipboard? by lazy { createVaultClipboard(context) }
     val credentials: CredentialStore = KeystoreCredentialStore(context.applicationContext)
     val appearance = AppearanceStore(context.applicationContext)
     val appStore = AppStore(credentials, appearance,

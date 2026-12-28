@@ -88,6 +88,8 @@ class MainActivity : ComponentActivity() {
             Settings.Global.getFloat(contentResolver, Settings.Global.ANIMATOR_DURATION_SCALE, 1f) == 0f
         }.getOrDefault(false)
         setContent {
+            // Clipboard access may return after the user has navigated away from the vault.
+            VaultClipboardFocus()
             val model: AppViewModel = viewModel(factory = object : ViewModelProvider.Factory {
                 override fun <T : ViewModel> create(modelClass: Class<T>): T {
                     require(modelClass.isAssignableFrom(AppViewModel::class.java))

@@ -298,6 +298,26 @@ class VaultLoginStoreTest {
         store.cancelLogin(); runCurrent(); assertTrue(api.cancelled); assertNull(store.state.value.login)
         store.close()
     }
+    @Test fun temporaryWindowFocusLossLeavesLoginAndPollingIntact() = runTest {
+        val api = Service(app)
+        val store = VaultStore(api, backgroundScope)
+        store.select(app); store.onWindowFocusChanged(true); runCurrent()
+        store.startLogin(); runCurrent()
+        store.onWindowFocusChanged(false)
+        api.pages.send(CredentialLoginPage(listOf(CredentialLoginEvent("prompt", 1, id = "sms", kind = "code")), 1))
+        runCurrent()
+        assertEquals("sms", store.state.value.login!!.prompts.single().id)
+        store.onWindowFocusChanged(true)
+        assertEquals("session", store.state.value.login!!.sessionId)
+        assertEquals(listOf(0L), api.cursors)
+        assertEquals(1, api.starts)
+        assertFalse(api.cancelled)
+        store.answerLogin("sms", "123456"); runCurrent()
+        assertEquals("sms" to "123456", api.answered)
+        assertTrue(store.state.value.login!!.submitted)
+        store.close()
+    }
+
     @Test fun backgroundAndRecreationKeepSessionAndReplayFromCursorWithoutAnswers() = runTest {
         val api = Service(app); val store = VaultStore(api, backgroundScope)
         store.select(app); runCurrent(); store.startLogin(); runCurrent()

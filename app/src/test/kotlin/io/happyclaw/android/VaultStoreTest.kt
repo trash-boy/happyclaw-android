@@ -49,6 +49,7 @@ class VaultStoreTest {
             override suspend fun revealCredential(app: String, id: String) = "test-value"
         }
         val store = VaultStore(api, backgroundScope)
+        store.onWindowFocusChanged(true)
         store.select(app); runCurrent(); store.reveal("e"); runCurrent()
         assertEquals("test-value", store.state.value.revealed["e"])
         advanceTimeBy(29_999); runCurrent(); assertTrue(store.state.value.revealed.isNotEmpty())
@@ -63,10 +64,131 @@ class VaultStoreTest {
             override suspend fun revealCredential(app: String, id: String) = withContext(NonCancellable) { pending.await() }
         }
         val store = VaultStore(api, backgroundScope)
+        store.onWindowFocusChanged(true)
         store.select(app); runCurrent(); store.reveal("e"); runCurrent(); store.hideAll()
         pending.complete("late-value"); runCurrent()
         assertTrue(store.state.value.revealed.isEmpty()); store.close()
     }
+    @Test fun splitScreenLossMasksAllEntriesUntilAnotherExplicitReveal() = runTest {
+        val requests = mutableListOf<String>()
+        val initial = app.copy(entries = app.entries + CredentialEntry("second", "OTHER"))
+        val api = object : VaultService {
+            override suspend fun credentialApp(id: String) = initial
+            override suspend fun revealCredential(app: String, id: String): String {
+                requests += id
+                return "value-$id"
+            }
+        }
+        val store = VaultStore(api, backgroundScope)
+        store.select(initial); runCurrent()
+        assertNull(store.reveal("e"))
+        store.onWindowFocusChanged(true)
+        val first = store.reveal("e")!!
+        assertSame(first, store.reveal("e"))
+        val second = store.reveal("second")!!
+        runCurrent()
+        store.onWindowFocusChanged(true)
+        assertEquals(setOf("e", "second"), store.state.value.revealed.keys)
+
+        store.onWindowFocusChanged(false)
+        assertTrue(store.state.value.revealed.isEmpty())
+        assertTrue(first.isCancelled && second.isCancelled)
+        assertNull(store.reveal("e"))
+        store.onWindowFocusChanged(false)
+        store.onWindowFocusChanged(true); runCurrent()
+        assertTrue(store.state.value.revealed.isEmpty())
+        assertEquals(listOf("e", "second"), requests)
+        store.reveal("e"); runCurrent()
+        assertEquals(mapOf("e" to "value-e"), store.state.value.revealed)
+        assertEquals(3, requests.size)
+        store.close()
+    }
+
+    @Test fun lateResponseOrFailureCannotReplaceANewRevealAfterRapidRefocus() = runTest {
+        for (fail in listOf(false, true)) {
+            val pending = CompletableDeferred<Unit>()
+            var calls = 0
+            val api = object : VaultService {
+                override suspend fun credentialApp(id: String) = app
+                override suspend fun revealCredential(app: String, id: String): String {
+                    if (++calls > 1) return "new"
+                    return withContext(NonCancellable) {
+                        pending.await()
+                        if (fail) throw HappyClawApiError.UnsupportedEndpoint(ServerCapability.credentials)
+                        "old"
+                    }
+                }
+            }
+            val store = VaultStore(api, backgroundScope)
+            store.select(app); store.onWindowFocusChanged(true); runCurrent()
+            val old = store.reveal("e")!!
+            runCurrent(); assertEquals(1, calls)
+            store.onWindowFocusChanged(false)
+            store.onWindowFocusChanged(true)
+            assertTrue(old.isCancelled)
+            runCurrent(); assertEquals(1, calls)
+            assertTrue(store.state.value.revealed.isEmpty())
+            store.reveal("e"); runCurrent()
+            pending.complete(Unit); runCurrent()
+            assertEquals("new", store.state.value.revealed["e"])
+            assertFalse(store.state.value.unsupported)
+            assertNull(store.state.value.error)
+            store.close()
+        }
+    }
+
+    @Test fun focusLossDuringInlineRequestCancelsItBeforeItReturns() = runTest {
+        lateinit var store: VaultStore
+        val response = CompletableDeferred<String>()
+        val api = object : VaultService {
+            override suspend fun credentialApp(id: String) = app
+            override suspend fun revealCredential(app: String, id: String): String {
+                store.onWindowFocusChanged(false)
+                return withContext(NonCancellable) { response.await() }
+            }
+        }
+        store = VaultStore(api, backgroundScope + UnconfinedTestDispatcher(testScheduler))
+        store.select(app); store.onWindowFocusChanged(true)
+        val request = store.reveal("e")!!
+        assertTrue(request.isCancelled)
+        response.complete("late"); runCurrent()
+        assertTrue(store.state.value.revealed.isEmpty())
+        store.onWindowFocusChanged(true); runCurrent()
+        assertTrue(store.state.value.revealed.isEmpty())
+        store.close()
+    }
+
+    @Test fun stoppedWindowIgnoresFocusUntilStartedAndFocusedAgain() = runTest {
+        val store = VaultStore(object : VaultService {}, backgroundScope, demo = true)
+        store.select(app); store.onWindowFocusChanged(true)
+        store.reveal("e"); runCurrent()
+        assertNotNull(store.state.value.revealed["e"])
+        store.pauseLogin(); store.onWindowFocusChanged(true)
+        assertNull(store.reveal("e"))
+        store.resumeLogin()
+        assertTrue(store.state.value.revealed.isEmpty())
+        assertNull(store.reveal("e"))
+        store.onWindowFocusChanged(true)
+        store.reveal("e"); runCurrent()
+        assertEquals("demo-value", store.state.value.revealed["e"])
+        store.close()
+    }
+
+    @Test fun secureEditorCanSaveWhileTheUnderlyingWindowIsMasked() = runTest {
+        val store = VaultStore(object : VaultService {}, backgroundScope, demo = true)
+        store.select(app); store.onWindowFocusChanged(true)
+        store.reveal("e"); runCurrent()
+        store.onWindowFocusChanged(false)
+        assertEquals(app, store.state.value.selected)
+        assertTrue(store.state.value.revealed.isEmpty())
+        store.save(entry, entry.key, "replacement", true, "TOOLS_KEY"); runCurrent()
+        store.onWindowFocusChanged(true)
+        assertTrue(store.state.value.selected!!.entries.single().expose_to_agents)
+        assertTrue(store.state.value.revealed.isEmpty())
+        assertFalse(store.state.value.toString().contains("replacement"))
+        store.close()
+    }
+
     @Test fun bulkPreservesParsedValuesAndRefreshesMaskedEntries() = runTest {
         var submitted = emptyMap<String, String>()
         val api = object : VaultService {
@@ -89,6 +211,7 @@ class VaultStoreTest {
         }
         val store = VaultStore(api, backgroundScope, unauthorized = { expired = true }, onUnsupported = { unsupported = it })
         store.load(); runCurrent(); assertTrue(store.state.value.unsupported); assertEquals(ServerCapability.credentials, unsupported)
+        store.onWindowFocusChanged(true)
         store.select(app); runCurrent(); store.reveal("e"); runCurrent()
         assertTrue(expired); assertTrue(store.state.value.revealed.isEmpty()); store.close()
     }
