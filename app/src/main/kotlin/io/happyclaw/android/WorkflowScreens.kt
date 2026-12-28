@@ -1,5 +1,6 @@
 package io.happyclaw.android
 
+import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.compose.ui.semantics.semantics
@@ -128,15 +129,16 @@ internal fun AdaptiveChat(state: AppState, store: WorkflowStore, select: (String
 @Composable
 internal fun ColumnScope.ChatScreen(state: AppState, store: WorkflowStore, select: (String, String) -> Unit, compactHeight: Boolean = false) {
     val key = state.composerKey()
-    val resolver = LocalContext.current.contentResolver
+    val context = LocalContext.current
+    val resolver = context.contentResolver
     val scope = rememberCoroutineScope()
     var pickError by remember(key, store, store.generation) { mutableStateOf<Int?>(null) }
     // Capture target before asynchronous picker/codec work, so attachments never leak into another session.
-    var imageTarget by remember { mutableStateOf<Triple<String, WorkflowStore, Long>?>(null) }
+    val imageTarget = remember { mutableStateOf<Triple<String, WorkflowStore, Long>?>(null) }
     val photoPicker = rememberLauncherForActivityResult(ActivityResultContracts.PickMultipleVisualMedia(AttachmentLimits.IMAGE_COUNT)) { uris ->
-        val target = imageTarget
-        imageTarget = null
-        if (target != null && uris.isNotEmpty()) scope.launch {
+        val target = imageTarget.consumePickerTarget() ?: return@rememberLauncherForActivityResult
+        if (uris.isEmpty()) return@rememberLauncherForActivityResult
+        scope.launch {
             val warning = target.second.importImages(target.first, target.third, uris) { uri, remaining ->
                 withContext(Dispatchers.IO) {
                     val file = resolver.readPickedFile(uri, AttachmentLimits.IMAGE_BYTES)
@@ -150,8 +152,11 @@ internal fun ColumnScope.ChatScreen(state: AppState, store: WorkflowStore, selec
     ChatConversation(state, store, select, pickError, compactHeight = compactHeight, clearPickError = { pickError = null }) {
         if (key == null) return@ChatConversation
         pickError = null
-        imageTarget = Triple(key, store, store.generation)
-        photoPicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+        imageTarget.launchPickerSafely(Triple(key, store, store.generation), onUnavailable = {
+            Toast.makeText(context, R.string.image_picker_unavailable, Toast.LENGTH_SHORT).show()
+        }) {
+            photoPicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+        }
     }
 }
 
@@ -1040,10 +1045,10 @@ private fun FilesBrowser(ws: String, sid: String, state: AppState, store: Workfl
     var reading by remember(ws, sid) { mutableStateOf(false) }
     val generation = remember { store.generation }
     // Capture destination directory before launching the document picker so foreground reconnects cannot redirect uploads.
-    var uploadTargetPath by rememberSaveable(ws) { mutableStateOf("") }
+    val uploadTargetPath = rememberSaveable(ws) { mutableStateOf<String?>(null) }
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        val destination = uploadTargetPath.consumePickerTarget() ?: return@rememberLauncherForActivityResult
         if (uri == null || reading || generation != store.generation) return@rememberLauncherForActivityResult
-        val destination = uploadTargetPath
         reading = true
         fileError = null
         scope.launch {
@@ -1085,7 +1090,13 @@ private fun FilesBrowser(ws: String, sid: String, state: AppState, store: Workfl
         failed = fileError != null,
         failureMessage = fileError ?: R.string.file_failed,
         onNavigateParent = { store.files(ws, sid, path.substringBeforeLast('/', "")) },
-        onUpload = { uploadTargetPath = path; picker.launch(arrayOf("*/*")) },
+        onUpload = {
+            uploadTargetPath.launchPickerSafely(path, onUnavailable = {
+                Toast.makeText(context, R.string.file_picker_unavailable, Toast.LENGTH_SHORT).show()
+            }) {
+                picker.launch(arrayOf("*/*"))
+            }
+        },
         onOpenEntry = { file ->
             if (file.isDirectory) store.files(ws, sid, file.path)
             else preview = MarkdownAsset.Workspace(ws, sid, file.path)
