@@ -29,6 +29,7 @@
     <string name="reconnecting_tap_retry">重连中 · 点击重试</string>
     <string name="request_failed_tap_retry">同步失败 · 点击重试</string>
     <string name="paste_pair_link">粘贴配对链接</string>
+    <string name="pair_by_link_only">本机仅支持粘贴配对链接</string>
     <string name="paste_pair_hint">粘贴 happyclaw://pair?... 链接</string>
     <string name="paste_pair_confirm">解析配对</string>
     <string name="hide_keyboard">收起键盘</string>
