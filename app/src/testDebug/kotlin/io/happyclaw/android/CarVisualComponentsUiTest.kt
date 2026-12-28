@@ -172,7 +172,7 @@ class CarVisualComponentsUiTest(private val car: Boolean, private val wide: Bool
             })
             assertEquals(frame == 4, disabled("发送"))
             assertFalse(disabled("图片"))
-            if (BuildConfig.JITUO) assertFalse(disabled("语音输入"))
+            if (car) assertFalse(disabled("语音输入"))
             assertTrue(all.any { it.config.contains(SemanticsActions.SetText) && !it.config.contains(SemanticsProperties.Disabled) })
             sending = false
             checks++
