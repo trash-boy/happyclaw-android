@@ -15,10 +15,13 @@ import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.LocalSaveableStateRegistry
 import androidx.compose.runtime.saveable.SaveableStateRegistry
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.ClipboardManager
 import androidx.compose.ui.platform.ComposeView
+import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.ViewRootForTest
 import androidx.compose.ui.semantics.*
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
@@ -321,6 +324,57 @@ class CarVisualComponentsUiTest(private val car: Boolean, private val wide: Bool
         assertEquals(3, checks)
     }
 
+    @Test fun emptyConversationCardsFillTheComposerOnlyInCarMode() {
+        val base = designPreviewState()
+        var state by mutableStateOf(base.copy(workflow = WorkflowState(),
+            data = base.data.copy(selectedSessionId = if (wide) null else base.data.selectedSessionId)))
+        val view = ComposeView(paparazzi.context).apply { setContent {
+            val scope = rememberCoroutineScope()
+            val store = remember { WorkflowStore({ null }, { scope }, { state }, { state = it(state) }, {}) }
+            HappyClawTheme(preferences, carMode = car) {
+                Column(Modifier.fillMaxSize()) { ChatConversation(state, store, { _, _ -> }) }
+            }
+        } }
+        val commands = listOf("今日晨报" to R.string.car_quick_briefing_prompt, "查待办" to R.string.car_quick_todos_prompt,
+            "语音记事" to R.string.car_quick_note_prompt, "定时任务状态" to R.string.car_quick_tasks_prompt)
+        var checks = 0
+        frames(view) { frame ->
+            when (frame) {
+                3 -> {
+                    val all = nodes(view)
+                    val cards = commands.flatMap { all.buttons(it.first) }
+                    assertEquals(if (car) 4 else 0, cards.size)
+                    if (car) {
+                        assertTrue(cards.all { it.boundsInRoot.height >= 80f })
+                        val first = cards[0].boundsInRoot
+                        val second = cards[1].boundsInRoot
+                        if (wide) assertTrue(first.top == second.top && first.right < second.left)
+                        else assertTrue(first.bottom < second.top)
+                        val prompts = mutableListOf<String>()
+                        cards.forEachIndexed { index, card ->
+                            assertTrue(card.config[SemanticsActions.OnClick].action!!.invoke())
+                            prompts += paparazzi.context.getString(commands[index].second)
+                            assertEquals(ChatSessionState(draft = prompts.joinToString("\n")), state.activeChat())
+                        }
+                    } else assertTrue(state.activeChat().draft.isEmpty())
+                    checks++
+                }
+                8 -> {
+                    val field = nodes(view).single { it.config.contains(SemanticsProperties.EditableText) }
+                    assertEquals(state.activeChat().draft, field.config[SemanticsProperties.EditableText].text)
+                    state = base
+                    checks++
+                }
+                13 -> {
+                    val all = nodes(view)
+                    assertTrue(commands.all { all.buttons(it.first).isEmpty() })
+                    checks++
+                }
+            }
+        }
+        assertEquals(3, checks)
+    }
+
     @Test fun vaultWindowListenerMasksEvenWhenFocusReturnsWithinOneFrame() {
         val owner = object : OnBackPressedDispatcherOwner {
             override val onBackPressedDispatcher = OnBackPressedDispatcher()
@@ -418,6 +472,89 @@ class CarVisualComponentsUiTest(private val car: Boolean, private val wide: Bool
             checks++
         }
         assertEquals(3, checks)
+    }
+
+    @Test fun onlyAssistantTextHasActionsAndPlaybackSelectionMovesBetweenReplies() {
+        val scope = kotlinx.coroutines.test.TestScope()
+        val spoken = mutableListOf<String>()
+        val voice = object : ReplySpeechEngine {
+            override val maxLength = 4000
+            override suspend fun awaitReady() = true
+            override suspend fun speak(text: String): Boolean {
+                spoken += text
+                kotlinx.coroutines.awaitCancellation()
+            }
+            override fun stop() = Unit
+            override fun shutdown() = Unit
+        }
+        val speech = ReplySpeechController(scope, { voice }) { fail("Unexpected error") }
+        val first = HappyClawFixtures.initialMessages[1].copy(content = "**完整回复**\n第二行")
+        val second = first.copy(id = "other", content = "另一条回复")
+        var copied: String? = null
+        val view = ComposeView(paparazzi.context).apply { setContent {
+            val original = LocalClipboardManager.current
+            val clipboard = remember { object : ClipboardManager by original {
+                override fun setText(annotatedString: AnnotatedString) { copied = annotatedString.text }
+            } }
+            HappyClawTheme(preferences, carMode = car) {
+                CompositionLocalProvider(LocalClipboardManager provides clipboard) {
+                    Column(Modifier.fillMaxSize()) {
+                        ReplyActions(HappyClawFixtures.initialMessages.first(), speech)
+                        ReplyActions(first.copy(sourceKind = "provider_fallback_notice"), speech)
+                        ReplyActions(first.copy(content = "  "), speech)
+                        ReplyActions(first, speech)
+                        ReplyActions(second, speech)
+                    }
+                }
+            }
+        } }
+        var checks = 0
+        frames(view) { frame ->
+            if (frame !in listOf(3, 6, 9, 12)) return@frames
+            val all = nodes(view)
+            val read = all.buttons("朗读")
+            val stop = all.buttons("停止朗读")
+            when (frame) {
+                3 -> {
+                    val copy = all.buttons("复制")
+                    assertEquals(2, read.size)
+                    assertEquals(2, copy.size)
+                    assertTrue((read + copy).all { it.boundsInRoot.height >= (if (car) 64f else 48f) })
+                    assertTrue(spoken.isEmpty())
+                    assertTrue(copy.first().config[SemanticsActions.OnClick].action!!.invoke())
+                    assertEquals(first.content, copied)
+                    assertNull(speech.activeId.value)
+                    assertTrue(read.first().config[SemanticsActions.OnClick].action!!.invoke())
+                }
+                6 -> {
+                    assertEquals(first.id, speech.activeId.value)
+                    assertTrue(stop.single().config[SemanticsProperties.Selected])
+                    assertEquals(1, all.buttons("已复制").size)
+                    assertTrue(read.single().config[SemanticsActions.OnClick].action!!.invoke())
+                }
+                9 -> {
+                    assertEquals(second.id, speech.activeId.value)
+                    assertEquals(listOf(first.content, second.content), spoken)
+                    assertTrue(stop.single().boundsInRoot.top > read.single().boundsInRoot.top)
+                    assertTrue(stop.single().config[SemanticsActions.OnClick].action!!.invoke())
+                }
+                12 -> {
+                    assertNull(speech.activeId.value)
+                    assertEquals(2, read.size)
+                    assertTrue(stop.isEmpty())
+                }
+            }
+            scope.testScheduler.runCurrent()
+            checks++
+        }
+        speech.dispose()
+        assertEquals(4, checks)
+    }
+
+    private fun List<SemanticsNode>.buttons(label: String) = filter { node ->
+        node.config.getOrNull(SemanticsProperties.Text)?.any { it.text == label } == true
+    }.mapNotNull { labelNode ->
+        generateSequence(labelNode) { it.parent }.firstOrNull { it.config.contains(SemanticsActions.OnClick) }
     }
 
     private fun nodes(view: ComposeView): List<SemanticsNode> {

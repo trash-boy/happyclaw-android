@@ -33,6 +33,9 @@ data class ChatSessionState(
     val error: String? = null,
 )
 
+internal fun ChatSessionState.canUseQuickCommands() =
+    messages.isEmpty() && !hasMore && !loading && !sending && !streaming && partial.isEmpty()
+
 data class WorkflowState(
     val unsupported: Set<ServerCapability> = emptySet(),
     val runnerStates: Map<String, String> = emptyMap(),
@@ -503,6 +506,14 @@ class WorkflowStore(
         // Compose may still display the draft for one frame after the store selects its session.
         if (visibleTarget != target && visibleTarget != key) return null
         return key.takeIf { it == state().composerKey() }
+    }
+
+    internal fun fillQuickCommand(target: String?, expectedGeneration: Long, prompt: String) {
+        if (target == null || target != state().composerKey() || expectedGeneration != generation || prompt.isBlank()) return
+        editComposer(target) { chat ->
+            if (!chat.canUseQuickCommands() || chat.draft.substringAfterLast('\n') == prompt) chat
+            else chat.copy(draft = if (chat.draft.isBlank()) prompt else "${chat.draft}\n$prompt")
+        }
     }
 
     // Recognition may return after switching accounts or conversations. Never submit a transcript.

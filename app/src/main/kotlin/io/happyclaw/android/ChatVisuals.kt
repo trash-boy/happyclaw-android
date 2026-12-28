@@ -7,6 +7,7 @@ import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.shape.*
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.VolumeUp
 import androidx.compose.material.icons.rounded.*
 import androidx.compose.material3.*
 import io.happyclaw.design.HappyClawSwitch
@@ -25,7 +26,11 @@ import androidx.compose.ui.input.key.isShiftPressed
 import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
+import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.text.AnnotatedString
+import io.happyclaw.design.LocalCarMode
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalHapticFeedback
@@ -87,6 +92,93 @@ internal fun MessageSurface(message: ChatMessage, content: @Composable ColumnSco
 internal fun userBubbleBorder(tokens: HappyClawColorTokens): BorderStroke =
     BorderStroke(1.dp, tokens.border.copy(alpha = .6f))
 internal val LocalAssistantReading = staticCompositionLocalOf { true }
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+internal fun ReplyActions(message: ChatMessage, speech: ReplySpeechController) {
+    if (message.messageKind() != MessageKind.Assistant || message.content.isBlank()) return
+    val activeId by speech.activeId.collectAsState()
+    val reading = activeId == message.id
+    val clipboard = LocalClipboardManager.current
+    val context = LocalContext.current
+    val car = LocalCarMode.current
+    val button = Modifier.heightIn(min = if (car) 64.dp else 48.dp)
+    val icon = Modifier.size(if (car) 26.dp else 20.dp)
+    val label = if (car) MaterialTheme.typography.titleMedium else MaterialTheme.typography.labelLarge
+    val padding = PaddingValues(horizontal = if (car) 16.dp else 12.dp, vertical = 8.dp)
+    var copied by remember(message.id, message.content) { mutableStateOf(false) }
+    LaunchedEffect(copied) {
+        if (copied) {
+            kotlinx.coroutines.delay(1800)
+            copied = false
+        }
+    }
+    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        FilledTonalButton(
+            onClick = { speech.toggle(message.id, message.content) },
+            modifier = button.semantics { selected = reading },
+            colors = if (reading) ButtonDefaults.buttonColors() else ButtonDefaults.filledTonalButtonColors(),
+            contentPadding = padding,
+        ) {
+            Icon(if (reading) Icons.Rounded.Stop else Icons.AutoMirrored.Rounded.VolumeUp, null, icon)
+            Spacer(Modifier.width(8.dp))
+            Text(stringResource(if (reading) R.string.reply_stop_reading else R.string.reply_read), style = label)
+        }
+        TextButton(
+            onClick = {
+                copied = runCatching { clipboard.setText(AnnotatedString(message.content)) }.isSuccess
+                if (!copied) android.widget.Toast.makeText(context, R.string.reply_copy_failed, android.widget.Toast.LENGTH_SHORT).show()
+            },
+            modifier = button,
+            contentPadding = padding,
+        ) {
+            Icon(if (copied) Icons.Rounded.Check else Icons.Rounded.ContentCopy, null, icon)
+            Spacer(Modifier.width(8.dp))
+            Text(stringResource(if (copied) R.string.code_copied else R.string.reply_copy), style = label)
+        }
+    }
+}
+
+private val carCommands = listOf(
+    Triple(R.string.car_quick_briefing, R.string.car_quick_briefing_prompt, Icons.Rounded.WbSunny),
+    Triple(R.string.car_quick_todos, R.string.car_quick_todos_prompt, Icons.Rounded.Checklist),
+    Triple(R.string.car_quick_note, R.string.car_quick_note_prompt, Icons.Rounded.Mic),
+    Triple(R.string.car_quick_tasks, R.string.car_quick_tasks_prompt, Icons.Rounded.Schedule),
+)
+
+@Composable
+internal fun CarQuickCommands(onCommand: (String) -> Unit) {
+    BoxWithConstraints(Modifier.fillMaxWidth()) {
+        val columns = when {
+            maxWidth >= 840.dp -> 4
+            maxWidth >= 420.dp -> 2
+            else -> 1
+        }
+        Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            carCommands.chunked(columns).forEach { commands ->
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                    commands.forEach { (title, prompt, icon) ->
+                        val text = stringResource(prompt)
+                        Surface(
+                            onClick = { onCommand(text) },
+                            modifier = Modifier.weight(1f).heightIn(min = 80.dp),
+                            shape = RoundedCornerShape(18.dp),
+                            color = LocalHappyClawTokens.current.elevated,
+                            border = BorderStroke(1.dp, LocalHappyClawTokens.current.border),
+                        ) {
+                            Row(Modifier.padding(12.dp), verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                                Icon(icon, null, Modifier.size(28.dp), tint = MaterialTheme.colorScheme.primary)
+                                Text(stringResource(title), style = MaterialTheme.typography.titleLarge,
+                                    color = LocalHappyClawTokens.current.textPrimary)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
 
 @Composable
 internal fun RunStatusPill(phase: String) {

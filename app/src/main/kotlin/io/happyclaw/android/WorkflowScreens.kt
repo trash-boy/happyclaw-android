@@ -212,6 +212,9 @@ internal fun ColumnScope.ChatConversation(
     val imeOpen = WindowInsets.isImeVisible
     val compactIme = useCompactIme(imeOpen, compactHeight)
     var conversationFilter by rememberSaveable(key) { mutableStateOf(ConversationFilter.All) }
+    val speech = rememberReplySpeech(store, key)
+    val generation = store.generation
+    val showCommands = LocalCarMode.current && key != null && chat.canUseQuickCommands()
     val automationStream = (chat.streaming || chat.partial.isNotEmpty()) && chat.runId != null &&
         (chat.runId.startsWith("automation-run-") || chat.messages.any { chat.runId in it.automationTurnKeys() })
     val visualTime = LocalVisualTime.current
@@ -346,10 +349,12 @@ internal fun ColumnScope.ChatConversation(
             olderAnchor = null
         }
     }
+    val showEmpty = !chat.loading && chat.messages.isEmpty() && !chat.streaming && chat.partial.isEmpty()
     val itemCount = timelineRows.size + 1 + (if (chat.hasMore) 1 else 0) +
-        (if (chat.loading && chat.messages.isEmpty() || !chat.loading && chat.messages.isEmpty() && !chat.streaming) 1 else 0) +
+        (if ((chat.loading && chat.messages.isEmpty()) || showEmpty) 1 else 0) +
         (if (showStandaloneStream) 1 else 0) + (if (chat.error != null) 1 else 0)
-    ChatBottomPositioning(key, listState, chat, itemCount, initialScroll, follow.isFollowing,
+    // Let short landscape windows scroll the command cards freely, starting at the first row.
+    if (!showCommands) ChatBottomPositioning(key, listState, chat, itemCount, initialScroll, follow.isFollowing,
         freshPageReady = chat.latestPageLoaded || state.isDemo) { initialScroll = false }
     // Content padding scrolls away. Keep the top inset outside the viewport below the filters.
     val timelineInset = 12.dp
@@ -370,11 +375,14 @@ internal fun ColumnScope.ChatConversation(
                 store.loadSession(older = true)
             }, enabled = !chat.loading) { Text(stringResource(R.string.load_older)) } }
             if (chat.loading && chat.messages.isEmpty()) item { LoadingSkeleton() }
-            if (!chat.loading && chat.messages.isEmpty() && !chat.streaming) item { EmptyState(Icons.Rounded.AutoAwesome, stringResource(R.string.chat_empty), stringResource(R.string.choose_session), { sessions = true }) }
+            if (showEmpty) item {
+                if (showCommands) CarQuickCommands { store.fillQuickCommand(key, generation, it) }
+                else EmptyState(Icons.Rounded.AutoAwesome, stringResource(R.string.chat_empty), stringResource(R.string.choose_session), { sessions = true })
+            }
             items(timelineRows, key = { it.id }) { row ->
                 val pauseFollowing = { follow = ChatScrollPolicy.FollowLatch(false); initialScroll = false }
-                if (row.automation) AutomationTurnCard(row, state, store, streamMessage?.id, pauseFollowing)
-                else MessageCard(row.message, state, store, pauseFollowing)
+                if (row.automation) AutomationTurnCard(row, state, store, streamMessage?.id, speech, pauseFollowing)
+                else MessageCard(row.message, state, store, speech, pauseFollowing)
             }
             if (showStandaloneStream) item(key = "streaming") {
                 AssistantSurface(stringResource(R.string.app_name), stringResource(R.string.time_now)) {
@@ -521,7 +529,7 @@ internal fun OriginalImagePreviewContent(bytes: ByteArray, dismiss: () -> Unit) 
 }
 
 @Composable
-internal fun MessageCard(message: ChatMessage, state: AppState, store: WorkflowStore, onExpand: () -> Unit = {}) {
+internal fun MessageCard(message: ChatMessage, state: AppState, store: WorkflowStore, speech: ReplySpeechController, onExpand: () -> Unit = {}) {
     var details by remember(message.id) { mutableStateOf(false) }
     val traceKey = "${message.chatJid}:${message.turnId}"
     MarkdownMediaContext(message.chatJid, state, store) {
@@ -545,6 +553,7 @@ internal fun MessageCard(message: ChatMessage, state: AppState, store: WorkflowS
                 }
             }
             message.workflowRuns.orEmpty().forEach { run -> Text("${run.workflowName.orEmpty()} · ${run.summary} · ${run.status}") }
+            ReplyActions(message, speech)
         }
     }
 }

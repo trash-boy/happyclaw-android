@@ -119,7 +119,10 @@ internal fun CollapsibleUserText(message: ChatMessage, onExpand: () -> Unit = {}
 }
 
 @Composable
-internal fun AutomationTurnCard(row: ConversationRow, state: AppState, store: WorkflowStore, streamingId: String? = null, onExpand: () -> Unit = {}) {
+internal fun AutomationTurnCard(
+    row: ConversationRow, state: AppState, store: WorkflowStore, streamingId: String? = null,
+    speech: ReplySpeechController = rememberReplySpeech(store, state.composerKey()), onExpand: () -> Unit = {},
+) {
     val message = row.message
     val hasPrompt = message.messageKind() == MessageKind.Automation && !message.isFromMe && message.sourceKind != "scheduled_task_result"
     var expanded by rememberSaveable(message.id) { mutableStateOf(false) }
@@ -141,10 +144,10 @@ internal fun AutomationTurnCard(row: ConversationRow, state: AppState, store: Wo
         if (row.replies.isNotEmpty()) {
             HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
             row.replies.forEach { reply ->
-                if (reply.id == streamingId) AutomationStreamingReply(reply, state, store) else MessageCard(reply, state, store)
+                if (reply.id == streamingId) AutomationStreamingReply(reply, state, store) else MessageCard(reply, state, store, speech)
             }
         } else if (message.isFromMe || message.messageKind() == MessageKind.Assistant || message.sourceKind == "scheduled_task_result") {
-            if (message.id == streamingId) AutomationStreamingReply(message, state, store) else MessageCard(message, state, store)
+            if (message.id == streamingId) AutomationStreamingReply(message, state, store) else MessageCard(message, state, store, speech)
         }
     }
 }
