@@ -1,8 +1,10 @@
 package io.happyclaw.kit
 
+import java.io.IOException
 import java.net.ServerSocket
 import java.security.MessageDigest
 import java.util.Base64
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import kotlin.concurrent.thread
 import kotlinx.coroutines.*
@@ -313,10 +315,169 @@ class HappyClawWebSocketTest {
                     val job = launch { c.events().collect() }
                     withTimeout(5000) { sleeping.await() }
                     c.forceReconnect()
+                    yield()
+                    assertFalse(sleepCancelled)
                     assertEquals(1, s.requestCount)
                     c.disconnect()
                     withTimeout(2000) { job.join() }
                     assertTrue(sleepCancelled)
+                }
+        }
+    }
+
+    @Test
+    fun forceReconnectCancelsStalledHandshakeWithoutWaitingForFailureCallback() = runBlocking {
+        MockWebServer().use { s ->
+            s.start()
+            s.enqueue(MockResponse().setSocketPolicy(SocketPolicy.NO_RESPONSE))
+            s.enqueue(upgrade())
+            val cancelled = CompletableDeferred<Boolean>()
+            val releaseFailure = CountDownLatch(1)
+            val http = OkHttpClient.Builder().addInterceptor { chain ->
+                try {
+                    chain.proceed(chain.request())
+                } catch (failure: IOException) {
+                    // Hold onFailure until the replacement connects, like a slow route teardown.
+                    cancelled.complete(chain.call().isCanceled())
+                    releaseFailure.await(10, TimeUnit.SECONDS)
+                    throw failure
+                }
+            }.build()
+            HappyClawWebSocketClient(
+                    s.url("/").toString(),
+                    "t",
+                    client = http,
+                    sleep = { fail("Forced handshake retry entered backoff") },
+                )
+                .use { c ->
+                    val events = Channel<HappyClawSocketEvent>(Channel.UNLIMITED)
+                    val job = launch { c.events().collect { events.send(it) } }
+                    try {
+                        val request = withContext(Dispatchers.IO) { s.takeRequest(5, TimeUnit.SECONDS) }
+                        assertEquals("/ws", request?.path)
+                        c.forceReconnect()
+                        withTimeout(5000) {
+                            assertTrue(cancelled.await())
+                            assertTrue(events.receive() is HappyClawSocketEvent.Disconnected)
+                            assertEquals(HappyClawSocketEvent.Connected, events.receive())
+                        }
+                        assertEquals(2, s.requestCount)
+                    } finally {
+                        releaseFailure.countDown()
+                        job.cancelAndJoin()
+                    }
+                }
+        }
+    }
+
+    @Test
+    fun forceDuringBackoffDoesNotThrottleNextHandshakeRetry() = runBlocking {
+        MockWebServer().use { s ->
+            s.start()
+            s.enqueue(MockResponse().setResponseCode(503))
+            s.enqueue(MockResponse().setSocketPolicy(SocketPolicy.NO_RESPONSE))
+            s.enqueue(upgrade())
+            val sleeping = CompletableDeferred<Unit>()
+            HappyClawWebSocketClient(
+                    s.url("/").toString(),
+                    "t",
+                    sleep = {
+                        sleeping.complete(Unit)
+                        awaitCancellation()
+                    },
+                    clock = { 0L },
+                )
+                .use { c ->
+                    val events = Channel<HappyClawSocketEvent>(Channel.UNLIMITED)
+                    val job = launch { c.events().collect { events.send(it) } }
+                    withTimeout(5000) {
+                        assertTrue(events.receive() is HappyClawSocketEvent.Disconnected)
+                        sleeping.await()
+                        c.forceReconnect()
+                        c.redialNow()
+                        withContext(Dispatchers.IO) {
+                            repeat(2) { assertNotNull(s.takeRequest(2, TimeUnit.SECONDS)) }
+                        }
+                        c.forceReconnect()
+                        assertTrue(events.receive() is HappyClawSocketEvent.Disconnected)
+                        assertEquals(HappyClawSocketEvent.Connected, events.receive())
+                    }
+                    assertEquals(3, s.requestCount)
+                    c.disconnect()
+                    job.join()
+                }
+        }
+    }
+
+    @Test
+    fun reconnectWakesBackoffOnceWithoutThrottlingTheNextForce() = runBlocking {
+        MockWebServer().use { s ->
+            s.start()
+            s.enqueue(MockResponse().setResponseCode(503))
+            repeat(2) { s.enqueue(upgrade()) }
+            // Wait until the 503 callback has returned and the unconfined loop is suspended.
+            val firstCallFinished = CompletableDeferred<Unit>()
+            val http = OkHttpClient()
+            http.dispatcher.idleCallback = Runnable { firstCallFinished.complete(Unit) }
+            val events = Channel<HappyClawSocketEvent>(Channel.UNLIMITED)
+            HappyClawWebSocketClient(
+                    s.url("/").toString(),
+                    "t",
+                    client = http,
+                    sleep = { awaitCancellation() },
+                    clock = { 0L },
+                )
+                .use { c ->
+                    // Like Main.immediate, cancellation can start the next handshake inline.
+                    val job = launch(Dispatchers.Unconfined) { c.events().collect { events.send(it) } }
+                    try {
+                        withTimeout(5000) {
+                            assertTrue(events.receive() is HappyClawSocketEvent.Disconnected)
+                            firstCallFinished.await()
+                            c.reconnect()
+                            assertEquals(HappyClawSocketEvent.Connected, events.receive())
+                            assertEquals(2, s.requestCount)
+
+                            // No clock advance. Waking the sleeper must leave the force window free.
+                            c.reconnect()
+                            assertTrue(events.receive() is HappyClawSocketEvent.Disconnected)
+                            assertEquals(HappyClawSocketEvent.Connected, events.receive())
+                            assertEquals(3, s.requestCount)
+                        }
+                    } finally {
+                        job.cancelAndJoin()
+                    }
+                }
+        }
+    }
+
+    @Test
+    fun reconnectInterruptsHandshakeAndResetsAccumulatedBackoff() = runBlocking {
+        MockWebServer().use { s ->
+            s.start()
+            repeat(2) { s.enqueue(MockResponse().setResponseCode(503)) }
+            s.enqueue(MockResponse().setSocketPolicy(SocketPolicy.NO_RESPONSE))
+            s.enqueue(MockResponse().setResponseCode(503))
+            s.enqueue(upgrade())
+            val delays = mutableListOf<Long>()
+            val events = Channel<HappyClawSocketEvent>(Channel.UNLIMITED)
+            HappyClawWebSocketClient(s.url("/").toString(), "t", sleep = { delays.add(it) })
+                .use { c ->
+                    val job = launch { c.events().collect { events.send(it) } }
+                    try {
+                        withTimeout(5000) {
+                            withContext(Dispatchers.IO) {
+                                repeat(3) { assertNotNull(s.takeRequest(2, TimeUnit.SECONDS)) }
+                            }
+                            c.reconnect()
+                            repeat(4) { assertTrue(events.receive() is HappyClawSocketEvent.Disconnected) }
+                            assertEquals(HappyClawSocketEvent.Connected, events.receive())
+                        }
+                        assertEquals(listOf(1000L, 2000L, 1000L), delays)
+                        assertEquals(5, s.requestCount)
+                    } finally {
+                        job.cancelAndJoin()
+                    }
                 }
         }
     }

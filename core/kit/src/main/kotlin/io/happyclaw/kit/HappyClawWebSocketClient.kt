@@ -24,7 +24,7 @@ class HappyClawWebSocketClient(
     private val client =
         client.newBuilder().pingInterval(pingIntervalMillis, TimeUnit.MILLISECONDS).build()
     private val lock = Any()
-    private var activeSocket: WebSocket? = null
+    private var activeSocket: ActiveSocket? = null
     private var runner: Job? = null
     private var backoffJob: Job? = null
     private var connected = false
@@ -44,6 +44,14 @@ class HappyClawWebSocketClient(
         data class End(val reason: String?, val status: Int? = null) : Frame
     }
 
+    private class ActiveSocket(private val socket: WebSocket, private val frames: Channel<Frame>) {
+        fun cancel(wakeHandshake: Boolean = false) {
+            socket.cancel()
+            // A stalled handshake may not deliver onFailure promptly. Wake only its own loop.
+            if (wakeHandshake) frames.trySend(Frame.End(null))
+        }
+    }
+
     fun events(): Flow<HappyClawSocketEvent> =
         channelFlow {
                 val ownJob = currentCoroutineContext()[Job]
@@ -53,6 +61,7 @@ class HappyClawWebSocketClient(
                         backoffJob?.cancel()
                         backoffJob = null
                         activeSocket?.cancel()
+                        activeSocket = null
                         generation++
                         runner = ownJob
                         connected = false
@@ -126,23 +135,28 @@ class HappyClawWebSocketClient(
                                 },
                             )
                         synchronized(lock) {
-                            if (generation == ownGeneration) activeSocket = socket
+                            if (generation == ownGeneration) activeSocket = ActiveSocket(socket, frames)
                             else socket.cancel()
                         }
                         var openedAt: Long? = null
                         try {
                             loop@ while (isActive) when (val frame = frames.receive()) {
                                 Frame.Open -> {
-                                    openedAt = clock()
                                     val resetNow =
                                         synchronized(lock) {
-                                            if (generation == ownGeneration) {
-                                                connected = true
-                                                immediate = false
-                                                redialRequested = false
-                                                resetBackoffRequested.also { resetBackoffRequested = false }
-                                            } else false
+                                            // A queued open must not undo a forced retry of this handshake.
+                                            if (generation != ownGeneration || immediate) {
+                                                return@synchronized null
+                                            }
+                                            connected = true
+                                            redialRequested = false
+                                            resetBackoffRequested.also { resetBackoffRequested = false }
                                         }
+                                    if (resetNow == null) {
+                                        send(HappyClawSocketEvent.Disconnected(null))
+                                        break@loop
+                                    }
+                                    openedAt = clock()
                                     if (resetNow) backoff = 1
                                     send(HappyClawSocketEvent.Connected)
                                 }
@@ -255,30 +269,45 @@ class HappyClawWebSocketClient(
         }
     }
 
-    /** Wake a sleeping backoff immediately (e.g., user tapped Retry or network returned). */
-    fun redialNow() {
-        synchronized(lock) {
-            if (runner == null || connected) return
-            val now = clock()
-            if (lastRedialAt?.let { now - it < 500 } == true) return
-            lastRedialAt = now
-            redialRequested = true
-            resetBackoffRequested = true
-            backoffJob?.cancel()
-            backoffJob = null
-        }
-    }
+    /** Wake backoff or request a retry if the current handshake fails. */
+    fun redialNow() = requestReconnect(RetryMode.REDIAL_ONLY)
 
-    fun forceReconnect() {
+    /** Interrupt an active handshake or connection. Leave sleeping retries alone. */
+    fun forceReconnect() = requestReconnect(RetryMode.FORCE_ONLY)
+
+    /** Choose one action for an app retry, even when waking backoff resumes the loop inline. */
+    fun reconnect() = requestReconnect(RetryMode.AUTO)
+
+    private enum class RetryMode { REDIAL_ONLY, FORCE_ONLY, AUTO }
+
+    private fun requestReconnect(mode: RetryMode) {
+        val active: ActiveSocket?
+        var handshaking = false
+        var sleeper: Job? = null
         synchronized(lock) {
-            if (!connected || activeSocket == null) return
-            val now = clock()
-            if (lastForceReconnectAt?.let { now - it < 2000 } == true) return
-            lastForceReconnectAt = now
-            immediate = true
-            connected = false
-            activeSocket?.cancel()
+            active = if (mode == RetryMode.REDIAL_ONLY) null else activeSocket
+            if (active != null) {
+                val now = clock()
+                if (lastForceReconnectAt?.let { now - it < 2000 } == true) return
+                lastForceReconnectAt = now
+                immediate = true
+                if (mode == RetryMode.AUTO) resetBackoffRequested = true
+                handshaking = !connected
+                connected = false
+            } else {
+                if (mode == RetryMode.FORCE_ONLY || runner == null || connected) return
+                val now = clock()
+                if (lastRedialAt?.let { now - it < 500 } == true) return
+                lastRedialAt = now
+                redialRequested = true
+                resetBackoffRequested = true
+                sleeper = backoffJob
+                backoffJob = null
+            }
         }
+        // Both cancellations can resume events() synchronously. Only touch the captured attempt.
+        active?.cancel(wakeHandshake = handshaking)
+        sleeper?.cancel()
     }
 
     override fun close() = disconnect()
