@@ -7,7 +7,9 @@ import android.widget.FrameLayout
 import androidx.activity.OnBackPressedDispatcher
 import androidx.activity.OnBackPressedDispatcherOwner
 import androidx.activity.compose.LocalOnBackPressedDispatcherOwner
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.PushPin
 import androidx.compose.material.icons.rounded.Dns
@@ -34,6 +36,7 @@ import app.cash.paparazzi.HtmlReportWriter
 import app.cash.paparazzi.Paparazzi
 import com.android.resources.Density
 import com.android.resources.ScreenOrientation
+import io.happyclaw.design.HappyClawColorTokens
 import io.happyclaw.design.HappyClawTheme
 import io.happyclaw.domain.*
 import io.happyclaw.kit.ContextUsage
@@ -207,17 +210,31 @@ class CarVisualComponentsUiTest(private val car: Boolean, private val wide: Bool
         lateinit var dismiss: () -> Unit
         var showItems by mutableStateOf(false)
         lateinit var anchor: Rect
+        lateinit var menuStyle: SessionMenuStyle
+        var appearance by mutableStateOf(preferences)
         var pins = 0
+        fun assertMenuStyle(scheme: HappyClawColorScheme, dark: Boolean) {
+            val tokens = HappyClawColorTokens.resolve(scheme, dark)
+            assertEquals(RoundedCornerShape(12.dp), menuStyle.shape)
+            assertEquals(tokens.elevated, menuStyle.containerColor)
+            assertNotEquals(tokens.accentSoft, menuStyle.containerColor)
+            assertEquals(0.dp, menuStyle.tonalElevation)
+            assertEquals(BorderStroke(1.dp, tokens.border.copy(alpha = .6f)), menuStyle.border)
+        }
         val view = ComposeView(paparazzi.context).apply { setContent {
-            HappyClawTheme(preferences, carMode = car) {
+            HappyClawTheme(appearance, carMode = car) {
                 Column(Modifier.fillMaxSize()) {
                     Box(Modifier.width(if (wide) 720.dp else 300.dp)) {
-                        SessionRowContent(session, true, { selections++ }, emptyList(), MaterialTheme.colorScheme.surfaceContainerLow) { open, close ->
-                            // Popup uses its parent's coordinates. Probe that anchor and render the items inline in layoutlib.
+                        SessionRowContent(session, true, { selections++ }, emptyList(), MaterialTheme.colorScheme.surfaceContainerLow) { open, close, style ->
+                            // Layoutlib renders items inline. Capture the same anchor and style passed to DropdownMenu.
                             Spacer(Modifier.size(1.dp).onGloballyPositioned {
                                 anchor = requireNotNull(it.parentLayoutCoordinates).boundsInRoot()
                             })
-                            SideEffect { expanded = open; dismiss = close }
+                            SideEffect {
+                                expanded = open
+                                dismiss = close
+                                menuStyle = style
+                            }
                         }
                     }
                     if (showItems) {
@@ -275,6 +292,7 @@ class CarVisualComponentsUiTest(private val car: Boolean, private val wide: Bool
                 8 -> {
                     assertTrue(expanded)
                     assertEquals(0, selections)
+                    assertMenuStyle(preferences.colorScheme, dark = wide)
                     val pin = item("置顶", Icons.Outlined.PushPin.name)
                     val rename = item("重命名", Icons.Rounded.Edit.name)
                     assertTrue(pin.boundsInRoot.bottom <= rename.boundsInRoot.top)
@@ -286,11 +304,17 @@ class CarVisualComponentsUiTest(private val car: Boolean, private val wide: Bool
                     assertFalse(all.any { it.config.getOrNull(SemanticsProperties.TestTag) == Icons.Outlined.PushPin.name })
                     assertTrue(row.config[SemanticsActions.OnClick].action!!.invoke())
                     assertEquals(1, selections)
+                    // Reopen the same selected row after switching palette and brightness.
+                    appearance = preferences.copy(
+                        colorScheme = HappyClawColorScheme.paper,
+                        appearanceMode = if (wide) HappyClawAppearanceMode.light else HappyClawAppearanceMode.dark,
+                    )
                     assertTrue(row.config[SemanticsActions.OnLongClick].action!!.invoke())
                 }
                 18 -> {
                     assertTrue(expanded)
                     assertEquals(1, selections)
+                    assertMenuStyle(HappyClawColorScheme.paper, dark = !wide)
                     val pin = item("置顶", Icons.Outlined.PushPin.name)
                     assertTrue(pin.config[SemanticsActions.OnClick].action!!.invoke())
                     assertEquals(1, pins)

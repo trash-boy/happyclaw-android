@@ -180,6 +180,14 @@ internal fun SearchField(value: String, onChange: (String) -> Unit, label: Strin
         leadingIcon = { Icon(Icons.Rounded.Search, null) }, singleLine = true, shape = RoundedCornerShape(12.dp))
 }
 
+internal class SessionMenuStyle(tokens: HappyClawColorTokens) {
+    private val colors = paperCardColors(tokens)
+    val shape = RoundedCornerShape(12.dp)
+    val containerColor = colors.container
+    val tonalElevation = 0.dp
+    val border = BorderStroke(1.dp, colors.border)
+}
+
 @Composable
 internal fun SessionRow(
     ws: WorkspaceGroup,
@@ -191,15 +199,14 @@ internal fun SessionRow(
     messages: List<ChatMessage> = emptyList(),
     containerColor: Color = MaterialTheme.colorScheme.surfaceContainerLow,
 ) {
-    SessionRowContent(session, selected, select, messages, containerColor) { expanded, dismiss ->
-        val colors = paperCardColors(LocalHappyClawTokens.current)
+    SessionRowContent(session, selected, select, messages, containerColor) { expanded, dismiss, style ->
         DropdownMenu(
             expanded = expanded,
             onDismissRequest = dismiss,
-            shape = RoundedCornerShape(12.dp),
-            containerColor = colors.container,
-            tonalElevation = 0.dp,
-            border = BorderStroke(1.dp, colors.border),
+            shape = style.shape,
+            containerColor = style.containerColor,
+            tonalElevation = style.tonalElevation,
+            border = style.border,
         ) {
             SessionMenuItems(ws, session, dismiss, pin, rename)
         }
@@ -253,13 +260,14 @@ internal fun SessionRowContent(
     select: () -> Unit,
     messages: List<ChatMessage>,
     containerColor: Color,
-    menu: @Composable (expanded: Boolean, dismiss: () -> Unit) -> Unit,
+    menu: @Composable (expanded: Boolean, dismiss: () -> Unit, style: SessionMenuStyle) -> Unit,
 ) {
     val carMode = LocalCarMode.current
     var expanded by remember(session.id) { mutableStateOf(false) }
     val haptic = LocalHapticFeedback.current
     val menuLabel = stringResource(R.string.session_actions)
     val tokens = LocalHappyClawTokens.current
+    val menuStyle = remember(tokens) { SessionMenuStyle(tokens) }
     val isAutomation = session.latestIsAutomation(messages)
     val (avatarText, displayTitle) = sessionAvatarAndTitle(session.name, avatarShowsMonogram = !isAutomation)
     val rowBackground = if (selected) tokens.accentSoft.compositeOver(containerColor) else containerColor
@@ -302,7 +310,7 @@ internal fun SessionRowContent(
                         IconButton(onClick = { expanded = true }, modifier = Modifier.size(48.dp)) {
                             Icon(Icons.Rounded.MoreVert, menuLabel, tint = MaterialTheme.colorScheme.onSurfaceVariant)
                         }
-                        menu(expanded) { expanded = false }
+                        menu(expanded, { expanded = false }, menuStyle)
                     }
                 }
             }
@@ -310,7 +318,7 @@ internal fun SessionRowContent(
         if (!carMode) {
             // Anchor to the trailing inset without changing row measurement or taking space from the title.
             Box(Modifier.matchParentSize().padding(end = 12.dp).wrapContentWidth(Alignment.End).width(1.dp)) {
-                menu(expanded) { expanded = false }
+                menu(expanded, { expanded = false }, menuStyle)
             }
         }
     }
