@@ -1,18 +1,29 @@
 package io.happyclaw.android
 
 import android.graphics.Canvas
+import android.view.View
+import android.view.ViewTreeObserver
 import android.widget.FrameLayout
+import androidx.activity.OnBackPressedDispatcher
+import androidx.activity.OnBackPressedDispatcherOwner
+import androidx.activity.compose.LocalOnBackPressedDispatcherOwner
 import androidx.compose.foundation.layout.*
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Dns
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.LocalSaveableStateRegistry
+import androidx.compose.runtime.saveable.SaveableStateRegistry
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.ComposeView
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.ViewRootForTest
 import androidx.compose.ui.semantics.*
 import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleRegistry
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import app.cash.paparazzi.DeviceConfig
 import app.cash.paparazzi.HtmlReportWriter
 import app.cash.paparazzi.Paparazzi
@@ -21,7 +32,11 @@ import com.android.resources.ScreenOrientation
 import io.happyclaw.design.HappyClawTheme
 import io.happyclaw.domain.*
 import io.happyclaw.kit.ContextUsage
+import io.happyclaw.kit.CredentialApp
+import io.happyclaw.kit.CredentialEntry
 import io.happyclaw.kit.SessionInfo
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import org.junit.Assert.*
 import org.junit.Rule
 import org.junit.Test
@@ -233,6 +248,176 @@ class CarVisualComponentsUiTest(private val car: Boolean, private val wide: Bool
             checks++
         }
         assertEquals(4, checks)
+    }
+
+    // Layoutlib has no WindowManager to dispatch the framework's tree event.
+    private fun dispatchFocus(view: View, focused: Boolean) {
+        val dispatch = ViewTreeObserver::class.java.getDeclaredMethod("dispatchOnWindowFocusChange", java.lang.Boolean.TYPE)
+        dispatch.isAccessible = true
+        dispatch.invoke(view.viewTreeObserver, focused)
+    }
+
+    @Test fun activityAndDialogFocusRetryTheSharedClipboardAndDetachOnDismiss() {
+        val owner = object : androidx.lifecycle.LifecycleOwner {
+            override val lifecycle = LifecycleRegistry.createUnsafe(this).apply { currentState = Lifecycle.State.RESUMED }
+        }
+        // Separate view trees model the activity and the dialog without a layoutlib popup.
+        class WindowView : View(paparazzi.context) {
+            var active = false
+            override fun hasWindowFocus() = active
+        }
+        val activity = WindowView()
+        val dialog = WindowView()
+        val fake = VaultClipboardTest.FakeClipboard()
+        var dialogOpen by mutableStateOf(true)
+        val view = ComposeView(paparazzi.context).apply { setContent {
+            CompositionLocalProvider(LocalLifecycleOwner provides owner, LocalView provides activity) {
+                VaultClipboardFocus(fake.clipboard)
+                if (dialogOpen) CompositionLocalProvider(LocalView provides dialog) {
+                    VaultClipboardFocus(fake.clipboard)
+                }
+            }
+        } }
+        fun expireWithoutAccess() {
+            fake.clipboard.copy("test-value")
+            fake.time += 60_000
+            fake.readable = false
+            fake.timers.last().run()
+            fake.readable = true
+        }
+        var checks = 0
+        frames(view) { frame ->
+            when (frame) {
+                3 -> {
+                    expireWithoutAccess()
+                    dispatchFocus(activity, false)
+                    assertEquals(0, fake.clears)
+                    dispatchFocus(dialog, true)
+                    assertEquals(1, fake.clears)
+                    dialogOpen = false
+                    checks++
+                }
+                6 -> {
+                    expireWithoutAccess()
+                    dispatchFocus(dialog, true)
+                    assertEquals(1, fake.clears)
+                    dispatchFocus(activity, true)
+                    assertEquals(2, fake.clears)
+                    checks++
+                }
+                9 -> {
+                    expireWithoutAccess()
+                    owner.lifecycle.currentState = Lifecycle.State.STARTED
+                    owner.lifecycle.currentState = Lifecycle.State.RESUMED
+                    assertEquals(2, fake.clears)
+                    activity.active = true
+                    owner.lifecycle.currentState = Lifecycle.State.STARTED
+                    owner.lifecycle.currentState = Lifecycle.State.RESUMED
+                    assertEquals(3, fake.clears)
+                    checks++
+                }
+            }
+        }
+        assertEquals(3, checks)
+    }
+
+    @Test fun vaultWindowListenerMasksEvenWhenFocusReturnsWithinOneFrame() {
+        val owner = object : OnBackPressedDispatcherOwner {
+            override val onBackPressedDispatcher = OnBackPressedDispatcher()
+            override val lifecycle = LifecycleRegistry.createUnsafe(this).apply { currentState = Lifecycle.State.RESUMED }
+        }
+        val app = AppStore(MemoryCredentials(), MemoryAppearance(), { _, _ -> error("offline") }, MemorySnapshots(),
+            scope = CoroutineScope(Dispatchers.Unconfined), autoRestore = false)
+        try {
+            app.enterDemoMode()
+            val model = AppViewModel(app)
+            val vault = model.vaultStore()
+            vault.select(CredentialApp("a", "Tools", "tools", entries = listOf(CredentialEntry("e", "KEY"))))
+            var showVault by mutableStateOf(true)
+            val view = ComposeView(paparazzi.context).apply { setContent {
+                CompositionLocalProvider(LocalLifecycleOwner provides owner, LocalOnBackPressedDispatcherOwner provides owner) {
+                    HappyClawTheme(preferences, carMode = car) {
+                        if (showVault) VaultScreen(model, app.state.value.identity) {}
+                    }
+                }
+            } }
+            fun focus(value: Boolean) { dispatchFocus(view, value) }
+            var checks = 0
+            frames(view) { frame ->
+                when (frame) {
+                    3 -> {
+                        focus(true)
+                        val request = checkNotNull(vault.reveal("e"))
+                        assertEquals("demo-value", vault.state.value.revealed["e"])
+                        focus(false)
+                        assertTrue(request.isCancelled)
+                        assertTrue(vault.state.value.revealed.isEmpty())
+                        assertNull(vault.reveal("e"))
+                        focus(true)
+                        assertTrue(vault.state.value.revealed.isEmpty())
+                        checks++
+                    }
+                    6 -> {
+                        assertTrue(vault.state.value.revealed.isEmpty())
+                        assertNotNull(vault.reveal("e"))
+                        owner.lifecycle.currentState = Lifecycle.State.CREATED
+                        focus(true)
+                        assertTrue(vault.state.value.revealed.isEmpty())
+                        assertNull(vault.reveal("e"))
+                        owner.lifecycle.currentState = Lifecycle.State.RESUMED
+                        focus(true)
+                        assertNotNull(vault.reveal("e"))
+                        showVault = false
+                        checks++
+                    }
+                    10 -> {
+                        assertTrue(vault.state.value.revealed.isEmpty())
+                        vault.resumeLogin()
+                        focus(true)
+                        assertNull(vault.reveal("e"))
+                        checks++
+                    }
+                }
+            }
+            assertEquals(3, checks)
+        } finally {
+            app.close()
+        }
+    }
+
+    @Test fun vaultMasksStaleRevealsAndDisablesCopyAsSoonAsFocusLeaves() {
+        val app = CredentialApp("a", "Tools", "tools", entries = listOf(CredentialEntry("e", "KEY")))
+        var state by mutableStateOf(VaultState(selected = app, revealed = mapOf("e" to "demo-value")))
+        var focused by mutableStateOf(true)
+        val registry = SaveableStateRegistry(restoredValues = null, canBeSaved = { true })
+        val view = ComposeView(paparazzi.context).apply { setContent {
+            HappyClawTheme(preferences, carMode = car) {
+                CompositionLocalProvider(LocalSaveableStateRegistry provides registry) {
+                    VaultContent(state, windowFocused = focused)
+                }
+            }
+        } }
+        var checks = 0
+        frames(view) { frame ->
+            if (frame !in listOf(3, 6, 9)) return@frames
+            val all = nodes(view)
+            val texts = all.flatMap { it.config.getOrNull(SemanticsProperties.Text).orEmpty() }.map { it.text }
+            val icon = all.single { it.config.getOrNull(SemanticsProperties.ContentDescription)?.contains("复制值") == true }
+            val button = generateSequence(icon) { it.parent }.first { it.config.contains(SemanticsActions.OnClick) }
+            assertEquals(frame == 3, "demo-value" in texts)
+            assertFalse(registry.performSave().toString().contains("demo-value"))
+            assertEquals(frame != 3, "••••" in texts)
+            assertEquals(frame != 3, button.config.contains(SemanticsProperties.Disabled))
+            when (frame) {
+                3 -> focused = false // Keep the stale flow value for the next frame.
+                6 -> {
+                    state = state.copy(revealed = emptyMap())
+                    focused = true
+                }
+            }
+            checks++
+        }
+        assertEquals(3, checks)
     }
 
     private fun nodes(view: ComposeView): List<SemanticsNode> {

@@ -53,6 +53,29 @@ class AppStoreTest {
         assertEquals(0, socketCloses)
     }
 
+    @Test fun revealedCredentialStaysOutOfApplicationStateAndPersistedSnapshots() = runTest {
+        val secret = "vault-only-test-value"
+        val app = CredentialApp("a", "Tools", "tools", entries = listOf(CredentialEntry("e", "KEY")))
+        val api = object : AppService by service {
+            override suspend fun credentialApp(id: String) = app
+            override suspend fun revealCredential(app: String, id: String) = secret
+        }
+        val store = store(factory = { _, _ -> api })
+        store.signIn(saved.serverURL, "alice", "password"); advanceUntilIdle()
+        val vault = store.vaultStore()
+        vault.select(app); vault.onWindowFocusChanged(true); runCurrent()
+        vault.reveal("e"); runCurrent()
+        snapshots.values.clear()
+        store.selectSession(initial.workspaces.last().jid, HappyClawFixtures.sessions.last().id)
+        runCurrent()
+        assertEquals(secret, vault.state.value.revealed["e"])
+        assertFalse(store.state.value.toString().contains(secret))
+        val snapshot = checkNotNull(snapshots.values[saved])
+        assertFalse(HappyClawJson.encodeToString(StateSnapshot.serializer(), snapshot).contains(secret))
+        vault.onWindowFocusChanged(false)
+        assertTrue(AppViewModel(store).vaultStore().state.value.revealed.isEmpty())
+    }
+
     @Test fun vaultLoginSurvivesViewModelRecreationAndRetiresWithAccount() = runTest {
         val store = store()
         store.enterDemoMode(); runCurrent()

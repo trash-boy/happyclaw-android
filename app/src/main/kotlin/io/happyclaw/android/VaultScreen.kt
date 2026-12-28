@@ -1,15 +1,10 @@
 package io.happyclaw.android
 
 import android.app.Activity
-import android.content.ClipData
-import android.content.ClipDescription
-import android.content.ClipboardManager
 import android.content.Context
 import android.content.ContextWrapper
-import android.os.Build
-import android.os.Handler
-import android.os.Looper
-import android.os.PersistableBundle
+import android.view.View
+import android.view.ViewTreeObserver
 import android.view.WindowManager
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.layout.*
@@ -24,6 +19,8 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
@@ -35,6 +32,37 @@ import io.happyclaw.kit.*
 
 private tailrec fun Context.activity(): Activity? = when (this) { is Activity -> this; is ContextWrapper -> baseContext.activity(); else -> null }
 
+private fun View.observeVaultFocus(onFocus: (Boolean) -> Unit): () -> Unit {
+    val listener = ViewTreeObserver.OnWindowFocusChangeListener { onFocus(it) }
+    val tree = viewTreeObserver
+    tree.addOnWindowFocusChangeListener(listener)
+    return {
+        // A view attached after registration transfers listeners to the window tree.
+        val current = if (tree.isAlive) tree else viewTreeObserver
+        current.removeOnWindowFocusChangeListener(listener)
+    }
+}
+
+/** The activity and each secure dialog have separate windows but share the application clipboard. */
+@Composable
+internal fun VaultClipboardFocus(clipboard: VaultClipboard? = LocalContext.current.vaultClipboard) {
+    if (clipboard == null) return
+    val view = LocalView.current
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    DisposableEffect(clipboard, view, lifecycle) {
+        val stop = view.observeVaultFocus { focused -> if (focused) clipboard.checkExpired() }
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME && view.hasWindowFocus()) clipboard.checkExpired()
+        }
+        lifecycle.addObserver(observer)
+        if (lifecycle.currentState == Lifecycle.State.STARTED && view.hasWindowFocus()) clipboard.checkExpired()
+        onDispose {
+            lifecycle.removeObserver(observer)
+            stop()
+        }
+    }
+}
+
 /** No plaintext goes through Compose saved state, AppState, or a persistence repository. */
 @Composable
 internal fun VaultScreen(model: AppViewModel, identity: Long, back: () -> Unit) {
@@ -42,32 +70,45 @@ internal fun VaultScreen(model: AppViewModel, identity: Long, back: () -> Unit) 
     val state by store.state.collectAsState()
     val appState by model.state.collectAsState()
     val context = LocalContext.current
+    val view = LocalView.current
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     var audit by remember { mutableStateOf(false) }
     var editor by remember { mutableStateOf<String?>(null) }
     var editing by remember { mutableStateOf<CredentialEntry?>(null) }
     var deleteApp by remember { mutableStateOf<CredentialApp?>(null) }
     var deleteEntry by remember { mutableStateOf<CredentialEntry?>(null) }
-    DisposableEffect(store, lifecycle) {
+    DisposableEffect(store, lifecycle, view) {
         val window = context.activity()?.window
         val wasSecure = window?.attributes?.flags?.and(WindowManager.LayoutParams.FLAG_SECURE) == WindowManager.LayoutParams.FLAG_SECURE
         window?.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        // Observe every transition synchronously, including a loss and regain in one frame.
+        val stop = view.observeVaultFocus { focused ->
+            store.onWindowFocusChanged(focused && lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED))
+        }
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_STOP) { store.pauseLogin(); editor = null; editing = null }
-            if (event == Lifecycle.Event.ON_START) store.resumeLogin()
+            if (event == Lifecycle.Event.ON_START) {
+                store.resumeLogin()
+                store.onWindowFocusChanged(view.hasWindowFocus())
+            }
         }
         lifecycle.addObserver(observer)
-        onDispose { lifecycle.removeObserver(observer); store.pauseLogin(); if (!wasSecure) window?.clearFlags(WindowManager.LayoutParams.FLAG_SECURE) }
+        onDispose {
+            lifecycle.removeObserver(observer)
+            stop()
+            store.pauseLogin()
+            if (!wasSecure) window?.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        }
     }
-    LaunchedEffect(store) { store.resumeLogin(); store.load() }
+    LaunchedEffect(store) { store.load() }
     val goBack = { store.hideAll(); editor = null; if (state.login != null) { if (state.login?.done == true || state.login?.sessionId == null) store.dismissLogin() else store.cancelLogin(); Unit } else if (audit) audit = false else if (state.selected != null) store.select(null) else back() }
     BackHandler(onBack = goBack)
     VaultContent(state, audit, back = goBack, refresh = { if (audit) store.audit() else if (state.selected != null) store.select(state.selected) else store.load() },
         select = { store.select(it) }, add = { editing = null; editor = if (state.selected == null) "app" else "entry" },
         bulk = { store.hideAll(); editor = "bulk" }, auditOpen = { store.hideAll(); audit = true; store.audit() }, more = { store.audit(true) },
         deleteApp = { deleteApp = it }, deleteEntry = { deleteEntry = it }, edit = { editing = it; store.hideAll(); editor = "entry" },
-        reveal = { if (it.id in state.revealed) store.hide(it.id) else store.reveal(it.id) },
-        copy = { state.revealed[it.id]?.let { value -> copyVaultValue(context, value) } },
+        reveal = { if (it.id in store.state.value.revealed) store.hide(it.id) else store.reveal(it.id) },
+        copy = { store.state.value.revealed[it.id]?.let { value -> context.vaultClipboard?.copy(value) } },
         login = { store.startLogin() }, sync = { store.sync(it) }, answer = { id, value -> store.answerLogin(id, value) },
         cancelLogin = { if (state.login?.done == true || state.login?.sessionId == null) store.dismissLogin() else store.cancelLogin() }, retryLogin = { store.retryLogin() },
         selectLoginMethod = store::selectLoginMethod, confirmLoginMethod = { store.confirmLoginMethod() },
@@ -78,7 +119,7 @@ internal fun VaultScreen(model: AppViewModel, identity: Long, back: () -> Unit) 
         "bulk" -> VaultBulkEditor({ editor = null }) { store.bulk(it); editor = null }
     }
     if (deleteApp != null || deleteEntry != null) AppAlertDialog(secure = true, onDismissRequest = { deleteApp = null; deleteEntry = null },
-        title = { Text(stringResource(R.string.vault_delete_title)) }, text = { Text(stringResource(R.string.vault_delete_message, deleteApp?.name ?: deleteEntry?.key.orEmpty())) },
+        title = { VaultDialogTitle(R.string.vault_delete_title) }, text = { Text(stringResource(R.string.vault_delete_message, deleteApp?.name ?: deleteEntry?.key.orEmpty())) },
         confirmButton = { TextButton(onClick = { deleteApp?.let { store.delete(it) }; deleteEntry?.let { store.delete(it) }; deleteApp = null; deleteEntry = null }) { Text(stringResource(R.string.vault_delete)) } },
         dismissButton = { TextButton(onClick = { deleteApp = null; deleteEntry = null }) { Text(stringResource(R.string.cancel)) } })
 }
@@ -91,6 +132,7 @@ internal fun VaultContent(state: VaultState, audit: Boolean = false, back: () ->
     login: () -> Unit = {}, sync: (CredentialSource) -> Unit = {}, answer: (String, String) -> Unit = { _, _ -> },
     cancelLogin: () -> Unit = {}, retryLogin: () -> Unit = {}, demoSms: (() -> Unit)? = null,
     selectLoginMethod: (String) -> Unit = {}, confirmLoginMethod: () -> Unit = {},
+    windowFocused: Boolean = LocalWindowInfo.current.isWindowFocused,
 ) {
     if (state.login != null) {
         VaultLoginContent(state, answer, cancelLogin, retryLogin, demoSms, selectLoginMethod, confirmLoginMethod)
@@ -155,9 +197,11 @@ internal fun VaultContent(state: VaultState, audit: Boolean = false, back: () ->
                         entry.source_key?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
                         if (entry.source_missing) Text(stringResource(R.string.vault_source_missing), color = MaterialTheme.colorScheme.error)
                         Row(verticalAlignment = Alignment.CenterVertically) {
-                            Text(state.revealed[entry.id] ?: "••••", Modifier.weight(1f))
-                            ActionIcon(if (entry.id in state.revealed) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility, stringResource(R.string.vault_reveal), enabled = !state.busy) { reveal(entry) }
-                            ActionIcon(Icons.Rounded.ContentCopy, stringResource(R.string.vault_copy), enabled = entry.id in state.revealed && !state.busy) { copy(entry) }
+                            // The last collected state can lag the view's focus callback.
+                            val value = if (windowFocused) state.revealed[entry.id] else null
+                            Text(value ?: "••••", Modifier.weight(1f))
+                            ActionIcon(if (value != null) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility, stringResource(R.string.vault_reveal), enabled = !state.busy) { reveal(entry) }
+                            ActionIcon(Icons.Rounded.ContentCopy, stringResource(R.string.vault_copy), enabled = value != null && !state.busy) { copy(entry) }
                         }
                         Text(stringResource(if (entry.expose_to_agents) R.string.vault_exposed else R.string.vault_private), style = MaterialTheme.typography.bodySmall)
                         entry.env_var_name?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
@@ -172,16 +216,11 @@ internal fun VaultContent(state: VaultState, audit: Boolean = false, back: () ->
     }
 }
 
-/** The delayed callback captures only a random marker, never the secret or a composable scope. */
-internal fun copyVaultValue(context: Context, value: String) {
-    val clipboard = context.getSystemService(ClipboardManager::class.java) ?: return
-    val marker = java.util.UUID.randomUUID().toString()
-    val clip = ClipData.newPlainText(marker, value)
-    if (Build.VERSION.SDK_INT >= 33) clip.description.extras = PersistableBundle().apply { putBoolean(ClipDescription.EXTRA_IS_SENSITIVE, true) }
-    clipboard.setPrimaryClip(clip)
-    Handler(Looper.getMainLooper()).postDelayed({
-        runCatching { if (clipboard.primaryClipDescription?.label?.toString() == marker) clipboard.clearPrimaryClip() }
-    }, 60_000)
+/** A secure dialog may be the first window to regain clipboard access. */
+@Composable
+private fun VaultDialogTitle(title: Int) {
+    VaultClipboardFocus()
+    Text(stringResource(title))
 }
 
 @Composable
@@ -236,7 +275,7 @@ private fun VaultField(value: String, change: (String) -> Unit, label: Int) {
 }
 @Composable
 private fun VaultDialog(title: Int, dismiss: () -> Unit, valid: Boolean, save: () -> Unit, content: @Composable ColumnScope.() -> Unit) {
-    AppAlertDialog(secure = true, onDismissRequest = dismiss, title = { Text(stringResource(title)) },
+    AppAlertDialog(secure = true, onDismissRequest = dismiss, title = { VaultDialogTitle(title) },
         text = { Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp), content = content) },
         confirmButton = { TextButton(onClick = save, enabled = valid) { Text(stringResource(R.string.vault_save)) } },
         dismissButton = { TextButton(onClick = dismiss) { Text(stringResource(R.string.cancel)) } })

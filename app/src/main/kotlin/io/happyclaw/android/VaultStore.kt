@@ -66,6 +66,7 @@ class VaultStore(private val api: VaultService, parent: CoroutineScope, private 
     private val mutable = MutableStateFlow(VaultState())
     val state = mutable.asStateFlow()
     private var generation = 0L
+    private var windowFocused = false
     private val reveals = mutableMapOf<String, Job>()
     private fun command(block: suspend () -> Unit): Job = scope.launch {
         if (state.value.busy) return@launch
@@ -139,27 +140,37 @@ class VaultStore(private val api: VaultService, parent: CoroutineScope, private 
         }
         refresh(app) { it }; loadSources(app)
     }
+    // A secure editor can take focus just like another split-screen window. Mask the
+    // underlying entries in both cases without stopping the editor or login session.
+    fun onWindowFocusChanged(focused: Boolean) {
+        windowFocused = focused && foreground
+        if (!windowFocused) hideAll()
+    }
+
     fun hideAll() {
         generation++
-        reveals.values.forEach { it.cancel() }
+        val requests = reveals.values.toList()
         reveals.clear()
         mutable.update { it.copy(revealed = emptyMap()) }
+        requests.forEach { it.cancel() }
     }
     fun hide(id: String) {
         reveals.remove(id)?.cancel()
         mutable.update { it.copy(revealed = it.revealed - id) }
     }
     fun reveal(id: String): Job? {
+        if (!windowFocused) return null
         val app = state.value.selected ?: return null
         if (reveals[id]?.isActive == true) {
             return reveals[id]
         }
         val revision = generation
-        return scope.launch {
+        // Register before starting: Main.immediate can enter the service inline.
+        val request = scope.launch(start = CoroutineStart.LAZY) {
             try {
                 val value = if (demo) "demo-value" else api.revealCredential(app.id, id)
                 ensureActive()
-                if (generation != revision || state.value.selected?.id != app.id) {
+                if (!windowFocused || generation != revision || state.value.selected?.id != app.id) {
                     return@launch
                 }
                 mutable.update { it.copy(revealed = it.revealed + (id to value)) }
@@ -168,6 +179,7 @@ class VaultStore(private val api: VaultService, parent: CoroutineScope, private 
             } catch (e: CancellationException) {
                 throw e
             } catch (e: HappyClawApiError.UnsupportedEndpoint) {
+                ensureActive()
                 hideAll()
                 mutable.update { it.copy(unsupported = true) }
                 onUnsupported(e.capability)
@@ -180,7 +192,10 @@ class VaultStore(private val api: VaultService, parent: CoroutineScope, private 
                 }
                 mutable.update { it.copy(error = R.string.request_failed) }
             }
-        }.also { reveals[id] = it }
+        }
+        reveals[id] = request
+        request.start()
+        return request
     }
     fun create(name: String, slug: String, url: String?, notes: String) = command {
         val app = if (demo) CredentialApp(java.util.UUID.randomUUID().toString(), name, slug, url = url, notes = notes) else api.createCredential(name, slug, url, notes)
@@ -374,7 +389,7 @@ class VaultStore(private val api: VaultService, parent: CoroutineScope, private 
             else -> Unit
         }
     }
-    fun pauseLogin() { foreground = false; pollJob?.cancel(); pollJob = null; hideAll() }
+    fun pauseLogin() { foreground = false; pollJob?.cancel(); pollJob = null; onWindowFocusChanged(false) }
     fun resumeLogin() {
         foreground = true
         if (demo || pollJob?.isActive == true) return
