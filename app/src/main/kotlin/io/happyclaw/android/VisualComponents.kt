@@ -19,6 +19,7 @@ import androidx.compose.ui.graphics.compositeOver
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.*
 import androidx.compose.ui.semantics.*
 import androidx.compose.ui.text.font.FontFamily
@@ -191,11 +192,57 @@ internal fun SessionRow(
     containerColor: Color = MaterialTheme.colorScheme.surfaceContainerLow,
 ) {
     SessionRowContent(session, selected, select, messages, containerColor) { expanded, dismiss ->
-        DropdownMenu(expanded, dismiss) {
-            DropdownMenuItem(text = { Text(stringResource(if (session.isPinned) R.string.unpin else R.string.pin)) }, onClick = { dismiss(); pin() })
-            if (session.canRename && ws.readOnly != true) DropdownMenuItem(text = { Text(stringResource(R.string.rename)) }, onClick = { dismiss(); rename() })
+        val colors = paperCardColors(LocalHappyClawTokens.current)
+        DropdownMenu(
+            expanded = expanded,
+            onDismissRequest = dismiss,
+            shape = RoundedCornerShape(12.dp),
+            containerColor = colors.container,
+            tonalElevation = 0.dp,
+            border = BorderStroke(1.dp, colors.border),
+        ) {
+            SessionMenuItems(ws, session, dismiss, pin, rename)
         }
     }
+}
+
+@Composable
+internal fun SessionMenuItems(
+    ws: WorkspaceGroup,
+    session: SessionInfo,
+    dismiss: () -> Unit,
+    pin: () -> Unit,
+    rename: () -> Unit,
+) {
+    SessionMenuItem(
+        label = stringResource(if (session.isPinned) R.string.unpin else R.string.pin),
+        icon = if (session.isPinned) Icons.Rounded.PushPin else Icons.Outlined.PushPin,
+    ) {
+        dismiss()
+        pin()
+    }
+    if (session.canRename && ws.readOnly != true) {
+        SessionMenuItem(stringResource(R.string.rename), Icons.Rounded.Edit) {
+            dismiss()
+            rename()
+        }
+    }
+}
+
+@Composable
+private fun SessionMenuItem(label: String, icon: ImageVector, onClick: () -> Unit) {
+    val tokens = LocalHappyClawTokens.current
+    val carMode = LocalCarMode.current
+    DropdownMenuItem(
+        text = { Text(label, color = tokens.textPrimary) },
+        leadingIcon = {
+            Icon(icon, contentDescription = null, modifier = Modifier.size(if (carMode) 24.dp else 20.dp).testTag(icon.name),
+                tint = tokens.accent)
+        },
+        modifier = Modifier.heightIn(min = if (carMode) 56.dp else 48.dp),
+        contentPadding = PaddingValues(horizontal = 16.dp),
+        onClick = onClick,
+    )
 }
 
 @OptIn(ExperimentalFoundationApi::class)
@@ -260,7 +307,12 @@ internal fun SessionRowContent(
                 }
             }
         }
-        if (!carMode) menu(expanded) { expanded = false }
+        if (!carMode) {
+            // Anchor to the trailing inset without changing row measurement or taking space from the title.
+            Box(Modifier.matchParentSize().padding(end = 12.dp).wrapContentWidth(Alignment.End).width(1.dp)) {
+                menu(expanded) { expanded = false }
+            }
+        }
     }
 }
 

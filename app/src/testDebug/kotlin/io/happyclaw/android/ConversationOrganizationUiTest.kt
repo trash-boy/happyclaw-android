@@ -4,6 +4,8 @@ import app.cash.paparazzi.DeviceConfig
 import app.cash.paparazzi.HtmlReportWriter
 import app.cash.paparazzi.Paparazzi
 import androidx.compose.foundation.layout.*
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.PushPin
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.ComposeView
@@ -98,6 +100,77 @@ class ConversationOrganizationUiTest {
             18 -> { assertFalse(hasTextContaining(view, human.content)); assertNotNull(textNodeContaining(view, "今日重点")); checks++ }
         } }
         assertEquals(3, checks)
+    }
+
+    @Test fun sessionMenuDismissesBeforeActionsAndRespectsRenameRestrictions() {
+        val pinned = SessionInfo("s", "会话", pinnedAt = "2026-12-05T11:30:00Z")
+        var session by mutableStateOf(pinned)
+        var workspace by mutableStateOf(HappyClawFixtures.workspaces.first().copy(readOnly = null))
+        var open by mutableStateOf(true)
+        val events = mutableListOf<String>()
+        val view = ComposeView(paparazzi.context).apply { setContent {
+            HappyClawTheme(AppearancePreferences(colorScheme = HappyClawColorScheme.paper)) {
+                Column(Modifier.width(IntrinsicSize.Max)) {
+                    if (open) SessionMenuItems(
+                        workspace, session,
+                        dismiss = { open = false; events.add("dismiss") },
+                        pin = { events.add("pin") },
+                        rename = { events.add("rename") },
+                    )
+                }
+            }
+        } }
+        fun assertPinOnly() {
+            assertTrue(hasText(view, "置顶"))
+            assertFalse(hasText(view, "取消置顶"))
+            assertFalse(hasText(view, "重命名"))
+            assertEquals(1, nodes(view).count { it.config.contains(SemanticsActions.OnClick) })
+        }
+        var checks = 0
+        frames(view) { frame ->
+            when (frame) {
+                3 -> {
+                    assertFalse(hasText(view, "置顶"))
+                    val unpin = clickableTextNode(view, "取消置顶")
+                    assertTrue(descendants(unpin).any { it.config.getOrNull(SemanticsProperties.TestTag) == Icons.Rounded.PushPin.name })
+                    assertTrue(hasText(view, "重命名"))
+                    clickText(view, "取消置顶")
+                    assertEquals(listOf("dismiss", "pin"), events)
+                }
+                6 -> {
+                    assertFalse(hasText(view, "取消置顶"))
+                    assertFalse(hasText(view, "重命名"))
+                    session = pinned.copy(pinnedAt = "")
+                    workspace = workspace.copy(readOnly = true)
+                    open = true
+                }
+                9 -> {
+                    assertPinOnly()
+                    workspace = workspace.copy(readOnly = false)
+                    session = session.copy(sourceKind = "native_thread")
+                }
+                12 -> {
+                    assertPinOnly()
+                    session = session.copy(sourceKind = null, titleSource = "feishu_root")
+                }
+                15 -> {
+                    assertPinOnly()
+                    session = session.copy(titleSource = null)
+                }
+                18 -> {
+                    assertTrue(hasText(view, "置顶"))
+                    clickText(view, "重命名")
+                }
+                21 -> {
+                    assertFalse(hasText(view, "置顶"))
+                    assertFalse(hasText(view, "重命名"))
+                    assertEquals(listOf("dismiss", "pin", "dismiss", "rename"), events)
+                }
+                else -> return@frames
+            }
+            checks++
+        }
+        assertEquals(7, checks)
     }
 
     @Test fun sessionSearchRemainsAboveTheScrollingViewport() {

@@ -9,12 +9,17 @@ import androidx.activity.OnBackPressedDispatcherOwner
 import androidx.activity.compose.LocalOnBackPressedDispatcherOwner
 import androidx.compose.foundation.layout.*
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.PushPin
 import androidx.compose.material.icons.rounded.Dns
+import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.LocalSaveableStateRegistry
 import androidx.compose.runtime.saveable.SaveableStateRegistry
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.layout.boundsInRoot
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.ComposeView
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.ViewRootForTest
@@ -197,25 +202,58 @@ class CarVisualComponentsUiTest(private val car: Boolean, private val wide: Bool
 
     @Test fun sessionMenuUsesAnIndependentCarButtonAndKeepsRowGestures() {
         var selections = 0
+        val session = SessionInfo("id", "很长的会话名称".repeat(10))
         var expanded = false
         lateinit var dismiss: () -> Unit
+        var showItems by mutableStateOf(false)
+        lateinit var anchor: Rect
+        var pins = 0
         val view = ComposeView(paparazzi.context).apply { setContent {
             HappyClawTheme(preferences, carMode = car) {
-                Box(Modifier.width(if (wide) 720.dp else 300.dp)) {
-                    SessionRowContent(SessionInfo("id", "很长的会话名称".repeat(10)), true, { selections++ },
-                        emptyList(), MaterialTheme.colorScheme.surfaceContainerLow) { open, close ->
-                        // Observe the same state supplied to DropdownMenu without opening a layoutlib popup window.
-                        SideEffect { expanded = open; dismiss = close }
+                Column(Modifier.fillMaxSize()) {
+                    Box(Modifier.width(if (wide) 720.dp else 300.dp)) {
+                        SessionRowContent(session, true, { selections++ }, emptyList(), MaterialTheme.colorScheme.surfaceContainerLow) { open, close ->
+                            // Popup uses its parent's coordinates. Probe that anchor and render the items inline in layoutlib.
+                            Spacer(Modifier.size(1.dp).onGloballyPositioned {
+                                anchor = requireNotNull(it.parentLayoutCoordinates).boundsInRoot()
+                            })
+                            SideEffect { expanded = open; dismiss = close }
+                        }
+                    }
+                    if (showItems) {
+                        Column(Modifier.width(IntrinsicSize.Max)) {
+                            SessionMenuItems(HappyClawFixtures.workspaces.first(), session, dismiss, { pins++ }, { fail() })
+                        }
                     }
                 }
             }
         } }
         var checks = 0
-        frames(view) { frame ->
-            if (frame !in listOf(3, 6, 9, 12)) return@frames
+        frames(view, end = 800) { frame ->
+            // Publish the row's committed state from the frame callback. A write from SideEffect
+            // can leave the sibling column a composition behind the row in layoutlib.
+            if (showItems != expanded) showItems = expanded
+            if (frame !in listOf(3, 8, 13, 18, 23)) return@frames
             val all = nodes(view)
             val row = all.single { it.config.contains(SemanticsActions.OnLongClick) }
             val icon = all.singleOrNull { it.config.getOrNull(SemanticsProperties.ContentDescription)?.contains("会话操作") == true }
+            fun item(label: String, iconName: String): SemanticsNode {
+                val labels = all.filter { it.config.getOrNull(SemanticsProperties.Text)?.any { t -> t.text == label } == true }
+                assertEquals("Menu label $label at frame $frame", 1, labels.size)
+                val text = labels.single()
+                val button = generateSequence(text) { it.parent }.first { it.config.contains(SemanticsActions.OnClick) }
+                val icons = all.filter { it.config.getOrNull(SemanticsProperties.TestTag) == iconName }
+                assertEquals("Leading icon $iconName for $label at frame $frame", 1, icons.size)
+                val leading = icons.single()
+                assertTrue(generateSequence(leading) { it.parent }.any { it.id == button.id })
+                assertTrue(button.boundsInRoot.height >= if (car) 52f else 48f)
+                assertTrue(leading.boundsInRoot.left >= button.boundsInRoot.left + 16f)
+                assertTrue(leading.boundsInRoot.right < text.boundsInRoot.left)
+                assertEquals(button.boundsInRoot.center.y, leading.boundsInRoot.center.y, 1f)
+                assertEquals(if (car) 24f else 20f, leading.boundsInRoot.width, .5f)
+                assertFalse(leading.config.contains(SemanticsProperties.ContentDescription))
+                return button
+            }
             when (frame) {
                 3 -> {
                     assertFalse(expanded)
@@ -223,31 +261,52 @@ class CarVisualComponentsUiTest(private val car: Boolean, private val wide: Bool
                         val button = generateSequence(requireNotNull(icon)) { it.parent }.first { it.config.contains(SemanticsActions.OnClick) }
                         assertNotEquals(row.id, button.id)
                         assertTrue(button.boundsInRoot.width >= 48f && button.boundsInRoot.height >= 48f)
+                        assertEquals(button.boundsInRoot, anchor)
+                        assertTrue(anchor.left > row.boundsInRoot.center.x)
                         assertTrue(button.config[SemanticsActions.OnClick].action!!.invoke())
                     } else {
                         assertNull(icon)
+                        assertEquals(row.boundsInRoot.right - 12f, anchor.right, .5f)
+                        assertTrue(anchor.left > row.boundsInRoot.center.x)
+                        assertEquals(row.boundsInRoot.height, anchor.height, .5f)
                         assertTrue(row.config[SemanticsActions.OnLongClick].action!!.invoke())
                     }
                 }
-                6 -> {
+                8 -> {
                     assertTrue(expanded)
                     assertEquals(0, selections)
+                    val pin = item("置顶", Icons.Outlined.PushPin.name)
+                    val rename = item("重命名", Icons.Rounded.Edit.name)
+                    assertTrue(pin.boundsInRoot.bottom <= rename.boundsInRoot.top)
                     dismiss()
                 }
-                9 -> {
+                13 -> {
                     assertFalse(expanded)
+                    assertEquals(0, pins)
+                    assertFalse(all.any { it.config.getOrNull(SemanticsProperties.TestTag) == Icons.Outlined.PushPin.name })
                     assertTrue(row.config[SemanticsActions.OnClick].action!!.invoke())
                     assertEquals(1, selections)
                     assertTrue(row.config[SemanticsActions.OnLongClick].action!!.invoke())
                 }
-                12 -> {
+                18 -> {
                     assertTrue(expanded)
+                    assertEquals(1, selections)
+                    val pin = item("置顶", Icons.Outlined.PushPin.name)
+                    assertTrue(pin.config[SemanticsActions.OnClick].action!!.invoke())
+                    assertEquals(1, pins)
+                    assertEquals(1, selections)
+                }
+                23 -> {
+                    assertFalse(expanded)
+                    assertFalse(all.any { it.config.getOrNull(SemanticsProperties.TestTag) == Icons.Outlined.PushPin.name })
+                    assertFalse(all.any { it.config.getOrNull(SemanticsProperties.TestTag) == Icons.Rounded.Edit.name })
+                    assertEquals(1, pins)
                     assertEquals(1, selections)
                 }
             }
             checks++
         }
-        assertEquals(4, checks)
+        assertEquals(5, checks)
     }
 
     // Layoutlib has no WindowManager to dispatch the framework's tree event.
@@ -425,7 +484,7 @@ class CarVisualComponentsUiTest(private val car: Boolean, private val wide: Bool
         return walk((view.getChildAt(0) as ViewRootForTest).semanticsOwner.unmergedRootSemanticsNode)
     }
 
-    private fun frames(view: ComposeView, check: (Int) -> Unit) {
+    private fun frames(view: ComposeView, end: Long = 500, check: (Int) -> Unit) {
         val root = object : FrameLayout(paparazzi.context) {
             var frame = 0
             override fun dispatchDraw(canvas: Canvas) {
@@ -435,6 +494,6 @@ class CarVisualComponentsUiTest(private val car: Boolean, private val wide: Bool
             }
         }
         root.addView(view)
-        paparazzi.gif(root, end = 500, fps = 30)
+        paparazzi.gif(root, end = end, fps = 30)
     }
 }
