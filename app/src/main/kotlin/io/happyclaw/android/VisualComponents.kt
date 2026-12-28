@@ -175,8 +175,29 @@ internal fun ShimmerBadge() {
 
 @Composable
 internal fun SearchField(value: String, onChange: (String) -> Unit, label: String) {
-    OutlinedTextField(value, onChange, Modifier.fillMaxWidth(), placeholder = { Text(label) },
-        leadingIcon = { Icon(Icons.Rounded.Search, null) }, singleLine = true, shape = RoundedCornerShape(12.dp))
+    val tokens = LocalHappyClawTokens.current
+    TextField(
+        value = value,
+        onValueChange = onChange,
+        modifier = Modifier.fillMaxWidth(),
+        placeholder = { Text(label) },
+        leadingIcon = { Icon(Icons.Rounded.Search, null) },
+        trailingIcon = if (value.isNotEmpty()) {
+            {
+                IconButton(onClick = { onChange("") }, modifier = Modifier.size(48.dp)) {
+                    Icon(Icons.Rounded.Clear, stringResource(R.string.clear_search))
+                }
+            }
+        } else null,
+        singleLine = true,
+        shape = RoundedCornerShape(12.dp),
+        colors = TextFieldDefaults.colors(
+            unfocusedContainerColor = tokens.textPrimary.copy(alpha = .06f).compositeOver(tokens.surface),
+            focusedContainerColor = tokens.accentSoft.compositeOver(tokens.surface),
+            unfocusedIndicatorColor = Color.Transparent,
+            focusedIndicatorColor = Color.Transparent,
+        ),
+    )
 }
 
 @Composable
