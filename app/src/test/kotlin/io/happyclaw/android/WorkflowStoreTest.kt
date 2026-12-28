@@ -46,6 +46,44 @@ class WorkflowStoreTest {
     private fun AppStore.delta(type: String, text: String? = null, k: String = key) = event(HappyClawSocketEvent.StreamEvent(k, StreamEventPayload(type, text = text)))
     @After fun close() { stores.forEach { it.close() } }
 
+    @Test fun quickCommandsFillNewAndExistingSessionsWithoutSendingOrDiscardingInput() = runTest {
+        var state = AppState(data = StateSnapshot(selectedWorkspaceJid = ws), offline = true)
+        val store = WorkflowStore({ null }, { backgroundScope }, { state }, { state = it(state) }, {})
+        val target = state.composerKey()!!
+        store.fillQuickCommand(target, store.generation, "今日晨报")
+        store.fillQuickCommand(target, store.generation, "今日晨报")
+        assertEquals(ChatSessionState(draft = "今日晨报"), state.activeChat())
+        state = state.copy(data = state.data.copy(selectedSessionId = "s1"))
+        store.draft("已有草稿")
+        store.addImage(OutgoingImageAttachment(data = "data"))
+        val before = state.activeChat()
+        store.fillQuickCommand(key, store.generation, "查询待办")
+        advanceUntilIdle()
+        assertEquals(before.copy(draft = "已有草稿\n查询待办"), state.activeChat())
+        assertEquals("今日晨报", state.workflow.chats.getValue(target).draft)
+    }
+
+    @Test fun quickCommandsIgnoreStaleClicksAndOnlyApplyToIdleEmptyTimelines() = runTest {
+        var state = AppState(data = StateSnapshot(selectedWorkspaceJid = ws, selectedSessionId = "s1"))
+        val store = WorkflowStore({ null }, { backgroundScope }, { state }, { state = it(state) }, {})
+        val generation = store.generation
+        store.fillQuickCommand(null, generation, "missing")
+        store.fillQuickCommand(key, generation, "  \n")
+        store.fillQuickCommand("$ws#draft", generation, "stale session")
+        store.reset()
+        store.fillQuickCommand(key, generation, "stale account")
+        assertTrue(state.workflow.chats.isEmpty())
+        val empty = ChatSessionState(draft = "keep")
+        assertTrue(empty.canUseQuickCommands())
+        for (busy in listOf(empty.copy(loading = true), empty.copy(streaming = true), empty.copy(sending = true),
+            empty.copy(partial = "pending"), empty.copy(hasMore = true), empty.copy(messages = listOf(msg("human", 1))))) {
+            state = state.copy(workflow = WorkflowState(chats = mapOf(key to busy)))
+            assertFalse(busy.canUseQuickCommands())
+            store.fillQuickCommand(key, store.generation, "too late")
+            assertEquals(busy, state.activeChat())
+        }
+    }
+
     @Test fun dictationAppendsToCurrentDraftWithoutSubmitting() = runTest {
         val s = live()
         s.workflows.draft("第一句")
