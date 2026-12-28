@@ -21,6 +21,7 @@
     <string name="car_voice_server_unsupported">当前服务端不支持语音转写，请使用键盘输入。</string>
     <string name="car_voice_record_failed">无法启动录音，请使用键盘输入。</string>
     <string name="car_voice_record_interrupted">录音异常中断，已切换为键盘输入。</string>
+    <string name="car_voice_interrupted">录音已中断，未上传。</string>
     <string name="car_voice_transcribe_failed">语音转写失败，请重试或使用键盘输入。</string>
     <string name="car_voice_prefer_builtin">优先使用内置录音转写</string>
     <string name="sidebar_show">展开会话列表</string>
