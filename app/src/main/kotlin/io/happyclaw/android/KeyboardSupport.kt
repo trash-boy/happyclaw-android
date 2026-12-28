@@ -11,6 +11,10 @@ import androidx.compose.ui.input.key.KeyEvent
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalWindowInfo
 
+/** The shell has already subtracted the IME from each pane's available height. */
+internal fun useCompactIme(imeOpen: Boolean, compactHeight: Boolean, jituo: Boolean = BuildConfig.JITUO): Boolean =
+    imeOpen && (jituo || compactHeight)
+
 /** Respects Android's ANIMATOR_DURATION_SCALE == 0f (reduce motion). */
 internal val LocalReduceMotion = staticCompositionLocalOf { false }
 

@@ -23,6 +23,7 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontFamily
 import io.happyclaw.design.LocalCarMode
 import io.happyclaw.design.LocalHappyClawTokens
+import androidx.compose.foundation.focusGroup
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.clickable
@@ -40,7 +41,9 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.platform.LocalFocusManager
@@ -83,31 +86,56 @@ internal fun WorkflowContent(tab: io.happyclaw.domain.AppTab, state: AppState, m
 
 @Composable
 internal fun AdaptiveChat(state: AppState, store: WorkflowStore, select: (String, String) -> Unit) {
+    // Dialog windows don't focus the sidebar. Keep their composition above both the
+    // collapsible pane and the lazy rows that can scroll out when the IME resizes it.
+    SessionEditorHost(state, store) { editSession ->
+        AdaptiveChatContent(state, store, select, editSession)
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+internal fun AdaptiveChatContent(
+    state: AppState,
+    store: WorkflowStore,
+    select: (String, String) -> Unit,
+    editSession: (String, SessionInfo?) -> Unit,
+) {
     var sidebarPutAway by rememberSaveable { mutableStateOf(false) }
+    val sidebarContent = rememberSaveableStateHolder()
     BoxWithConstraints(Modifier.fillMaxSize()) {
         // Measure available pane width (after NavigationRail) so split-screen / Jituo windows adapt accurately.
         val paneWidth = maxWidth
         val twoPane = paneWidth >= 760.dp
         val carMode = LocalCarMode.current
         val compactHeight = (carMode && maxHeight < 520.dp) || maxHeight < 360.dp
-        val collapsibleSidebar = carMode || paneWidth < 960.dp
-        val sidebarHidden = collapsibleSidebar && splitListHidden(sidebarPutAway, hasConversation = state.composerKey() != null)
-        val sidebarState = remember(twoPane, collapsibleSidebar, sidebarHidden) {
-            if (twoPane && collapsibleSidebar) SplitSidebarState(sidebarHidden) { sidebarPutAway = !sidebarPutAway } else null
+        val compactIme = useCompactIme(WindowInsets.isImeVisible, compactHeight)
+        val collapsibleSidebar = twoPane && (carMode || paneWidth < 960.dp)
+        // Don't remove the focused session search field when it opens the keyboard.
+        var sidebarFocused by remember(twoPane) { mutableStateOf(false) }
+        var imePutAway by remember(compactIme, collapsibleSidebar) { mutableStateOf<Boolean?>(null) }
+        val putAway = if (compactIme) imePutAway ?: (sidebarPutAway || !sidebarFocused) else sidebarPutAway
+        val sidebarHidden = collapsibleSidebar && splitListHidden(putAway, hasConversation = state.composerKey() != null)
+        val sidebarState = remember(collapsibleSidebar, sidebarHidden, compactIme) {
+            if (collapsibleSidebar) SplitSidebarState(sidebarHidden) {
+                if (compactIme) imePutAway = !sidebarHidden else sidebarPutAway = !sidebarHidden
+            } else null
         }
         Row(Modifier.fillMaxSize()) {
             if (twoPane && !sidebarHidden) {
                 Surface(Modifier.width(if (paneWidth >= 960.dp) 320.dp else 280.dp).fillMaxHeight(), color = MaterialTheme.colorScheme.surfaceContainerLow) {
-                    Column(Modifier.padding(12.dp)) {
-                        if (collapsibleSidebar) {
+                    Column(Modifier.padding(12.dp).onFocusChanged { sidebarFocused = it.hasFocus }.focusGroup()) {
+                        if (sidebarState != null) {
                             Row(Modifier.fillMaxWidth().padding(horizontal = 4.dp, vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
                                 Text(stringResource(R.string.chat), Modifier.weight(1f).padding(horizontal = 8.dp), style = MaterialTheme.typography.titleLarge)
-                                ActionIcon(Icons.Rounded.ChevronLeft, stringResource(R.string.sidebar_hide)) { sidebarPutAway = true }
+                                ActionIcon(Icons.Rounded.ChevronLeft, stringResource(R.string.sidebar_hide), onClick = sidebarState.toggle)
                             }
                         } else {
                             Text(stringResource(R.string.chat), Modifier.padding(12.dp), style = MaterialTheme.typography.titleLarge)
                         }
-                        WorkspacesScreen(state, store, select, compact = true)
+                        sidebarContent.SaveableStateProvider("sessions") {
+                            WorkspaceList(state, store, select, compact = true, editSession = editSession)
+                        }
                     }
                 }
                 VerticalDivider()
@@ -182,6 +210,7 @@ internal fun ColumnScope.ChatConversation(
     val focusManager = LocalFocusManager.current
     val keyboard = LocalSoftwareKeyboardController.current
     val imeOpen = WindowInsets.isImeVisible
+    val compactIme = useCompactIme(imeOpen, compactHeight)
     var conversationFilter by rememberSaveable(key) { mutableStateOf(ConversationFilter.All) }
     val automationStream = (chat.streaming || chat.partial.isNotEmpty()) && chat.runId != null &&
         (chat.runId.startsWith("automation-run-") || chat.messages.any { chat.runId in it.automationTurnKeys() })
@@ -198,23 +227,31 @@ internal fun ColumnScope.ChatConversation(
         conversationRows(chat.messages + listOfNotNull(streamMessage), conversationFilter)
     }
     val showStandaloneStream = !automationStream && (chat.streaming || chat.partial.isNotEmpty()) && conversationFilter != ConversationFilter.Automation
-    Surface(Modifier.fillMaxWidth().padding(top = 8.dp), shape = RoundedCornerShape(16.dp), color = LocalHappyClawTokens.current.elevated, tonalElevation = 2.dp) {
+    Surface(Modifier.fillMaxWidth().padding(top = if (compactIme) 0.dp else 8.dp), shape = RoundedCornerShape(16.dp), color = LocalHappyClawTokens.current.elevated, tonalElevation = 2.dp) {
         Row(Modifier.padding(start = if (splitSidebar?.hidden == true) 4.dp else 12.dp), verticalAlignment = Alignment.CenterVertically) {
             if (splitSidebar?.hidden == true) {
                 ActionIcon(Icons.Rounded.MenuOpen, stringResource(R.string.sidebar_show), onClick = splitSidebar.toggle)
             }
-            Column(Modifier.weight(1f).clickable { sessions = true }.padding(vertical = 12.dp)) {
+            Column(Modifier.weight(1f).clickable { sessions = true }.padding(vertical = if (compactIme) 4.dp else 12.dp)) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text(session?.name ?: stringResource(R.string.choose_session), Modifier.weight(1f, fill = false), style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     Icon(Icons.Rounded.ExpandMore, null, Modifier.size(18.dp))
                 }
-                Text(listOfNotNull(ws?.name, chat.model?.activeOption?.displayName ?: ws?.agentProfileName).joinToString(" · "), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                if (compactIme && chat.streaming) {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        StatusDot(true)
+                        Text(localizedPhase(chat.phase), style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
+                } else {
+                    Text(listOfNotNull(ws?.name, chat.model?.activeOption?.displayName ?: ws?.agentProfileName).joinToString(" · "), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
             }
             if (ServerCapability.contextUsage !in state.workflow.unsupported) chat.context?.let { ContextRing(it) { inspector = true } }
             ActionIcon(Icons.Rounded.Tune, stringResource(R.string.inspector)) { inspector = true }
         }
     }
-    if (hasAutomations) {
+    if (hasAutomations && !compactIme) {
         Column(modifier = Modifier.fillMaxWidth().padding(top = 4.dp)) {
             Row(
                 modifier = Modifier
@@ -376,9 +413,11 @@ internal fun ColumnScope.ChatConversation(
         }
     }
     // Insets are owned by the shell NavHost (and preview root), avoiding double IME consumption.
-    Column(Modifier.fillMaxWidth().padding(bottom = 8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        if (chat.sending && state.data.selectedSessionId == null) RunStatusPill(stringResource(R.string.phase_creating_session))
-        else if (chat.streaming) RunStatusPill(localizedPhase(chat.phase))
+    Column(Modifier.fillMaxWidth().padding(bottom = if (compactIme) 0.dp else 8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        if (!compactIme) {
+            if (chat.sending && state.data.selectedSessionId == null) RunStatusPill(stringResource(R.string.phase_creating_session))
+            else if (chat.streaming) RunStatusPill(localizedPhase(chat.phase))
+        }
         if (chat.followUps.isNotEmpty() && ServerCapability.followUps !in state.workflow.unsupported) {
             var queueExpanded by remember { mutableStateOf(true) }
             Surface(shape = RoundedCornerShape(12.dp), color = MaterialTheme.colorScheme.surfaceContainerLow) {
@@ -403,7 +442,7 @@ internal fun ColumnScope.ChatConversation(
             ServerCapability.followUps !in state.workflow.unsupported, store::draft,
             attach,
             { clearPickError(); store.send() }, { store.stop() }, { store.mode(it) }, { clearPickError(); store.removeImage(it) },
-            compactHeight = imeOpen && compactHeight,
+            compactHeight = compactIme,
             applyCompletion = completionMatch?.let { (trigger, options) ->
                 options.firstOrNull()?.let { (_, replacement) ->
                     { store.draft(chat.draft.take(trigger.start) + replacement); true }
@@ -950,12 +989,82 @@ internal fun Autocomplete(match: Pair<ComposerTrigger, List<Pair<String, String>
     }
 }
 
-@OptIn(ExperimentalMaterial3Api::class, androidx.compose.foundation.ExperimentalFoundationApi::class)
+internal class SessionNameEditor(
+    val renaming: Boolean,
+    val name: String,
+    val change: (String) -> Unit,
+    val confirm: () -> Unit,
+    val dismiss: () -> Unit,
+)
+
+@Composable
+private fun SessionNameDialog(editor: SessionNameEditor) {
+    AppAlertDialog(
+        onDismissRequest = editor.dismiss,
+        title = { Text(stringResource(if (editor.renaming) R.string.rename_session else R.string.new_session)) },
+        text = {
+            OutlinedTextField(editor.name, editor.change, singleLine = editor.renaming,
+                label = { Text(stringResource(R.string.name)) })
+        },
+        confirmButton = {
+            TextButton(onClick = editor.confirm, enabled = !editor.renaming || editor.name.isNotBlank()) {
+                Text(stringResource(if (editor.renaming) R.string.save else R.string.create))
+            }
+        },
+        dismissButton = { TextButton(onClick = editor.dismiss) { Text(stringResource(R.string.cancel)) } },
+    )
+}
+
+@Composable
+internal fun SessionEditorHost(
+    state: AppState,
+    store: WorkflowStore,
+    dialog: @Composable (SessionNameEditor) -> Unit = { SessionNameDialog(it) },
+    content: @Composable (editSession: (String, SessionInfo?) -> Unit) -> Unit,
+) {
+    var workspace by rememberSaveable { mutableStateOf<String?>(null) }
+    var sessionId by rememberSaveable { mutableStateOf<String?>(null) }
+    content { jid, session ->
+        workspace = jid
+        sessionId = session?.id
+    }
+    val jid = workspace ?: return
+    val id = sessionId
+    val session = id?.let { state.data.sessionsByWorkspace[jid]?.firstOrNull { it.id == id } }
+    val dismiss = { workspace = null }
+    // A removed or newly read-only target must never turn a rename into a create.
+    if (state.data.workspaces.none { it.jid == jid && it.readOnly != true } || (id != null && session?.canRename != true)) {
+        SideEffect(dismiss)
+        return
+    }
+    var name by rememberSaveable(jid, id) { mutableStateOf(session?.name.orEmpty()) }
+    dialog(SessionNameEditor(
+        renaming = id != null,
+        name = name,
+        change = { name = if (id == null) it else it.take(40) },
+        confirm = {
+            if (session == null) store.createSession(jid, name) else store.renameSession(jid, session, name)
+            dismiss()
+        },
+        dismiss = dismiss,
+    ))
+}
+
 @Composable
 internal fun WorkspacesScreen(state: AppState, store: WorkflowStore, select: (String, String) -> Unit, compact: Boolean = false) {
+    SessionEditorHost(state, store) { editSession -> WorkspaceList(state, store, select, compact, editSession) }
+}
+
+@OptIn(ExperimentalMaterial3Api::class, androidx.compose.foundation.ExperimentalFoundationApi::class)
+@Composable
+private fun WorkspaceList(
+    state: AppState,
+    store: WorkflowStore,
+    select: (String, String) -> Unit,
+    compact: Boolean,
+    editSession: (String, SessionInfo?) -> Unit,
+) {
     var search by rememberSaveable { mutableStateOf("") }
-    var creating by rememberSaveable { mutableStateOf<String?>(null) }
-    var name by rememberSaveable { mutableStateOf("") }
     var files by remember { mutableStateOf<Pair<String, String>?>(null) }
     var menu by remember { mutableStateOf(false) }
     var filter by rememberSaveable { mutableStateOf(ConversationFilter.All) }
@@ -1012,7 +1121,7 @@ internal fun WorkspacesScreen(state: AppState, store: WorkflowStore, select: (St
                             Text(ws.name, Modifier.weight(1f), style = MaterialTheme.typography.titleSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
                             if (!compact && multipleWorkspaces) PinAction(ws.isPinned) { store.pin(ws) }
                             if (!compact) firstSession?.let { sid -> ActionIcon(Icons.Rounded.FolderOpen, stringResource(R.string.files)) { files = ws.jid to sid.id; store.files(ws.jid, sid.id) } }
-                            ActionIcon(Icons.Rounded.Add, stringResource(R.string.new_session), enabled = ws.readOnly != true) { creating = ws.jid; name = "" }
+                            ActionIcon(Icons.Rounded.Add, stringResource(R.string.new_session), enabled = ws.readOnly != true) { editSession(ws.jid, null) }
                         }
                     }
                 }
@@ -1027,14 +1136,13 @@ internal fun WorkspacesScreen(state: AppState, store: WorkflowStore, select: (St
                     items(sessions, key = { "${ws.jid}:${it.id}" }) { sid ->
                         val messages = state.workflow.chats[SessionAddress.runtimeJid(ws.jid, sid.id)]?.messages.orEmpty()
                         SessionRow(ws, sid, ws.jid == state.data.selectedWorkspaceJid && sid.id == state.data.selectedSessionId,
-                            { select(ws.jid, sid.id) }, { store.pin(ws.jid, sid) }, { store.renameSession(ws.jid, sid, it) }, messages,
+                            { select(ws.jid, sid.id) }, { store.pin(ws.jid, sid) }, { editSession(ws.jid, sid) }, messages,
                             containerColor = headerColor)
                     }
                 }
             }
         }
     }
-    creating?.let { ws -> AppAlertDialog(onDismissRequest = { creating = null }, title = { Text(stringResource(R.string.new_session)) }, text = { OutlinedTextField(name, { name = it }, label = { Text(stringResource(R.string.name)) }) }, confirmButton = { TextButton(onClick = { store.createSession(ws, name); creating = null }) { Text(stringResource(R.string.create)) } }, dismissButton = { TextButton(onClick = { creating = null }) { Text(stringResource(R.string.cancel)) } }) }
     files?.let { (ws, sid) -> InsetBottomSheet(onDismissRequest = { files = null }) { FilesBrowser(ws, sid, state, store) { files = null } } }
 }
 
