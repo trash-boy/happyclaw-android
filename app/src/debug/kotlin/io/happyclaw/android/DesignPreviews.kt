@@ -23,7 +23,12 @@ enum class PreviewScreen { VaultLoginMethods, VaultLoginPhone, VaultLoginSubmitt
 
 /** Uses the production screen composables with offline ported fixtures, never a network service. */
 @Composable
-internal fun DesignPreview(screen: PreviewScreen, dark: Boolean? = null, previewDraft: String? = null) {
+internal fun DesignPreview(
+    screen: PreviewScreen,
+    dark: Boolean? = null,
+    previewDraft: String? = null,
+    carMode: Boolean = BuildConfig.JITUO,
+) {
     val preferences = AppearancePreferences(appearanceMode = when (dark) {
         true -> HappyClawAppearanceMode.dark
         false -> HappyClawAppearanceMode.light
@@ -40,7 +45,7 @@ internal fun DesignPreview(screen: PreviewScreen, dark: Boolean? = null, preview
         override val viewModelStore = androidx.lifecycle.ViewModelStore()
     } }
     DisposableEffect(viewModelOwner) { onDispose { viewModelOwner.viewModelStore.clear() } }
-    HappyClawTheme(preferences, carMode = BuildConfig.JITUO) {
+    HappyClawTheme(preferences, carMode = carMode) {
         CompositionLocalProvider(androidx.lifecycle.viewmodel.compose.LocalViewModelStoreOwner provides viewModelOwner, LocalChatAppearance provides preferences, LocalInspectionMode provides true,
             LocalVisualTime provides java.time.Instant.parse("2026-12-05T11:32:00Z").toEpochMilli()) {
             Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
@@ -102,7 +107,11 @@ internal fun DesignPreview(screen: PreviewScreen, dark: Boolean? = null, preview
                     }
                     PreviewScreen.Agents -> Column(Modifier.padding(16.dp)) { AgentsScreen(state) }
                     PreviewScreen.Appearance -> AppearanceScreen(preferences, {}, {})
-                    PreviewScreen.Account -> AccountScreen(state, {}, {}, {})
+                    PreviewScreen.Account -> if (carMode) {
+                        // Keep car previews independent of device preferences and the QR scanner.
+                        AccountContent(state, back = {}, scan = null, openPaste = {}, requestLogout = {},
+                            carPreferBuiltIn = false, onPreferBuiltInChange = {})
+                    } else AccountScreen(state, {}, {}, {})
                     PreviewScreen.ChatEmpty, PreviewScreen.ChatDraft -> {
                         val chat = ChatSessionState(draft = if (screen == PreviewScreen.ChatDraft) "第一行内容\n第二行内容\n第三行内容\n第四行内容\n第五行内容\n第六行内容" else "")
                         AdaptiveChat(state.copy(workflow = state.workflow.copy(chats = mapOf(state.composerKey()!! to chat))), store) { _, _ -> }

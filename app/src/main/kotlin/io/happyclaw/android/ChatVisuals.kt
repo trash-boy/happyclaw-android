@@ -36,6 +36,7 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.unit.*
 import io.happyclaw.design.HappyClawColorTokens
+import io.happyclaw.design.LocalCarMode
 import io.happyclaw.design.LocalHappyClawTokens
 import io.happyclaw.kit.*
 import io.happyclaw.domain.*
@@ -110,6 +111,7 @@ internal fun FloatingComposer(chat: ChatSessionState, store: WorkflowStore, targ
     val focusManager = LocalFocusManager.current
     val keyboard = LocalSoftwareKeyboardController.current
     val imeOpen = WindowInsets.isImeVisible
+    val carMode = LocalCarMode.current
     val inputLabel = stringResource(R.string.car_message)
     val tokens = LocalHappyClawTokens.current
     val haptics = LocalHapticFeedback.current
@@ -132,8 +134,8 @@ internal fun FloatingComposer(chat: ChatSessionState, store: WorkflowStore, targ
         BoxWithConstraints(Modifier.fillMaxWidth()) {
             // In narrow Jituo split-screen windows, place secondary controls on a bottom row
             // (inspired by Alma's ComposerBarLayout) so the text field always retains full width.
-            val stackedCarActions = BuildConfig.JITUO && maxWidth < 520.dp
-            val dictate = if (BuildConfig.JITUO) rememberCarDictation(store, target) { inputFocus.requestFocus(); keyboard?.show() } else null
+            val stackedCarActions = carMode && maxWidth < 520.dp
+            val dictate = if (carMode) rememberCarDictation(store, target) { inputFocus.requestFocus(); keyboard?.show() } else null
             val actionLabel = stringResource(if (stopping) R.string.stop else R.string.send)
             val actionEnabled = stopping || canSendNow
             val action = { haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove); if (stopping) stop() else send() }
@@ -191,24 +193,24 @@ internal fun FloatingComposer(chat: ChatSessionState, store: WorkflowStore, targ
                             textStyle = MaterialTheme.typography.bodyLarge.copy(color = tokens.textPrimary),
                             cursorBrush = SolidColor(tokens.accent),
                             maxLines = if (compactHeight) 3 else 6,
-                            decorationBox = { inner -> Box { if (chat.draft.isEmpty()) Text(if (BuildConfig.JITUO) inputLabel else stringResource(R.string.composer_hint), maxLines = 1, style = MaterialTheme.typography.bodyLarge, color = tokens.textMuted); inner() } },
+                            decorationBox = { inner -> Box { if (chat.draft.isEmpty()) Text(if (carMode) inputLabel else stringResource(R.string.composer_hint), maxLines = 1, style = MaterialTheme.typography.bodyLarge, color = tokens.textMuted); inner() } },
                         )
                         if (!stackedCarActions) {
-                            if (BuildConfig.JITUO && imeOpen) {
+                            if (carMode && imeOpen) {
                                 ActionIcon(Icons.Rounded.KeyboardHide, stringResource(R.string.hide_keyboard)) {
                                     focusManager.clearFocus()
                                     keyboard?.hide()
                                 }
                             }
-                            if (BuildConfig.JITUO && dictate != null) {
+                            if (carMode && dictate != null) {
                                 TextButton(onClick = dictate, enabled = hasTarget, modifier = Modifier.heightIn(min = 48.dp)) { Text(stringResource(R.string.car_voice_input)) }
                             }
                             if (chat.streaming && hasDraft) FilledTonalIconButton(onClick = {
                                 haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove); send()
-                            }, enabled = hasTarget && canSend, modifier = Modifier.size(if (BuildConfig.JITUO) 48.dp else 36.dp)) {
+                            }, enabled = hasTarget && canSend, modifier = Modifier.size(if (carMode) 48.dp else 36.dp)) {
                                 Icon(Icons.Rounded.ArrowUpward, stringResource(if (chat.mode == FollowUpMode.queue) R.string.queue else R.string.steer), Modifier.size(18.dp))
                             }
-                            if (BuildConfig.JITUO) {
+                            if (carMode) {
                                 Button(onClick = action, enabled = actionEnabled, modifier = Modifier.heightIn(min = 48.dp), contentPadding = PaddingValues(horizontal = 16.dp)) { Text(actionLabel) }
                             } else {
                                 FilledIconButton(onClick = action, enabled = actionEnabled, modifier = Modifier.size(44.dp), shape = CircleShape) {
@@ -277,8 +279,8 @@ internal fun FloatingComposer(chat: ChatSessionState, store: WorkflowStore, targ
                                         Text(
                                             stringResource(label),
                                             modifier = Modifier.padding(
-                                                horizontal = if (BuildConfig.JITUO) 14.dp else 12.dp,
-                                                vertical = if (BuildConfig.JITUO) 10.dp else 6.dp,
+                                                horizontal = if (carMode) 14.dp else 12.dp,
+                                                vertical = if (carMode) 10.dp else 6.dp,
                                             ),
                                             style = MaterialTheme.typography.labelSmall,
                                             color = if (selected) tokens.textPrimary else tokens.textSecondary,

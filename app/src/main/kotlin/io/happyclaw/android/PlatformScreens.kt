@@ -18,6 +18,7 @@ import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import io.happyclaw.design.HappyClawSwitch
+import io.happyclaw.design.LocalCarMode
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Modifier
@@ -80,7 +81,7 @@ internal fun PlatformHubContent(
     search: (String) -> Unit,
     refresh: () -> Unit,
     open: (String) -> Unit,
-    jituo: Boolean = BuildConfig.JITUO,
+    jituo: Boolean = LocalCarMode.current,
 ) {
     val diagnosticsTitle = stringResource(R.string.platform_diagnostics)
     val layout = remember(state.isDemo, state.currentUser?.role, state.platform.loaded, state.workflow.unsupported, query, jituo) {
