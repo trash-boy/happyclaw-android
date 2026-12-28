@@ -144,6 +144,7 @@
     <string name="code_font_size">代码块字号：%1$d sp</string>
     <string name="offline_retry">暂时无法连接服务器，已保留登录会话。网络恢复后将自动重试。</string>
     <string name="choose_session">选择会话</string>
+    <string name="sheet_drag_handle">底部面板拖动手柄</string>
     <string name="inspector">会话检查器</string>
     <string name="context_usage">上下文：%1$d / %2$d tokens（%3$.1f%%）</string>
     <string name="model_picker">切换模型</string>

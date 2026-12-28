@@ -273,36 +273,17 @@ internal fun ColumnScope.ChatConversation(
         }
     }
     if (sessions) InsetBottomSheet(onDismissRequest = { sessions = false }) {
-        Column(Modifier.fillMaxWidth().heightIn(max = 560.dp).padding(16.dp)) {
+        Column(Modifier.fillMaxWidth().heightIn(max = 560.dp).padding(start = 16.dp, end = 16.dp, bottom = 16.dp)) {
             WorkspacesScreen(state, store, { wsJid, sid -> select(wsJid, sid); sessions = false }, compact = true)
         }
     }
-    if (inspector) InsetBottomSheet(onDismissRequest = { inspector = false }) {
-        Column(Modifier.padding(20.dp).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Text(stringResource(R.string.inspector), Modifier.weight(1f), style = MaterialTheme.typography.titleLarge)
-                ActionIcon(Icons.Rounded.Close, stringResource(R.string.dismiss)) { inspector = false }
-            }
-            if (chat.context != null && ServerCapability.contextUsage !in state.workflow.unsupported) PaperCard(Modifier.fillMaxWidth()) {
-                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                    ContextRing(chat.context) {}
-                    Text(stringResource(R.string.context_usage, chat.context.usedTokens ?: 0, chat.context.contextWindow ?: 0, chat.context.percentage ?: 0.0), style = MaterialTheme.typography.bodyMedium)
-                }
-            }
-            PaperCard(Modifier.fillMaxWidth()) {
-                Text(ws?.name.orEmpty(), style = MaterialTheme.typography.titleMedium)
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    MetaChip(ws?.executionMode ?: "host", Icons.Rounded.Dns)
-                    ws?.agentProfileName?.let { MetaChip(it, Icons.Rounded.SmartToy) }
-                }
-                Text(ws?.folder.orEmpty(), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                if (chat.model != null && ServerCapability.modelSelection !in state.workflow.unsupported) {
-                    FilledTonalButton(onClick = { inspector = false; models = true }) {
-                        Icon(Icons.Rounded.Tune, null, Modifier.size(18.dp)); Spacer(Modifier.width(8.dp)); Text(localizedModelLabel(chat.model.triggerLabel))
-                    }
-                } else if (ServerCapability.modelSelection in state.workflow.unsupported) Text(stringResource(R.string.server_unsupported))
-            }
-        }
+    // Half the window can clip the model button on landscape displays.
+    if (inspector) InsetBottomSheet(onDismissRequest = { inspector = false }, skipPartiallyExpanded = true) {
+        SessionInspectorContent(
+            ws = ws, chat = chat, unsupported = state.workflow.unsupported,
+            onDismiss = { inspector = false },
+            onOpenModels = { inspector = false; models = true },
+        )
     }
     if (models && ServerCapability.modelSelection !in state.workflow.unsupported) ModelPicker(chat, state.data.favoriteModelKeys, state.workflow.busy.any { it.startsWith("model:") }, store, { models = false })
     val listState = key(key) { rememberLazyListState() }
@@ -451,6 +432,44 @@ internal fun ColumnScope.ChatConversation(
     }
     state.workflow.original?.let { bytes ->
         OriginalImagePreviewDialog(bytes = bytes, dismiss = store::dismissOriginal)
+    }
+}
+
+@Composable
+internal fun SessionInspectorContent(
+    ws: WorkspaceGroup?,
+    chat: ChatSessionState,
+    unsupported: Set<ServerCapability>,
+    onDismiss: () -> Unit,
+    onOpenModels: () -> Unit,
+) {
+    Column(
+        Modifier.padding(start = 20.dp, end = 20.dp, bottom = 20.dp).verticalScroll(rememberScrollState()),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(stringResource(R.string.inspector), Modifier.weight(1f), style = MaterialTheme.typography.titleLarge)
+            ActionIcon(Icons.Rounded.Close, stringResource(R.string.dismiss), onClick = onDismiss)
+        }
+        if (chat.context != null && ServerCapability.contextUsage !in unsupported) PaperCard(Modifier.fillMaxWidth()) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                ContextRing(chat.context) {}
+                Text(stringResource(R.string.context_usage, chat.context.usedTokens ?: 0, chat.context.contextWindow ?: 0, chat.context.percentage ?: 0.0), style = MaterialTheme.typography.bodyMedium)
+            }
+        }
+        PaperCard(Modifier.fillMaxWidth()) {
+            Text(ws?.name.orEmpty(), style = MaterialTheme.typography.titleMedium)
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                MetaChip(ws?.executionMode ?: "host", Icons.Rounded.Dns)
+                ws?.agentProfileName?.let { MetaChip(it, Icons.Rounded.SmartToy) }
+            }
+            Text(ws?.folder.orEmpty(), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            if (chat.model != null && ServerCapability.modelSelection !in unsupported) {
+                FilledTonalButton(onClick = onOpenModels) {
+                    Icon(Icons.Rounded.Tune, null, Modifier.size(18.dp)); Spacer(Modifier.width(8.dp)); Text(localizedModelLabel(chat.model.triggerLabel))
+                }
+            } else if (ServerCapability.modelSelection in unsupported) Text(stringResource(R.string.server_unsupported))
+        }
     }
 }
 
@@ -678,7 +697,7 @@ internal fun ModelPickerContent(
     }
     LazyColumn(
         modifier = modifier.fillMaxWidth(),
-        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
+        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, bottom = 12.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
         item(key = "header") {
@@ -1230,7 +1249,7 @@ internal fun FilesBrowserContent(
     val tokens = LocalHappyClawTokens.current
     LazyColumn(
         modifier = modifier.fillMaxWidth(),
-        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
+        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, bottom = 12.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
         item(key = "header") {

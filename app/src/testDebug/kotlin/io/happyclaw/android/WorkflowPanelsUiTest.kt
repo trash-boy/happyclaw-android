@@ -3,6 +3,7 @@ package io.happyclaw.android
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -21,6 +22,7 @@ import io.happyclaw.domain.AppearancePreferences
 import io.happyclaw.domain.HappyClawFixtures
 import io.happyclaw.kit.FollowUpMode
 import io.happyclaw.kit.ModelOptionItem
+import io.happyclaw.kit.ServerCapability
 import io.happyclaw.kit.WorkspaceFileEntry
 import org.junit.Assert.*
 import org.junit.Rule
@@ -41,6 +43,61 @@ class WorkflowPanelsUiTest {
         theme = "android:style/Theme.Material.Light.NoActionBar",
         snapshotHandler = HtmlReportWriter(),
     )
+
+    @Test fun shortInspectorScrollsAndHidesMissingOrUnsupportedContent() {
+        val demo = designPreviewState().activeChat()
+        val model = requireNotNull(demo.model).triggerLabel
+        var chat by mutableStateOf(demo)
+        var unsupported by mutableStateOf(emptySet<ServerCapability>())
+        var dismissed = 0
+        val view = ComposeView(paparazzi.context).apply {
+            setContent {
+                HappyClawTheme {
+                    Box(Modifier.fillMaxSize()) {
+                        Column(Modifier.fillMaxWidth().height(180.dp)) {
+                            SheetDragHandle()
+                            SessionInspectorContent(HappyClawFixtures.workspaces.first(), chat, unsupported,
+                                onDismiss = { dismissed++ }, onOpenModels = {})
+                        }
+                    }
+                }
+            }
+        }
+        var checks = 0
+        frames(view, end = 1200) { frame ->
+            when (frame) {
+                5 -> {
+                    val pane = nodes(view).single { it.config.contains(SemanticsProperties.VerticalScrollAxisRange) }
+                    assertTrue(pane.config[SemanticsProperties.VerticalScrollAxisRange].maxValue() > 0f)
+                    assertTrue(pane.config[SemanticsActions.ScrollBy].action!!.invoke(0f, 500f))
+                    checks++
+                }
+                16 -> {
+                    val label = nodes(view).single { hasText(it, model) }
+                    assertTrue(label.boundsInRoot.height > 0f)
+                    assertEquals(label.size.height.toFloat(), label.boundsInRoot.height, 1f)
+                    unsupported = setOf(ServerCapability.contextUsage, ServerCapability.modelSelection)
+                    checks++
+                }
+                20 -> {
+                    val all = nodes(view)
+                    assertFalse(all.any { hasTextContaining(it, "上下文：") || hasText(it, model) })
+                    assertTrue(all.any { hasText(it, "当前服务端版本不支持") })
+                    chat = ChatSessionState()
+                    unsupported = emptySet()
+                    checks++
+                }
+                24 -> {
+                    val all = nodes(view)
+                    assertFalse(all.any { hasTextContaining(it, "上下文：") || hasText(it, model) || hasText(it, "当前服务端版本不支持") })
+                    clickContentDescription(view, "关闭提示")
+                    assertEquals(1, dismissed)
+                    checks++
+                }
+            }
+        }
+        assertEquals(4, checks)
+    }
 
     @Test fun modelPickerShowsStructuredRowsStarButtonAndEffortChips() {
         val selectedEvents = mutableListOf<Triple<String?, String?, String?>>()
@@ -77,6 +134,8 @@ class WorkflowPanelsUiTest {
             when (frame) {
                 5 -> {
                     val all = nodes(view)
+                    assertEquals("No extra padding above the model header", 24f,
+                        all.single { hasText(it, "切换模型") }.boundsInRoot.center.y, 1f)
                     assertTrue(all.any { hasText(it, "Claude Opus 4.6") })
                     assertTrue(all.any { hasText(it, "Anthropic Official · 200k") })
                     assertFalse("Selected models must not rely on plain checkmark text", all.any { hasTextContaining(it, "✓") })
@@ -232,6 +291,8 @@ class WorkflowPanelsUiTest {
             when (frame) {
                 5 -> {
                     val all = nodes(view)
+                    assertEquals("No extra padding above the files header", 24f,
+                        all.single { hasText(it, "工作区文件") }.boundsInRoot.center.y, 1f)
                     assertTrue(all.any { hasText(it, "Packages") })
                     assertFalse("Directory rows must use icons instead of raw triangle text", all.any { hasTextContaining(it, "▸") })
                     assertTrue(all.any { hasText(it, "512 B") })
