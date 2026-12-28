@@ -24,7 +24,10 @@ import androidx.compose.ui.semantics.*
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.*
+import io.happyclaw.design.CockpitMetrics
 import io.happyclaw.design.HappyClawColorTokens
+import io.happyclaw.design.LocalCockpitMetrics
+import io.happyclaw.design.cockpitAction
 import io.happyclaw.design.LocalCarMode
 import io.happyclaw.design.LocalHappyClawTokens
 import io.happyclaw.kit.*
@@ -44,9 +47,22 @@ internal fun BrandMark(modifier: Modifier = Modifier.size(40.dp)) {
 @Composable
 internal fun ActionIcon(icon: ImageVector, label: String, enabled: Boolean = true, selected: Boolean = false, onClick: () -> Unit) {
     TooltipBox(positionProvider = TooltipDefaults.rememberPlainTooltipPositionProvider(), tooltip = { PlainTooltip { Text(label) } }, state = rememberTooltipState()) {
-        IconButton(onClick, enabled = enabled) {
-            Icon(icon, label, Modifier.size(20.dp), tint = if (selected) MaterialTheme.colorScheme.primary else LocalContentColor.current)
+        IconButton(onClick, modifier = Modifier.cockpitAction(), enabled = enabled) {
+            Icon(icon, label, Modifier.size(LocalCockpitMetrics.current.iconSize), tint = if (selected) MaterialTheme.colorScheme.primary else LocalContentColor.current)
         }
+    }
+}
+
+/** Wrap large targets in narrow split windows instead of squeezing the last action. */
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+internal fun ActionRow(modifier: Modifier = Modifier, alignment: Alignment.Horizontal = Alignment.Start, content: @Composable () -> Unit) {
+    val metrics = LocalCockpitMetrics.current
+    if (metrics == CockpitMetrics.Cockpit) {
+        FlowRow(modifier, horizontalArrangement = Arrangement.spacedBy(metrics.actionSpacing, alignment),
+            verticalArrangement = Arrangement.spacedBy(metrics.actionSpacing)) { content() }
+    } else {
+        Row(modifier, horizontalArrangement = Arrangement.aligned(alignment)) { content() }
     }
 }
 
@@ -208,6 +224,7 @@ internal fun SessionRowContent(
     containerColor: Color,
     menu: @Composable (expanded: Boolean, dismiss: () -> Unit) -> Unit,
 ) {
+    val metrics = LocalCockpitMetrics.current
     val carMode = LocalCarMode.current
     var expanded by remember(session.id) { mutableStateOf(false) }
     val haptic = LocalHapticFeedback.current
@@ -222,7 +239,8 @@ internal fun SessionRowContent(
                 .combinedClickable(onClick = select, onLongClickLabel = menuLabel, onLongClick = {
                     haptic.performHapticFeedback(HapticFeedbackType.LongPress); expanded = true
                 })) {
-            Row(Modifier.padding(start = 12.dp, top = 12.dp, end = if (carMode) 4.dp else 12.dp, bottom = 12.dp),
+            Row(Modifier.heightIn(min = metrics.sessionMinHeight)
+                .padding(start = 12.dp, top = 12.dp, end = if (carMode) 4.dp else 12.dp, bottom = 12.dp),
                 verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                 val colors = listOf(MaterialTheme.colorScheme.primary, MaterialTheme.colorScheme.secondary, MaterialTheme.colorScheme.tertiary)
                 val color = colors[Math.floorMod(session.name.hashCode(), colors.size)]
@@ -252,7 +270,7 @@ internal fun SessionRowContent(
                 }
                 if (carMode) {
                     Box {
-                        IconButton(onClick = { expanded = true }, modifier = Modifier.size(48.dp)) {
+                        IconButton(onClick = { expanded = true }, modifier = Modifier.size(metrics.actionSize)) {
                             Icon(Icons.Rounded.MoreVert, menuLabel, tint = MaterialTheme.colorScheme.onSurfaceVariant)
                         }
                         menu(expanded) { expanded = false }
@@ -281,7 +299,7 @@ private fun SessionAvatar(
     }
     val avatarContentColor = if (isRunning) tokens.accent else tint
     val avatarBorder = if (isRunning) BorderStroke(1.5.dp, tokens.accent.copy(alpha = .75f)) else null
-    Box(Modifier.size(32.dp)) {
+    Box(Modifier.size(LocalCockpitMetrics.current.avatarSize)) {
         Surface(
             modifier = Modifier.fillMaxSize(),
             shape = CircleShape,

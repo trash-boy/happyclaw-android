@@ -352,6 +352,7 @@ fun HappyClawTheme(
             ?: tokens.accent
     CompositionLocalProvider(
         LocalCarMode provides carMode,
+        LocalCockpitMetrics provides if (carMode) CockpitMetrics.Cockpit else CockpitMetrics.Standard,
         LocalHappyClawTokens provides tokens.copy(accent = accent, accentSoft = accent.copy(alpha = if (dark) .18f else .13f)),
         LocalHappyClawBrandAccent provides accent,
     ) {

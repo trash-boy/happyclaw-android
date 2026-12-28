@@ -28,6 +28,8 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import io.happyclaw.design.HappyClawSwitch
+import io.happyclaw.design.LocalCockpitMetrics
+import io.happyclaw.design.cockpitAction
 import io.happyclaw.kit.*
 
 private tailrec fun Context.activity(): Activity? = when (this) { is Activity -> this; is ContextWrapper -> baseContext.activity(); else -> null }
@@ -120,8 +122,8 @@ internal fun VaultScreen(model: AppViewModel, identity: Long, back: () -> Unit) 
     }
     if (deleteApp != null || deleteEntry != null) AppAlertDialog(secure = true, onDismissRequest = { deleteApp = null; deleteEntry = null },
         title = { VaultDialogTitle(R.string.vault_delete_title) }, text = { Text(stringResource(R.string.vault_delete_message, deleteApp?.name ?: deleteEntry?.key.orEmpty())) },
-        confirmButton = { TextButton(onClick = { deleteApp?.let { store.delete(it) }; deleteEntry?.let { store.delete(it) }; deleteApp = null; deleteEntry = null }) { Text(stringResource(R.string.vault_delete)) } },
-        dismissButton = { TextButton(onClick = { deleteApp = null; deleteEntry = null }) { Text(stringResource(R.string.cancel)) } })
+        confirmButton = { TextButton(modifier = Modifier.cockpitAction(), onClick = { deleteApp?.let { store.delete(it) }; deleteEntry?.let { store.delete(it) }; deleteApp = null; deleteEntry = null }) { Text(stringResource(R.string.vault_delete)) } },
+        dismissButton = { TextButton(modifier = Modifier.cockpitAction(), onClick = { deleteApp = null; deleteEntry = null }) { Text(stringResource(R.string.cancel)) } })
 }
 
 @Composable
@@ -150,10 +152,10 @@ internal fun VaultContent(state: VaultState, audit: Boolean = false, back: () ->
         state.notice?.let { Text(stringResource(it), color = MaterialTheme.colorScheme.primary) }
         state.error?.let { Text(stringResource(it), color = MaterialTheme.colorScheme.error) }
         if (state.busy) LinearProgressIndicator(Modifier.fillMaxWidth())
-        if (!audit) Row {
-            TextButton(onClick = add, enabled = !state.busy) { Text(stringResource(if (state.selected == null) R.string.vault_create_app else R.string.vault_add_entry)) }
-            if (state.selected != null) TextButton(onClick = bulk, enabled = !state.busy) { Text(stringResource(R.string.vault_bulk)) }
-            TextButton(onClick = auditOpen, enabled = !state.busy) { Text(stringResource(R.string.vault_audit)) }
+        if (!audit) ActionRow {
+            TextButton(modifier = Modifier.cockpitAction(), onClick = add, enabled = !state.busy) { Text(stringResource(if (state.selected == null) R.string.vault_create_app else R.string.vault_add_entry)) }
+            if (state.selected != null) TextButton(modifier = Modifier.cockpitAction(), onClick = bulk, enabled = !state.busy) { Text(stringResource(R.string.vault_bulk)) }
+            TextButton(modifier = Modifier.cockpitAction(), onClick = auditOpen, enabled = !state.busy) { Text(stringResource(R.string.vault_audit)) }
         }
         if (showingApps) SearchField(query, { query = it }, stringResource(R.string.vault_search))
         LazyColumn(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -161,7 +163,7 @@ internal fun VaultContent(state: VaultState, audit: Boolean = false, back: () ->
                 items(state.audit.items, key = { it.id }) { item ->
                     PaperCard(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(6.dp)) { Text(item.action, style = MaterialTheme.typography.titleMedium); Text(listOfNotNull(item.entry_key, item.actor, absoluteTime(item.created_at)).joinToString("\n")) }
                 }
-                if (state.audit.nextCursor != null) item { TextButton(onClick = more, enabled = !state.busy) { Text(stringResource(R.string.vault_more)) } }
+                if (state.audit.nextCursor != null) item { TextButton(modifier = Modifier.cockpitAction(), onClick = more, enabled = !state.busy) { Text(stringResource(R.string.vault_more)) } }
             } else if (state.selected == null) {
                 items(state.apps.expiryFirst().filter { it.name.contains(query, true) || it.slug.contains(query, true) }, key = { it.id }) { app ->
                     PaperCard(Modifier.fillMaxWidth(), onClick = { if (!state.busy) select(app) }) {
@@ -181,7 +183,7 @@ internal fun VaultContent(state: VaultState, audit: Boolean = false, back: () ->
                 }
             } else {
                 if (state.selected.login_helper != null && !state.loginUnsupported) item {
-                    Button(onClick = login, enabled = !state.busy && !state.loginWorking) { Text(stringResource(R.string.vault_login_again)) }
+                    Button(modifier = Modifier.cockpitAction(), onClick = login, enabled = !state.busy && !state.loginWorking) { Text(stringResource(R.string.vault_login_again)) }
                 }
                 if (!state.sourcesUnsupported && state.selected.sources.isNotEmpty()) item {
                     VaultSources(state.selected.sources, state.busy, sync)
@@ -196,7 +198,7 @@ internal fun VaultContent(state: VaultState, audit: Boolean = false, back: () ->
                         if (entry.source_id != null) Text(stringResource(R.string.vault_from_file), style = MaterialTheme.typography.labelMedium)
                         entry.source_key?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
                         if (entry.source_missing) Text(stringResource(R.string.vault_source_missing), color = MaterialTheme.colorScheme.error)
-                        Row(verticalAlignment = Alignment.CenterVertically) {
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(LocalCockpitMetrics.current.actionSpacing)) {
                             // The last collected state can lag the view's focus callback.
                             val value = if (windowFocused) state.revealed[entry.id] else null
                             Text(value ?: "••••", Modifier.weight(1f))
@@ -205,9 +207,9 @@ internal fun VaultContent(state: VaultState, audit: Boolean = false, back: () ->
                         }
                         Text(stringResource(if (entry.expose_to_agents) R.string.vault_exposed else R.string.vault_private), style = MaterialTheme.typography.bodySmall)
                         entry.env_var_name?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
-                        Row {
-                            TextButton(onClick = { edit(entry) }, enabled = !state.busy) { Text(stringResource(R.string.vault_edit)) }
-                            TextButton(onClick = { deleteEntry(entry) }, enabled = !state.busy) { Text(stringResource(R.string.vault_delete)) }
+                        ActionRow {
+                            TextButton(modifier = Modifier.cockpitAction(), onClick = { edit(entry) }, enabled = !state.busy) { Text(stringResource(R.string.vault_edit)) }
+                            TextButton(modifier = Modifier.cockpitAction(), onClick = { deleteEntry(entry) }, enabled = !state.busy) { Text(stringResource(R.string.vault_delete)) }
                         }
                     }
                 }
@@ -245,13 +247,13 @@ internal fun VaultEntryEditor(entry: CredentialEntry?, dismiss: () -> Unit, save
     val valid = key.isNotBlank() && key.length <= 128 && key.none { it.code < 32 || it.code == 127 } && value.length <= 32768 && CredentialInput.validEnvName(env)
     VaultDialog(if (entry == null) R.string.vault_add_entry else R.string.vault_edit, dismiss, valid, { save(key.trim(), if (changeValue) value else null, expose, env.takeIf { it.isNotEmpty() }, expiryAlert) }) {
         OutlinedTextField(key, { key = it }, label = { Text(stringResource(R.string.vault_key)) }, enabled = entry == null, singleLine = true, modifier = Modifier.fillMaxWidth())
-        if (entry != null) Row(verticalAlignment = Alignment.CenterVertically) { Checkbox(changeValue, { changeValue = it }); Text(stringResource(R.string.vault_change_value)) }
+        if (entry != null) Row(verticalAlignment = Alignment.CenterVertically) { Checkbox(changeValue, { changeValue = it }, Modifier.cockpitAction()); Text(stringResource(R.string.vault_change_value)) }
         if (changeValue) OutlinedTextField(value, { value = it }, label = { Text(stringResource(R.string.vault_value)) }, visualTransformation = PasswordVisualTransformation(), keyboardOptions = androidx.compose.foundation.text.KeyboardOptions(keyboardType = androidx.compose.ui.text.input.KeyboardType.Password, autoCorrectEnabled = false), modifier = Modifier.fillMaxWidth())
-        Row(verticalAlignment = Alignment.CenterVertically) { Text(stringResource(R.string.vault_exposed), Modifier.weight(1f)); HappyClawSwitch(expose, { expose = it }) }
+        Row(verticalAlignment = Alignment.CenterVertically) { Text(stringResource(R.string.vault_exposed), Modifier.weight(1f)); HappyClawSwitch(expose, { expose = it }, Modifier.cockpitAction()) }
         if (entry?.supportsExpiryAlert == true) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text(stringResource(R.string.vault_expiry_alert), Modifier.weight(1f))
-                HappyClawSwitch((expiryAlert ?: entry.expiry_alert_effective) != "off", { expiryAlert = if (it) "auto" else "off" })
+                HappyClawSwitch((expiryAlert ?: entry.expiry_alert_effective) != "off", { expiryAlert = if (it) "auto" else "off" }, Modifier.cockpitAction())
             }
             if (expiryAlert == null && entry.automaticallyRenews) Text(stringResource(R.string.vault_expiry_auto_renew), color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodySmall)
         }
@@ -277,6 +279,6 @@ private fun VaultField(value: String, change: (String) -> Unit, label: Int) {
 private fun VaultDialog(title: Int, dismiss: () -> Unit, valid: Boolean, save: () -> Unit, content: @Composable ColumnScope.() -> Unit) {
     AppAlertDialog(secure = true, onDismissRequest = dismiss, title = { VaultDialogTitle(title) },
         text = { Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp), content = content) },
-        confirmButton = { TextButton(onClick = save, enabled = valid) { Text(stringResource(R.string.vault_save)) } },
-        dismissButton = { TextButton(onClick = dismiss) { Text(stringResource(R.string.cancel)) } })
+        confirmButton = { TextButton(modifier = Modifier.cockpitAction(), onClick = save, enabled = valid) { Text(stringResource(R.string.vault_save)) } },
+        dismissButton = { TextButton(modifier = Modifier.cockpitAction(), onClick = dismiss) { Text(stringResource(R.string.cancel)) } })
 }
