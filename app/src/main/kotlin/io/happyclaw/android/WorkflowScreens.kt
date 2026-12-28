@@ -104,13 +104,13 @@ internal fun AdaptiveChatContent(
     var sidebarPutAway by rememberSaveable { mutableStateOf(false) }
     val sidebarContent = rememberSaveableStateHolder()
     BoxWithConstraints(Modifier.fillMaxSize()) {
-        // Measure available pane width (after NavigationRail) so split-screen / Jituo windows adapt accurately.
-        val paneWidth = maxWidth
-        val twoPane = paneWidth >= 760.dp
+        val shellWidth = LocalShellWidth.current ?: ShellWidth.from(maxWidth)
+        val sidebarWidth = shellWidth.sidebarWidth(maxWidth)
+        val twoPane = sidebarWidth != null
         val carMode = LocalCarMode.current
         val compactHeight = (carMode && maxHeight < 520.dp) || maxHeight < 360.dp
         val compactIme = useCompactIme(WindowInsets.isImeVisible, compactHeight)
-        val collapsibleSidebar = twoPane && (carMode || paneWidth < 960.dp)
+        val collapsibleSidebar = twoPane && (carMode || maxWidth < 960.dp)
         // Don't remove the focused session search field when it opens the keyboard.
         var sidebarFocused by remember(twoPane) { mutableStateOf(false) }
         var imePutAway by remember(compactIme, collapsibleSidebar) { mutableStateOf<Boolean?>(null) }
@@ -122,8 +122,8 @@ internal fun AdaptiveChatContent(
             } else null
         }
         Row(Modifier.fillMaxSize()) {
-            if (twoPane && !sidebarHidden) {
-                Surface(Modifier.width(if (paneWidth >= 960.dp) 320.dp else 280.dp).fillMaxHeight(), color = MaterialTheme.colorScheme.surfaceContainerLow) {
+            if (sidebarWidth != null && !sidebarHidden) {
+                Surface(Modifier.width(sidebarWidth).fillMaxHeight(), color = MaterialTheme.colorScheme.surfaceContainerLow) {
                     Column(Modifier.padding(12.dp).onFocusChanged { sidebarFocused = it.hasFocus }.focusGroup()) {
                         if (sidebarState != null) {
                             Row(Modifier.fillMaxWidth().padding(horizontal = 4.dp, vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -142,8 +142,11 @@ internal fun AdaptiveChatContent(
             }
             CompositionLocalProvider(LocalSplitSidebar provides sidebarState) {
                 Box(Modifier.weight(1f).fillMaxHeight(), contentAlignment = Alignment.TopCenter) {
-                    // Cap reading width on ultra-wide car/tablet screens while keeping compact/medium screens edge-to-edge.
-                    Column(Modifier.widthIn(max = 920.dp).fillMaxWidth().fillMaxHeight().padding(horizontal = 16.dp)) {
+                    // The timeline and composer share the same centered reading column, even with the list hidden.
+                    Column(
+                        Modifier.padding(horizontal = ShellWidth.conversationGutter)
+                            .widthIn(max = shellWidth.conversationMaxWidth).fillMaxSize(),
+                    ) {
                         if (LocalInspectionMode.current) ChatConversation(state, store, select, compactHeight = compactHeight)
                         else ChatScreen(state, store, select, compactHeight = compactHeight)
                     }

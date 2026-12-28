@@ -60,7 +60,8 @@ internal fun MainShell(model: AppViewModel, state: AppState, appearance: Appeara
         }
     }
     BoxWithConstraints(Modifier.fillMaxSize()) {
-        val wide = maxWidth >= 600.dp
+        val shellWidth = ShellWidth.from(maxWidth)
+        val wide = shellWidth.showRail
         val imeOpen = WindowInsets.isImeVisible
         val safeInsets = appSystemInsets
         Row(Modifier.fillMaxSize()) {
@@ -101,8 +102,10 @@ internal fun MainShell(model: AppViewModel, state: AppState, appearance: Appeara
                     AppTab.entries.forEach { item ->
                         navigation(startDestination = "${item.name}/home", route = item.name) {
                             composable("${item.name}/home") {
-                                TabContent(item, state, model, imeOpen, { route -> nav.navigate(when (route) { "appearance", "settings" -> route; else -> "platform/detail/$route" }) }) { ws, sid ->
-                                    model.selectSession(ws, sid); navigate(AppTab.chat)
+                                CompositionLocalProvider(LocalShellWidth provides shellWidth) {
+                                    TabContent(item, state, model, imeOpen, { route -> nav.navigate(when (route) { "appearance", "settings" -> route; else -> "platform/detail/$route" }) }) { ws, sid ->
+                                        model.selectSession(ws, sid); navigate(AppTab.chat)
+                                    }
                                 }
                             }
                             if (item == AppTab.platform) {
