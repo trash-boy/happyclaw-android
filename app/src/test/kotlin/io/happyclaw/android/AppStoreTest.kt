@@ -939,6 +939,44 @@ class AppStoreTest {
         assertEquals(next, store.appearance.value)
     }
 
+    @Test fun appearanceStartsWithBuildDefaultThenRestoresSavedChoice() = runTest {
+        val saved = AppearancePreferences(appearanceMode = HappyClawAppearanceMode.light, colorScheme = HappyClawColorScheme.iris)
+        appearance.preferences.value = saved
+        val store = store()
+        val initial = if (BuildConfig.JITUO) HappyClawAppearanceMode.dark else HappyClawAppearanceMode.system
+        assertEquals(initial, store.appearance.value.appearanceMode)
+        runCurrent()
+        assertEquals(saved, store.appearance.value)
+        assertEquals(saved, appearance.preferences.value)
+    }
+
+    @Test fun appearanceShortcutBeforeReadPreservesOtherPreferencesAndLastModeAcrossRestart() = runTest {
+        val saved = AppearancePreferences(separateLightDarkThemes = true, lightColorScheme = HappyClawColorScheme.teal,
+            darkColorScheme = HappyClawColorScheme.ocean, fontFamily = HCFontFamily.mono)
+        appearance.preferences.value = saved
+        val model = AppViewModel(store())
+        model.setAppearanceMode(HappyClawAppearanceMode.light)
+        assertEquals(HappyClawAppearanceMode.light, model.appearance.value.appearanceMode)
+        model.setAppearanceMode(HappyClawAppearanceMode.dark)
+        runCurrent()
+        assertEquals(saved.copy(appearanceMode = HappyClawAppearanceMode.dark), model.appearance.value)
+        assertEquals(model.appearance.value, appearance.preferences.value)
+        model.setAppearanceMode(HappyClawAppearanceMode.light)
+        runCurrent()
+        val restarted = store()
+        runCurrent()
+        assertEquals(saved.copy(appearanceMode = HappyClawAppearanceMode.light), restarted.appearance.value)
+    }
+
+    @Test fun appearanceShortcutDoesNotDiscardFullEditBeforeFirstRead() = runTest {
+        val store = store()
+        val edited = AppearancePreferences(colorScheme = HappyClawColorScheme.paper, wrapsCodeLines = true)
+        store.updateAppearance(edited)
+        store.setAppearanceMode(HappyClawAppearanceMode.dark)
+        runCurrent()
+        assertEquals(edited.copy(appearanceMode = HappyClawAppearanceMode.dark), appearance.preferences.value)
+    }
+
     @Test fun launchReadsPersistedAppearanceAndRapidEditsKeepLastValue() = runTest {
         appearance.preferences.value = AppearancePreferences(colorScheme = HappyClawColorScheme.paper)
         val store = store(); runCurrent()

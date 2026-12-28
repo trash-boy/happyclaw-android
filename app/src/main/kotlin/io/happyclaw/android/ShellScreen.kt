@@ -154,6 +154,7 @@ private fun TabContent(tab: AppTab, state: AppState, model: AppViewModel, imeOpe
                     enabled = !state.isDemo && AppTab.workspaces !in state.refreshingTabs,
                     modifier = Modifier.heightIn(min = 48.dp),
                 ) { Text(stringResource(R.string.platform_refresh)) }
+                CarDayNightButton(model::setAppearanceMode)
                 TextButton(onClick = { open("appearance") }, modifier = Modifier.heightIn(min = 48.dp)) {
                     Text(stringResource(R.string.car_appearance))
                 }

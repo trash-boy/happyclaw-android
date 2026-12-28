@@ -81,7 +81,14 @@ class JituoViewportSnapshotTest(viewport: Viewport) {
             assertTrue(search.right <= timeline.left)
         }
         assertEquals("Car toolbar hides for IME", ime == 0, nodes.any { it.hasText("小氪助手") })
-        if (ime == 0) nodes.text("设置").action().visible("settings shortcut", area)
+        val shortcut = if (dark) "切换到日间模式" else "切换到夜间模式"
+        assertEquals(ime == 0, nodes.any { it.describes(shortcut) })
+        if (ime == 0) {
+            val dayNight = nodes.icon(shortcut).action().visible("day/night shortcut", area)
+            val appearance = nodes.text("外观").action().visible("appearance shortcut", area)
+            val settings = nodes.text("设置").action().visible("settings shortcut", area)
+            assertTrue(dayNight.right <= appearance.left && appearance.right <= settings.left)
+        }
         val attach = nodes.icon("图片").action().visible("attach", area)
         val voice = nodes.text("语音输入").action().visible("voice input", area)
         val stop = nodes.text("停止").action().visible("stop", area)

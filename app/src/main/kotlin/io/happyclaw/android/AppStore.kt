@@ -61,10 +61,11 @@ class AppStore(
 ) : Closeable {
     private val mutableState = MutableStateFlow(AppState(restoring = autoRestore))
     val state = mutableState.asStateFlow()
-    private val mutableAppearance = MutableStateFlow(AppearancePreferences())
+    private val mutableAppearance = MutableStateFlow(defaultAppearance())
     val appearance = mutableAppearance.asStateFlow()
     private val appearanceWrites = Channel<AppearancePreferences>(Channel.CONFLATED)
-    private var appearanceEdited = false
+    private enum class AppearanceEdit { None, ModeOnly, Full }
+    private var appearanceEdit = AppearanceEdit.None
     // Disk mutation is serialized across identities, including cancelled IO finishing its write.
     private val persistence = Mutex()
     private var identity = 0L
@@ -106,7 +107,12 @@ class AppStore(
         scope.launch {
             try {
                 val saved = appearanceRepository.preferences.first()
-                if (!appearanceEdited) mutableAppearance.value = saved
+                when (appearanceEdit) {
+                    AppearanceEdit.None -> mutableAppearance.value = saved
+                    // A shortcut tap before the first read must not reset saved palettes or fonts.
+                    AppearanceEdit.ModeOnly -> updateAppearance(saved.copy(appearanceMode = appearance.value.appearanceMode))
+                    AppearanceEdit.Full -> Unit
+                }
             } catch (e: CancellationException) { throw e }
             catch (_: Exception) { /* Malformed/missing preferences use defaults. */ }
             for (value in appearanceWrites) {
@@ -118,8 +124,17 @@ class AppStore(
         if (autoRestore) restoreSavedSession()
     }
 
+    fun setAppearanceMode(mode: HappyClawAppearanceMode) {
+        if (appearanceEdit == AppearanceEdit.None) appearanceEdit = AppearanceEdit.ModeOnly
+        applyAppearance(appearance.value.copy(appearanceMode = mode))
+    }
+
     fun updateAppearance(value: AppearancePreferences) {
-        appearanceEdited = true
+        appearanceEdit = AppearanceEdit.Full
+        applyAppearance(value)
+    }
+
+    private fun applyAppearance(value: AppearancePreferences) {
         mutableAppearance.value = value.copy(codeFontSize = value.codeFontSize.coerceIn(AppearancePreferences.codeFontSizeRange))
         appearanceWrites.trySend(mutableAppearance.value)
     }

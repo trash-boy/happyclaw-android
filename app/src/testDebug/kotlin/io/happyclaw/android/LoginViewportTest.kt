@@ -4,12 +4,14 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.*
 import app.cash.paparazzi.DeviceConfig
 import app.cash.paparazzi.Paparazzi
 import com.android.resources.Density
 import com.android.resources.ScreenOrientation
+import io.happyclaw.design.HappyClawColorTokens
 import io.happyclaw.design.HappyClawTheme
 import io.happyclaw.domain.AppearancePreferences
 import io.happyclaw.domain.HappyClawAppearanceMode
@@ -48,9 +50,13 @@ class LoginViewportTest(private val scenario: Scenario) {
     )
 
     @Test fun loginControlsFitTheInitialViewport() {
+        // Layoutlib runs in system day mode even when Compose explicitly previews a dark palette.
+        val startup = HappyClawColorTokens.resolve(AppearancePreferences().colorScheme, isDark = BuildConfig.JITUO)
+        assertEquals(startup.canvas.toArgb(), paparazzi.context.getColor(R.color.startup_window_background))
         val mode = if (scenario.dark) HappyClawAppearanceMode.dark else HappyClawAppearanceMode.light
         var density = 0f
         var checked = false
+        var requestedMode: HappyClawAppearanceMode? = null
         paparazzi.snapshot {
             density = LocalDensity.current.density
             SnapshotWindowInsets(landscape = scenario.width > scenario.height, imeBottom = scenario.ime, onLayout = { root ->
@@ -59,13 +65,29 @@ class LoginViewportTest(private val scenario: Scenario) {
                 // Ignore the first pass before Android dispatches the synthetic insets.
                 if (pane.boundsInRoot.bottom == (scenario.height - maxOf(24, scenario.ime)).toFloat()) {
                     checkControls(nodes, pane)
+                    val shortcuts = nodes.filter { node ->
+                        node.config.getOrNull(SemanticsProperties.ContentDescription)?.any {
+                            it == "切换到日间模式" || it == "切换到夜间模式"
+                        } == true
+                    }
+                    assertEquals(if (scenario.car) 1 else 0, shortcuts.size)
+                    if (scenario.car && !checked) {
+                        val icon = shortcuts.single()
+                        assertEquals(if (scenario.dark) "切换到日间模式" else "切换到夜间模式",
+                            icon.config[SemanticsProperties.ContentDescription].single())
+                        val button = generateSequence(icon) { it.parent }.first { it.config.contains(SemanticsActions.OnClick) }
+                        assertTrue(button.boundsInRoot.width > 0 && button.boundsInRoot.height > 0)
+                        assertTrue(button.config[SemanticsActions.OnClick].action!!.invoke())
+                        assertEquals(if (scenario.dark) HappyClawAppearanceMode.light else HappyClawAppearanceMode.dark, requestedMode)
+                    }
                     checked = true
                 }
             }) {
                 HappyClawTheme(AppearancePreferences(appearanceMode = mode), carMode = scenario.car) {
                     Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
                         Box(Modifier.fillMaxSize().windowInsetsPadding(appSystemInsets).imePadding()) {
-                            LoginContent(AppState(), {}, {}, { _, _, _ -> }, {}, {}, {}, canScanQr = !scenario.car)
+                            LoginContent(AppState(), {}, {}, { _, _, _ -> }, {}, {}, {}, canScanQr = !scenario.car,
+                                onModeChange = { requestedMode = it })
                         }
                     }
                 }

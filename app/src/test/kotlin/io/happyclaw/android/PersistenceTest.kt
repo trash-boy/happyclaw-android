@@ -73,9 +73,31 @@ class PersistenceTest {
         } finally { directory.deleteRecursively() }
     }
 
+    @Test fun appearanceDefaultsAreDarkOnlyOnJituoWithoutReadablePreferences() {
+        val phone = AppearancePreferences(appearanceMode = HappyClawAppearanceMode.system)
+        val car = phone.copy(appearanceMode = HappyClawAppearanceMode.dark)
+        for (raw in listOf(null, "", "null", "{broken", "[]")) {
+            assertEquals(phone, decodeAppearance(raw, jituo = false))
+            assertEquals(car, decodeAppearance(raw, jituo = true))
+            assertEquals(if (BuildConfig.JITUO) car else phone, decodeAppearance(raw))
+        }
+    }
+
+    @Test fun appearanceRestoresAllSavedModesIncludingSystemOnJituo() {
+        for (mode in HappyClawAppearanceMode.entries) {
+            val saved = AppearancePreferences(appearanceMode = mode, separateLightDarkThemes = true,
+                lightColorScheme = HappyClawColorScheme.paper, darkColorScheme = HappyClawColorScheme.midnight,
+                fontFamily = HCFontFamily.mono)
+            val raw = HappyClawJson.encodeToString(saved)
+            assertEquals(saved, decodeAppearance(raw, jituo = true))
+            assertEquals(saved, decodeAppearance(raw, jituo = false))
+        }
+        assertEquals(HappyClawAppearanceMode.system, decodeAppearance("""{"useAnthropicSerif":true}""", jituo = true).appearanceMode)
+    }
+
     @Test fun appearanceDecodingUsesDefaultsForCorruptionAndLegacySerif() {
-        assertEquals(AppearancePreferences(), decodeAppearance("{broken"))
-        assertEquals(AppearancePreferences(), decodeAppearance(null))
+        assertEquals(AppearancePreferences(), decodeAppearance("{broken", jituo = false))
+        assertEquals(AppearancePreferences(), decodeAppearance(null, jituo = false))
         assertEquals(HCFontFamily.serif, decodeAppearance("""{"useAnthropicSerif":true}""").fontFamily)
         assertEquals(24.0, decodeAppearance("""{"codeFontSize":100}""").codeFontSize, 0.0)
     }
