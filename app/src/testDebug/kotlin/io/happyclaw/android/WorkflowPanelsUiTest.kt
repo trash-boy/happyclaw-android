@@ -252,6 +252,36 @@ class WorkflowPanelsUiTest {
         assertEquals(2, checks)
     }
 
+    @Test fun chatCodecValidatesSmallImagesAndSamplesBeforeReencodingLargeOnes() {
+        fun png(width: Int, height: Int): ByteArray {
+            val bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+            val output = ByteArrayOutputStream()
+            try {
+                assertTrue(bitmap.compress(Bitmap.CompressFormat.PNG, 100, output))
+                return output.toByteArray()
+            } finally {
+                bitmap.recycle()
+            }
+        }
+        val small = png(64, 64)
+        val encoded = requireNotNull(ChatImageCodec.encode(small))
+        assertEquals("image/png", encoded.mimeType)
+        assertArrayEquals(small, java.util.Base64.getDecoder().decode(encoded.data))
+        assertEquals(encoded.data, ChatImageCodec.encode(small, encoded.data.length)?.data)
+        assertThrows(ImageBudgetExceeded::class.java) { ChatImageCodec.encode(small, encoded.data.length - 1) }
+        assertNull(ChatImageCodec.encode(byteArrayOf(1, 2, 3)))
+        assertNull(ChatImageCodec.preview(byteArrayOf()))
+        val large = png(4096, 1024)
+        val scaled = requireNotNull(ChatImageCodec.encode(large))
+        assertEquals("image/jpeg", scaled.mimeType)
+        val result = java.util.Base64.getDecoder().decode(scaled.data)
+        val bounds = android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        android.graphics.BitmapFactory.decodeByteArray(result, 0, result.size, bounds)
+        assertTrue(bounds.outWidth in 1..2048 && bounds.outHeight in 1..2048)
+        assertTrue(bounds.outWidth.toLong() * bounds.outHeight <= 2 * 1024 * 1024)
+        assertThrows(ImageBudgetExceeded::class.java) { ChatImageCodec.encode(large, 4) }
+    }
+
     @Test fun originalImagePreviewUsesTopCloseIconInsteadOfTextButton() {
         val bitmap = Bitmap.createBitmap(64, 64, Bitmap.Config.ARGB_8888)
         val out = ByteArrayOutputStream()

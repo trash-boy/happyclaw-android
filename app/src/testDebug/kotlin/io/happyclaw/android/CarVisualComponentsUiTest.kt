@@ -49,6 +49,44 @@ class CarVisualComponentsUiTest(private val car: Boolean, private val wide: Bool
         textSize = if (wide) HCTextSizeScale.compact else HCTextSizeScale.standard,
     )
 
+    @Test fun sizeWarningsAreVisibleInChatAndWorkspaceAcrossLayouts() {
+        val base = designPreviewState()
+        val chat = ChatSessionState(draft = "保留草稿", images = listOf(io.happyclaw.kit.OutgoingImageAttachment(data = "YQ==")))
+        val state = base.copy(workflow = WorkflowState(chats = mapOf(base.composerKey()!! to chat)))
+        var showFiles by mutableStateOf(false)
+        val view = ComposeView(paparazzi.context).apply { setContent {
+            val scope = rememberCoroutineScope()
+            val store = remember { WorkflowStore({ null }, { scope }, { state }, {}, {}) }
+            HappyClawTheme(preferences, carMode = car) {
+                if (showFiles) {
+                    FilesBrowserContent("", emptyList(), uploading = false, failed = true,
+                        onNavigateParent = {}, onUpload = {}, onOpenEntry = {}, failureMessage = R.string.file_too_large)
+                } else {
+                    Column(Modifier.fillMaxSize()) {
+                        ChatConversation(state, store, { _, _ -> }, pickError = R.string.image_budget_full)
+                    }
+                }
+            }
+        } }
+        var checked = 0
+        frames(view) { frame ->
+            if (frame == 4 || frame == 11) {
+                val expected = view.context.getString(if (frame == 4) R.string.image_budget_full else R.string.file_too_large)
+                val warning = nodes(view).single { node ->
+                    node.config.getOrNull(SemanticsProperties.Text)?.any { it.text == expected } == true
+                }
+                assertTrue(warning.boundsInRoot.height > 0f)
+                assertTrue(warning.boundsInRoot.bottom <= view.height + 1f)
+                if (frame == 4) {
+                    assertTrue(nodes(view).any { it.config.getOrNull(SemanticsProperties.EditableText)?.text == chat.draft })
+                    showFiles = true
+                }
+                checked++
+            }
+        }
+        assertEquals(2, checked)
+    }
+
     @Test fun ringChipAndRenderedListMetadataRespectModeAndTextScale() {
         val ws = HappyClawFixtures.workspaces.first()
         val time = "2026-12-05T11:30:00Z"

@@ -7,6 +7,8 @@ import io.happyclaw.kit.*
 import java.time.Instant
 import java.util.UUID
 import kotlinx.coroutines.*
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 
 data class ChatSessionState(
     val messages: List<ChatMessage> = emptyList(),
@@ -534,7 +536,56 @@ class WorkflowStore(
         }
     }
     fun mode(mode: FollowUpMode) { state().composerKey()?.let { key -> editComposer(key) { it.copy(mode = mode) } } }
-    fun addImage(image: OutgoingImageAttachment, key: String? = state().composerKey()) { key?.let { editComposer(it) { c -> c.copy(images = (c.images + image).take(10)) } } }
+    private val imageImports = Mutex()
+
+    private fun remainingImageBytes(key: String): Int {
+        val images = chat(key).images
+        if (images.size >= AttachmentLimits.IMAGE_COUNT) return 0
+        return AttachmentLimits.DRAFT_BYTES - images.sumOf { it.data.length }
+    }
+
+    fun addImage(image: OutgoingImageAttachment, key: String? = state().composerKey()): Boolean {
+        if (key == null || image.data.isEmpty() || image.data.length > remainingImageBytes(key)) return false
+        editComposer(key) { it.copy(images = it.images + image) }
+        return true
+    }
+
+    /** Serialize picker results and recheck the live draft after each suspension, including at commit. */
+    internal suspend fun <T> importImages(
+        key: String,
+        expectedGeneration: Long,
+        items: List<T>,
+        load: suspend (T, Int) -> OutgoingImageAttachment?,
+    ): Int? = imageImports.withLock {
+        var warning: Int? = null
+        for (item in items.take(AttachmentLimits.IMAGE_COUNT)) {
+            currentCoroutineContext().ensureActive()
+            if (generation != expectedGeneration) return@withLock null
+            val remaining = remainingImageBytes(key)
+            if (remaining < 4) return@withLock R.string.image_budget_full
+            try {
+                val image = load(item, remaining)
+                currentCoroutineContext().ensureActive()
+                if (generation != expectedGeneration) return@withLock null
+                if (image == null || image.data.isEmpty()) warning = R.string.image_failed
+                else if (!addImage(image, key) || remainingImageBytes(key) < 4) return@withLock R.string.image_budget_full
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: ImageBudgetExceeded) {
+                return@withLock R.string.image_budget_full
+            } catch (_: ImageDimensionsExceeded) {
+                warning = R.string.image_dimensions_exceeded
+            } catch (_: InputTooLarge) {
+                warning = R.string.image_too_large
+            } catch (_: OutOfMemoryError) {
+                return@withLock R.string.image_memory_low
+            } catch (e: Exception) {
+                e.rethrowIfCancellation()
+                warning = R.string.image_failed
+            }
+        }
+        warning
+    }
     fun removeImage(id: String) { state().composerKey()?.let { key -> editComposer(key) { it.copy(images = it.images.filterNot { a -> a.id == id }) } } }
 
     private fun cancelSend(key: String) {
@@ -762,8 +813,14 @@ class WorkflowStore(
         work { it.copy(files = it.files + (ws to entries), filePaths = it.filePaths + (ws to path)) }
     }
     fun upload(ws: String, sid: String, name: String, bytes: ByteArray, mime: String, targetPath: String? = null) = command("upload:$ws") {
+        require(bytes.size <= AttachmentLimits.FILE_BYTES) { text(R.string.file_too_large) }
         val path = targetPath ?: state().workflow.filePaths[ws].orEmpty()
-        val results = if (state().isDemo) listOf(UploadedFileResult(name, listOf(path, name).filter { it.isNotEmpty() }.joinToString("/"), bytes.size)) else guarded { service()!!.upload(ws, name, bytes, mime, path, sid) }
+        val results = try {
+            if (state().isDemo) listOf(UploadedFileResult(name, listOf(path, name).filter { it.isNotEmpty() }.joinToString("/"), bytes.size))
+            else guarded { service()!!.upload(ws, name, bytes, mime, path, sid) }
+        } catch (_: OutOfMemoryError) {
+            error(text(R.string.file_memory_low))
+        }
         if (state().isDemo) {
             if (state().workflow.filePaths[ws].orEmpty() == path) {
                 work { it.copy(files = it.files + (ws to (it.files[ws].orEmpty() + results.map { f -> WorkspaceFileEntry(f.name, f.path, "file", f.size) }))) }

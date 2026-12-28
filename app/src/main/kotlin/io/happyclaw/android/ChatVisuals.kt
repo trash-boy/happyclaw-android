@@ -179,7 +179,7 @@ internal fun FloatingComposer(chat: ChatSessionState, store: WorkflowStore, targ
                     }
                     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                         if (!stackedCarActions) {
-                            ActionIcon(Icons.Rounded.AddPhotoAlternate, stringResource(R.string.attach_image), enabled = hasTarget && chat.images.size < 10, onClick = attach)
+                            ActionIcon(Icons.Rounded.AddPhotoAlternate, stringResource(R.string.attach_image), enabled = hasTarget && chat.images.size < AttachmentLimits.IMAGE_COUNT, onClick = attach)
                         }
                         BasicTextField(
                             value = fieldValue,
@@ -220,7 +220,7 @@ internal fun FloatingComposer(chat: ChatSessionState, store: WorkflowStore, targ
                 }
                 if (stackedCarActions) {
                     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                        ActionIcon(Icons.Rounded.AddPhotoAlternate, stringResource(R.string.attach_image), enabled = hasTarget && chat.images.size < 10, onClick = attach)
+                        ActionIcon(Icons.Rounded.AddPhotoAlternate, stringResource(R.string.attach_image), enabled = hasTarget && chat.images.size < AttachmentLimits.IMAGE_COUNT, onClick = attach)
                         if (imeOpen) {
                             ActionIcon(Icons.Rounded.KeyboardHide, stringResource(R.string.hide_keyboard)) {
                                 focusManager.clearFocus()

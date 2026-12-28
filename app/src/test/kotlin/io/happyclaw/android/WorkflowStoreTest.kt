@@ -1203,6 +1203,158 @@ class WorkflowStoreTest {
         s.workflows.toggleFavorite(one); advanceUntilIdle(); assertEquals(listOf("c2::m2"), s.state.value.data.favoriteModelKeys)
         s.enterDemoMode(); assertTrue(s.state.value.data.favoriteModelKeys.isEmpty())
     }
+    @Test fun tenImageBatchStopsBeforeOpeningAnEleventhAndPreservesDraft() = runTest {
+        val s = live()
+        val store = s.workflows
+        store.draft("未发草稿")
+        val opened = mutableListOf<Int>()
+        val result = store.importImages(key, store.generation, (1..10).toList()) { item, remaining ->
+            assertEquals(AttachmentLimits.DRAFT_BYTES - opened.size * 4, remaining)
+            opened += item
+            OutgoingImageAttachment(data = "YQ==")
+        }
+        assertEquals(R.string.image_budget_full, result)
+        assertEquals((1..10).toList(), opened)
+        assertEquals(10, s.chat().images.size)
+        assertEquals(R.string.image_budget_full, store.importImages(key, store.generation, listOf(11)) { _, _ -> error("Already full") })
+        assertEquals("未发草稿", s.chat().draft)
+    }
+
+    @Test fun encodedBudgetSpansSelectionsAndRemovalReturnsCapacity() = runTest {
+        val s = live()
+        val store = s.workflows
+        store.draft("keep")
+        val seed = OutgoingImageAttachment(data = "A".repeat(AttachmentLimits.DRAFT_BYTES - 4))
+        assertTrue(store.addImage(seed))
+        assertFalse(store.addImage(OutgoingImageAttachment(data = "YQ==YQ==")))
+        val last = OutgoingImageAttachment(data = "YQ==")
+        var reads = 0
+        val result = store.importImages(key, store.generation, (1..10).toList()) { _, remaining ->
+            assertEquals(4, remaining)
+            reads++
+            last
+        }
+        assertEquals(R.string.image_budget_full, result)
+        assertEquals(1, reads)
+        assertEquals(listOf(seed, last), s.chat().images)
+        assertFalse(store.addImage(last))
+        store.removeImage(seed.id)
+        assertNull(store.importImages(key, store.generation, listOf(1)) { _, _ -> seed.copy(data = "AAAA") })
+        assertEquals("keep", s.chat().draft)
+    }
+
+    @Test fun failedImageReadsRetainSuccessfulAttachmentsAndNeverChangeSession() = runTest {
+        val s = live()
+        val store = s.workflows
+        store.draft("keep me")
+        val first = OutgoingImageAttachment(data = "YWJj")
+        assertTrue(store.addImage(first))
+        val before = s.state.value
+        val errors = listOf(R.string.image_failed, R.string.image_failed, R.string.image_too_large,
+            R.string.image_memory_low, R.string.image_budget_full, R.string.image_failed, R.string.image_dimensions_exceeded)
+        errors.forEachIndexed { index, errorId ->
+            val warning = store.importImages(key, store.generation, listOf(index)) { mode, _ ->
+                when (mode) {
+                    0 -> null
+                    1 -> throw IOException("unplugged")
+                    2 -> throw InputTooLarge()
+                    3 -> throw OutOfMemoryError("simulated decoder failure")
+                    4 -> throw ImageBudgetExceeded()
+                    6 -> throw ImageDimensionsExceeded()
+                    else -> OutgoingImageAttachment(data = "")
+                }
+            }
+            assertEquals(errorId, warning)
+            assertEquals(before, s.state.value)
+        }
+        val second = OutgoingImageAttachment(data = "YQ==")
+        assertEquals(R.string.image_failed, store.importImages(key, store.generation, listOf(1, 2)) { item, _ ->
+            if (item == 1) null else second
+        })
+        assertEquals(listOf(first, second), s.chat().images)
+        assertEquals("keep me", s.chat().draft)
+    }
+
+    @Test fun cancellationAndReentryReleaseImportLockAndRetireStaleSelections() = runTest {
+        val s = live()
+        val store = s.workflows
+        val generation = store.generation
+        store.draft("untouched")
+        val image = OutgoingImageAttachment(data = "YWJj")
+        val reads = mutableListOf<Int>()
+        val first = launch {
+            store.importImages(key, generation, listOf(1, 2, 3)) { item, _ ->
+                reads += item
+                if (item == 2) awaitCancellation()
+                image
+            }
+        }
+        runCurrent()
+        val second = async {
+            store.importImages(key, generation, listOf(4)) { item, remaining ->
+                reads += item
+                assertEquals(AttachmentLimits.DRAFT_BYTES - 4, remaining)
+                image.copy(id = "next")
+            }
+        }
+        runCurrent()
+        assertEquals(listOf(1, 2), reads)
+        first.cancelAndJoin()
+        assertNull(second.await())
+        assertEquals(listOf(1, 2, 4), reads)
+        val before = s.chat()
+        assertEquals(2, before.images.size)
+        assertEquals("untouched", before.draft)
+        assertNull(store.importImages(key, generation, listOf(5, 6)) { item, _ ->
+            assertEquals(5, item)
+            store.reset()
+            image
+        })
+        assertNull(store.importImages(key, generation, listOf(7)) { _, _ -> error("Stale target") })
+        assertEquals(before, s.chat())
+    }
+
+    @Test fun cancelledOrFailedUploadRetainsChatAndReleasesBusyState() = runTest {
+        val s = live()
+        s.workflows.draft("keep")
+        s.workflows.addImage(OutgoingImageAttachment(data = "YQ=="))
+        val before = s.chat()
+        fun upload() = s.workflows.upload(ws, "s1", "trace.log", byteArrayOf(1), "text/plain")
+        var released = false
+        api.beforeUpload = { try { awaitCancellation() } finally { released = true } }
+        val pending = requireNotNull(upload())
+        assertNull(upload())
+        pending.cancelAndJoin()
+        assertTrue(released)
+        assertFalse("upload:$ws" in s.state.value.workflow.busy)
+        assertNull(s.state.value.workflow.error)
+        api.beforeUpload = { throw OutOfMemoryError("simulated allocation failure") }
+        requireNotNull(upload()).join()
+        assertNotNull(s.state.value.workflow.error)
+        assertNull(api.uploadPath)
+        assertEquals(before, s.chat())
+        api.beforeUpload = {}
+        requireNotNull(upload()).join()
+        assertNotNull(api.uploadPath)
+        assertFalse("upload:$ws" in s.state.value.workflow.busy)
+        assertEquals(before, s.chat())
+    }
+
+    @Test fun workspaceRejectsOversizeBeforeServiceAndStillUploadsSmallFiles() = runTest {
+        val s = live()
+        s.workflows.draft("keep")
+        val before = s.chat()
+        s.workflows.upload(ws, "s1", "big.log", ByteArray(AttachmentLimits.FILE_BYTES + 1), "text/plain")!!.join()
+        assertNull(api.uploadPath)
+        assertNotNull(s.state.value.workflow.error)
+        assertFalse("upload:$ws" in s.state.value.workflow.busy)
+        val bytes = readPickedBytes(AttachmentLimits.FILE_BYTES, { null }) { byteArrayOf(1, 2).inputStream() }
+        s.workflows.upload(ws, "s1", "ok.log", bytes, "text/plain", "logs")!!.join()
+        assertEquals("logs", api.uploadPath)
+        assertEquals(2, api.fileList.last().size)
+        assertEquals(before, s.chat())
+    }
+
     @Test fun attachmentLimitIsTenAndIdentityGenerationRetires() = runTest {
         val s = live(); repeat(12) { s.workflows.addImage(OutgoingImageAttachment(data = "$it")) }
         assertEquals(10, s.chat().images.size); val generation = s.workflows.generation
@@ -1324,7 +1476,13 @@ class WorkflowStoreTest {
             beforeSkills()
             return emptyList()
         }
-        override suspend fun upload(ws: String, name: String, data: ByteArray, mime: String, path: String, sid: String): List<UploadedFileResult> { uploadPath = path; fileList = fileList + WorkspaceFileEntry(name, "$path/$name", "file", data.size); return listOf(UploadedFileResult(name, "$path/$name", data.size)) }
+        var beforeUpload: suspend () -> Unit = {}
+        override suspend fun upload(ws: String, name: String, data: ByteArray, mime: String, path: String, sid: String): List<UploadedFileResult> {
+            beforeUpload()
+            uploadPath = path
+            fileList = fileList + WorkspaceFileEntry(name, "$path/$name", "file", data.size)
+            return listOf(UploadedFileResult(name, "$path/$name", data.size))
+        }
         override suspend fun original(key: String, id: String, index: Int) = byteArrayOf(9)
         override suspend fun agents(): List<AgentProfile> { agentError?.let { throw it }; return listOf(AgentProfile("agent", "Agent", identityPrompt = "identity", soulPrompt = "soul", agentsPrompt = "agents", toolsPrompt = "tools")) }
         override suspend fun automations() = listOf(AutomationItem("auto", "Auto", schedule = AutomationSchedule("cron", cronExpr = "0 9 * * *"), workspaceJid = ws))
