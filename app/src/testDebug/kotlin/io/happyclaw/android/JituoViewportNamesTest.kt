@@ -18,6 +18,8 @@ class JituoViewportNamesTest {
             "1,280x720-dark=true-ime=0", "1,280x720-dark=true-ime=300",
             "520x720-dark=false-ime=0", "520x720-dark=false-ime=300",
             "520x720-dark=true-ime=0", "520x720-dark=true-ime=300",
+            "1,280x800-dark=false-ime=0", "1,280x800-dark=true-ime=0",
+            "1,440x900-dark=false-ime=0", "1,440x900-dark=true-ime=0",
         )
         assertEquals(expected.size, cases.size)
         // Exercise comma, period, narrow space and non-ASCII digits without changing JVM defaults.

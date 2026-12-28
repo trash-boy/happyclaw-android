@@ -2,6 +2,7 @@ package io.happyclaw.android
 
 import android.view.KeyCharacterMap
 import android.view.KeyEvent
+import io.happyclaw.domain.AppTab
 import io.happyclaw.domain.FeatureCategory
 import io.happyclaw.domain.PlatformDestination
 import org.junit.Assert.*
@@ -76,6 +77,19 @@ class CarAdaptationAndHelpersTest {
         }
         assertFalse(useCompactIme(imeOpen = true, compactHeight = false, jituo = false))
         assertTrue(useCompactIme(imeOpen = true, compactHeight = false, jituo = true))
+    }
+
+    @Test fun railRefreshTracksTheSameInFlightJobAsPullToRefresh() {
+        val idle = AppState()
+        for (tab in AppTab.entries) {
+            assertFalse(idle.refreshing(tab))
+            val refreshing = idle.copy(refreshingTabs = setOf(tab))
+            assertEquals(tab == AppTab.workspaces, refreshing.refreshing(AppTab.chat))
+            assertEquals(tab == AppTab.workspaces, refreshing.refreshing(AppTab.workspaces))
+            assertEquals(tab == AppTab.platform, refreshing.refreshing(AppTab.platform))
+            assertEquals(tab == AppTab.agents, refreshing.refreshing(AppTab.agents))
+            assertEquals(tab == AppTab.automations, refreshing.refreshing(AppTab.automations))
+        }
     }
 
     @Test fun splitSidebarStaysVisibleWithoutActiveConversation() {

@@ -7,6 +7,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.platform.ComposeView
 import androidx.compose.ui.platform.LocalInspectionMode
 import androidx.compose.ui.platform.ViewRootForTest
@@ -70,7 +71,7 @@ class ChatFilterViewportTest(private val car: Boolean, private val dark: Boolean
             }
         } }
         var checks = 0
-        var filterTop: Float? = null
+        var initialFilters: Rect? = null
         fun checkViewport(expectFilters: Boolean = true) {
             val nodes = descendants((view.getChildAt(0) as ViewRootForTest).semanticsOwner.unmergedRootSemanticsNode)
             // The wide layout has an independently scrolling session list on the left.
@@ -84,15 +85,22 @@ class ChatFilterViewportTest(private val car: Boolean, private val dark: Boolean
             val scroll = timeline.config[SemanticsProperties.VerticalScrollAxisRange]
             if (expectFilters) {
                 val row = requireNotNull(filters).boundsInRoot
-                if (filterTop == null) filterTop = row.top
-                assertEquals("Filters must stay fixed", requireNotNull(filterTop), row.top, 1f)
+                if (initialFilters == null) initialFilters = row
+                assertEquals("Filters must stay fixed", requireNotNull(initialFilters).top, row.top, 1f)
+                assertEquals("Filter height must stay fixed", requireNotNull(initialFilters).bottom, row.bottom, 1f)
                 assertTrue("History must overflow the viewport", scroll.value() > 0f)
                 assertEquals("Follow the latest message", scroll.maxValue(), scroll.value(), 0f)
                 val gap = (timeline.boundsInRoot.top - row.bottom) / view.resources.displayMetrics.density
                 assertTrue("Expected a fixed 12 dp gap below the filters, got $gap dp", gap >= 12f)
             } else {
                 assertNull("Plain history has no filter row", filters)
-                assertTrue("No reserved filter gap in plain history", timeline.boundsInRoot.top <= requireNotNull(filterTop))
+                val previous = requireNotNull(initialFilters)
+                if (car) {
+                    // The chips share the persistent title row. Only the 12dp gap disappears.
+                    assertEquals("Plain history must start flush with the car header", previous.bottom, timeline.boundsInRoot.top, 0f)
+                } else {
+                    assertTrue("No reserved filter gap in plain history", timeline.boundsInRoot.top <= previous.top)
+                }
                 assertEquals(0f, scroll.value(), 0f)
             }
             checks++

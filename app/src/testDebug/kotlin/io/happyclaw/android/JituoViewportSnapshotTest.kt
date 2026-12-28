@@ -28,30 +28,31 @@ import org.junit.runners.Parameterized
 /** Edge-to-edge car windows at mdpi. The half window is taller than it is wide. */
 @RunWith(Parameterized::class)
 class JituoViewportSnapshotTest(viewport: Viewport) {
-    data class Viewport(val width: Int, val dark: Boolean, val ime: Int) {
+    data class Viewport(val width: Int, val dark: Boolean, val ime: Int, val height: Int = 720) {
         // JUnit uses MessageFormat with the host locale for numeric arguments. Keep the
         // existing 1,280 and 520 golden names, including ASCII digits for the IME inset.
-        override fun toString() = String.format(Locale.ROOT, "%,dx%d-dark=%b-ime=%d", width, HEIGHT, dark, ime)
+        override fun toString() = String.format(Locale.ROOT, "%,dx%d-dark=%b-ime=%d", width, height, dark, ime)
     }
 
     companion object {
-        private const val HEIGHT = 720
-
         @JvmStatic @Parameterized.Parameters(name = "{0}")
         fun cases() = listOf(1280, 520).flatMap { width ->
             listOf(false, true).flatMap { dark -> listOf(0, 300).map { ime -> Viewport(width, dark, ime) } }
+        } + listOf(false, true).flatMap { dark ->
+            listOf(Viewport(1280, dark, 0, 800), Viewport(1440, dark, 0, 900))
         }
     }
 
     private val width = viewport.width
+    private val viewportHeight = viewport.height
     private val dark = viewport.dark
     private val ime = viewport.ime
-    private val wide = width == 1280
+    private val wide = width >= 600
     private val draft = if (ime > 0) "继续检查布局" else null
 
     @get:Rule val paparazzi = Paparazzi(
         deviceConfig = DeviceConfig.PIXEL_5.copy(
-            screenWidth = width, screenHeight = HEIGHT,
+            screenWidth = width, screenHeight = viewportHeight,
             orientation = if (wide) ScreenOrientation.LANDSCAPE else ScreenOrientation.PORTRAIT,
             density = Density.MEDIUM, xdpi = 160, ydpi = 160, softButtons = false, locale = "zh",
         ),
@@ -80,25 +81,54 @@ class JituoViewportSnapshotTest(viewport: Viewport) {
             val search = editors.minBy { it.boundsInRoot.left }.visible("session search", area)
             assertTrue(search.right <= timeline.left)
         }
-        assertEquals("Car toolbar hides for IME", ime == 0, nodes.any { it.hasText("小氪助手") })
-        if (ime == 0) nodes.text("设置").action().visible("settings shortcut", area)
+        assertEquals("Only the narrow car toolbar is shown outside IME", !wide && ime == 0, nodes.any { it.hasText("小氪助手") })
+        if (wide) {
+            checkCarHeader(nodes, area, timeline)
+        } else {
+            assertTrue(nodes.none { it.hasText("日间") || it.hasText("夜间") })
+            if (ime == 0) nodes.text("设置").action().visible("settings shortcut", area)
+        }
         val attach = nodes.icon("图片").action().visible("attach", area)
-        val voice = nodes.text("语音输入").action().visible("voice input", area)
+        val voice = nodes.single { it.hasText("语音输入") }.action().visible("voice input", area)
         val stop = nodes.text("停止").action().visible("stop", area)
-        assertTrue(attach.right <= voice.left && voice.right <= stop.left)
-        if (wide) assertTrue(attach.right <= input.left && input.right <= voice.left)
-        else assertTrue("Actions must stack below the split-screen editor", input.bottom <= attach.top)
+        assertTrue(voice.width >= 112f && voice.height >= 56f)
+        assertTrue(voice.right <= attach.left && attach.right <= stop.left)
+        if (wide) assertTrue(attach.right <= input.left && input.right <= stop.left)
+        else assertTrue("Actions must stack below the split-screen editor", input.bottom <= minOf(voice.top, attach.top, stop.top))
         assertEquals(ime > 0, nodes.any { it.describes("收起键盘") })
         assertEquals("Only a nonempty draft has a send action", ime > 0, nodes.any { it.describes("排队发送") })
         if (ime > 0) {
             val hide = nodes.icon("收起键盘").action().visible("hide keyboard", area)
             val send = nodes.icon("排队发送").action().visible("send draft", area)
             assertTrue("Keyboard button overlaps its neighbor", (if (wide) input.right else attach.right) <= hide.left)
-            assertTrue(hide.right <= voice.left && voice.right <= send.left && send.right <= stop.left)
+            assertTrue(voice.right <= hide.left && hide.right <= send.left && send.right <= stop.left)
         }
         val queue = nodes.text("排队发送").action().visible("queue", area)
         val steer = nodes.text("插队引导").action().visible("steer", area)
         assertTrue(stop.bottom <= queue.top && queue.right <= steer.left)
+    }
+
+    private fun checkCarHeader(nodes: List<SemanticsNode>, area: Rect, timeline: Rect) {
+        val header = Rect(timeline.left, area.top, timeline.right, timeline.top)
+        assertTrue("Leave at most one toolbar and the timeline gap above messages", header.height <= 76f)
+        val toggle = nodes.single { it.describes(if (ime == 0) "收起会话列表" else "展开会话列表") }
+            .action().visible("sidebar", header)
+        val name = io.happyclaw.domain.HappyClawFixtures.sessions.first().name
+        val title = nodes.single { it.hasText(name) && it.boundsInRoot.left >= header.left }.action().visible("session title", header)
+        val ring = nodes.single { node -> node.config.getOrNull(SemanticsProperties.ContentDescription).orEmpty()
+            .any { it.startsWith("上下文：") } }.action().visible("context", header)
+        val inspector = nodes.icon("会话检查器").action().visible("inspector", header)
+        val chips = listOf("全部", "对话", "定时任务").mapNotNull { label ->
+            nodes.singleOrNull { it.hasText(label) && it.boundsInRoot.left >= header.left && it.boundsInRoot.bottom <= header.bottom }
+                ?.action()?.visible(label, header)
+        }
+        assertEquals(if (ime == 0) 3 else 0, chips.size)
+        if (chips.isNotEmpty()) assertEquals(header.center.x, (chips.first().left + chips.last().right) / 2, 8f)
+        val controls = listOf(toggle, title) + chips + listOf(ring, inspector)
+        controls.zipWithNext().forEach { (left, right) ->
+            assertTrue("Header controls overlap", left.right <= right.left)
+            assertEquals("Header controls must share a row", left.center.y, right.center.y, 1f)
+        }
     }
 
     @Test fun platform() = capture(PreviewScreen.ShellPlatform) { nodes, area ->
@@ -180,7 +210,7 @@ class JituoViewportSnapshotTest(viewport: Viewport) {
                 val owner = (view.getChildAt(0) as ViewRootForTest).semanticsOwner
                 val tree = owner.unmergedRootSemanticsNode
                 assertEquals(this@JituoViewportSnapshotTest.width, tree.size.width)
-                assertEquals(HEIGHT, tree.size.height)
+                assertEquals(viewportHeight, tree.size.height)
                 val nodes = descendants(tree)
                 check(nodes, contentArea(nodes, shell = screen != PreviewScreen.Account))
                 checked = true
@@ -195,12 +225,30 @@ class JituoViewportSnapshotTest(viewport: Viewport) {
 
     private fun contentArea(nodes: List<SemanticsNode>, shell: Boolean): Rect {
         // SnapshotWindowInsets supplies 24px system bars and a 32px left or top cutout.
-        val safe = Rect(if (wide) 32f else 0f, if (wide) 24f else 32f, width.toFloat(), HEIGHT - 24f)
+        val safe = Rect(if (wide) 32f else 0f, if (wide) 24f else 32f, width.toFloat(), viewportHeight - 24f)
         val tabs = nodes.filter { it.config.getOrNull(SemanticsProperties.Role) == Role.Tab }
         assertEquals("Keep rail, hide compact tabs during IME", if (shell && (wide || ime == 0)) 5 else 0, tabs.size)
         val nav = tabs.map { it.visible("navigation tab", safe) }
         val left = if (wide && shell) nav.maxOf { it.right } else safe.left
-        val bottom = if (!wide && nav.isNotEmpty()) nav.minOf { it.top } else minOf(safe.bottom, (HEIGHT - ime).toFloat())
+        if (wide && shell) {
+            val shortcuts = listOf(if (dark) "日间" else "夜间", "外观", "设置", "刷新").map { label ->
+                nodes.first { it.hasText(label) && it.positionInRoot.x < left }.action()
+            }
+            assertTrue("Demo refresh must be disabled", shortcuts.last().config.contains(SemanticsProperties.Disabled))
+            if (ime == 0) {
+                val rail = Rect(safe.left, nav.maxOf { it.bottom }, left, safe.bottom)
+                val bounds = shortcuts.map { it.visible("rail shortcut", rail) }
+                assertTrue(bounds.all { it.height >= 48 && it.width >= 48 })
+                assertTrue(bounds.zipWithNext().all { (first, second) -> first.bottom <= second.top })
+                assertTrue("Shortcuts should sit at the bottom", safe.bottom - bounds.last().bottom <= 12f)
+            } else {
+                val scroll = generateSequence(shortcuts.last()) { it.parent }.first { it.config.contains(SemanticsProperties.VerticalScrollAxisRange) }
+                val range = scroll.config[SemanticsProperties.VerticalScrollAxisRange]
+                assertTrue("Footer must scroll above IME", shortcuts.last().positionInRoot.y + shortcuts.last().size.height <=
+                    viewportHeight - ime + range.maxValue())
+            }
+        }
+        val bottom = if (!wide && nav.isNotEmpty()) nav.minOf { it.top } else minOf(safe.bottom, (viewportHeight - ime).toFloat())
         return Rect(left, safe.top, safe.right, bottom)
     }
 

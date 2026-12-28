@@ -25,6 +25,7 @@ import androidx.compose.ui.input.key.isShiftPressed
 import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
@@ -100,6 +101,23 @@ internal fun RunStatusPill(phase: String) {
     }
 }
 
+@Composable
+private fun CarVoiceButton(enabled: Boolean, iconOnly: Boolean, short: Boolean, dictate: () -> Unit) {
+    val label = stringResource(R.string.car_voice_input)
+    val tokens = LocalHappyClawTokens.current
+    // Invert the surface/text pair so even a pale custom accent keeps the microphone legible.
+    Button(onClick = dictate, enabled = enabled,
+        modifier = Modifier.sizeIn(minWidth = 64.dp, minHeight = if (short) 48.dp else 56.dp),
+        colors = ButtonDefaults.buttonColors(containerColor = tokens.textPrimary, contentColor = tokens.elevated),
+        contentPadding = PaddingValues(horizontal = if (iconOnly) 12.dp else 16.dp)) {
+        Icon(Icons.Rounded.Mic, if (iconOnly) label else null, Modifier.size(28.dp))
+        if (!iconOnly) {
+            Spacer(Modifier.width(8.dp))
+            Text(label, style = MaterialTheme.typography.titleMedium, maxLines = 1)
+        }
+    }
+}
+
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun FloatingComposer(chat: ChatSessionState, store: WorkflowStore, target: String?, canSend: Boolean, followUpsSupported: Boolean,
@@ -134,7 +152,16 @@ internal fun FloatingComposer(chat: ChatSessionState, store: WorkflowStore, targ
         BoxWithConstraints(Modifier.fillMaxWidth()) {
             // In narrow Jituo split-screen windows, place secondary controls on a bottom row
             // (inspired by Alma's ComposerBarLayout) so the text field always retains full width.
-            val stackedCarActions = carMode && maxWidth < 520.dp
+            // Budget for the two-character send/stop label, attachment, optional keyboard and
+            // follow-up actions, including 4dp gaps. Keep a full label whenever it fits.
+            val typography = MaterialTheme.typography
+            val actionWidth = maxWidth - 16.dp
+            val iconCount = 1 + (if (imeOpen) 1 else 0) + (if (stopping && hasDraft) 1 else 0)
+            val trailingWidth = 52.dp * iconCount + 8.dp + with(LocalDensity.current) {
+                maxOf(64.dp, 32.dp + typography.labelLarge.fontSize.toDp() * 2)
+            }
+            val voiceWidth = 68.dp + with(LocalDensity.current) { typography.titleMedium.fontSize.toDp() * 4 }
+            val stackedCarActions = carMode && (maxWidth < 520.dp || actionWidth < trailingWidth + voiceWidth + 96.dp)
             val dictate = if (carMode) rememberCarDictation(store, target) { inputFocus.requestFocus(); keyboard?.show() } else null
             val actionLabel = stringResource(if (stopping) R.string.stop else R.string.send)
             val actionEnabled = stopping || canSendNow
@@ -188,6 +215,7 @@ internal fun FloatingComposer(chat: ChatSessionState, store: WorkflowStore, targ
                     }
                     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                         if (!stackedCarActions) {
+                            if (dictate != null) CarVoiceButton(hasTarget, iconOnly = false, short = shortEditor, dictate = dictate)
                             ActionIcon(Icons.Rounded.AddPhotoAlternate, stringResource(R.string.attach_image), enabled = hasTarget && chat.images.size < AttachmentLimits.IMAGE_COUNT, onClick = attach)
                         }
                         BasicTextField(
@@ -209,9 +237,6 @@ internal fun FloatingComposer(chat: ChatSessionState, store: WorkflowStore, targ
                                     keyboard?.hide()
                                 }
                             }
-                            if (carMode && dictate != null) {
-                                TextButton(onClick = dictate, enabled = hasTarget, modifier = Modifier.heightIn(min = 48.dp)) { Text(stringResource(R.string.car_voice_input)) }
-                            }
                             if (chat.streaming && hasDraft) FilledTonalIconButton(onClick = {
                                 haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove); send()
                             }, enabled = hasTarget && canSend, modifier = Modifier.size(if (carMode) 48.dp else 36.dp)) {
@@ -228,16 +253,16 @@ internal fun FloatingComposer(chat: ChatSessionState, store: WorkflowStore, targ
                     }
                 }
                 if (stackedCarActions) {
-                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    val overflow = if (actionWidth < trailingWidth + 64.dp) Modifier.horizontalScroll(rememberScrollState()) else Modifier
+                    Row(Modifier.fillMaxWidth().then(overflow), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                        if (dictate != null) CarVoiceButton(hasTarget, iconOnly = actionWidth < trailingWidth + voiceWidth,
+                            short = shortEditor, dictate = dictate)
                         ActionIcon(Icons.Rounded.AddPhotoAlternate, stringResource(R.string.attach_image), enabled = hasTarget && chat.images.size < AttachmentLimits.IMAGE_COUNT, onClick = attach)
                         if (imeOpen) {
                             ActionIcon(Icons.Rounded.KeyboardHide, stringResource(R.string.hide_keyboard)) {
                                 focusManager.clearFocus()
                                 keyboard?.hide()
                             }
-                        }
-                        if (dictate != null) {
-                            TextButton(onClick = dictate, enabled = hasTarget, modifier = Modifier.heightIn(min = 48.dp)) { Text(stringResource(R.string.car_voice_input)) }
                         }
                         Spacer(Modifier.weight(1f))
                         if (chat.streaming && hasDraft) FilledTonalIconButton(onClick = {

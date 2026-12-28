@@ -8,6 +8,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.ComposeView
 import androidx.compose.ui.platform.LocalInspectionMode
 import androidx.compose.ui.platform.ViewRootForTest
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.*
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.unit.dp
@@ -18,6 +19,11 @@ import com.android.resources.Density
 import com.android.resources.ScreenOrientation
 import io.happyclaw.design.HappyClawTheme
 import io.happyclaw.domain.AppearancePreferences
+import io.happyclaw.domain.ConversationFilter
+import io.happyclaw.domain.HappyClawAppearanceMode
+import io.happyclaw.domain.HappyClawColorScheme
+import io.happyclaw.domain.HCTextSizeScale
+import io.happyclaw.kit.ContextUsage
 import io.happyclaw.domain.PlatformDestination
 import org.junit.Assert.*
 import org.junit.Rule
@@ -31,6 +37,170 @@ class CompactImeLayoutUiTest {
         ),
         theme = "android:style/Theme.Material.Light.NoActionBar", snapshotHandler = HtmlReportWriter(),
     )
+
+    @Test fun carRailTogglesResolvedAppearanceAndDispatchesEachShortcut() {
+        val original = AppearancePreferences(separateLightDarkThemes = true, darkColorScheme = HappyClawColorScheme.iris)
+        var preferences by mutableStateOf(original)
+        var refreshes by mutableIntStateOf(0)
+        val routes = mutableListOf<String>()
+        render(3, {
+            val resolved = if (preferences.appearanceMode == HappyClawAppearanceMode.system)
+                preferences.copy(appearanceMode = HappyClawAppearanceMode.dark) else preferences
+            HappyClawTheme(resolved, carMode = true) {
+                CarRailActions(preferences, { preferences = it }, { routes += it }, refreshes == 0) { refreshes++ }
+            }
+        }) { step, nodes ->
+            val refresh = nodes.single { it.text("刷新") }
+            assertEquals(step > 0, refresh.ancestors().any { it.config.contains(SemanticsProperties.Disabled) })
+            when (step) {
+                0 -> {
+                    nodes.single { it.text("日间") }.click()
+                    nodes.single { it.text("外观") }.click()
+                    refresh.click()
+                }
+                1 -> {
+                    assertEquals(original.copy(appearanceMode = HappyClawAppearanceMode.light), preferences)
+                    nodes.single { it.text("夜间") }.click()
+                    nodes.single { it.text("设置") }.click()
+                }
+                2 -> {
+                    assertEquals(original.copy(appearanceMode = HappyClawAppearanceMode.dark), preferences)
+                    assertEquals(listOf("appearance", "settings"), routes)
+                    assertEquals(1, refreshes)
+                }
+            }
+        }
+    }
+
+    @Composable
+    private fun HeaderPane(width: Int, content: @Composable () -> Unit) {
+        // ComposeView fills the 1100dp host. Relax its exact constraints before sizing the pane.
+        Box(Modifier.fillMaxSize()) {
+            Box(Modifier.width(width.dp).testTag("headerPane")) { content() }
+        }
+    }
+
+    private fun List<SemanticsNode>.assertHeaderWidth(expected: Int) {
+        val pane = single { it.config.getOrNull(SemanticsProperties.TestTag) == "headerPane" }
+        assertEquals("Header pane width at mdpi", expected, pane.size.width)
+        assertEquals("Header pane must start at the left edge", 0f, pane.boundsInRoot.left, 0f)
+    }
+
+    @Test fun carFiltersFitAtRailAndSidebarThresholdsAndWithLargeText() {
+        // Conversation widths after the cutout, rail, optional sidebar, dividers and margins.
+        val widths = listOf(600 - 32 - 81 - 32, 760 - 281 - 32, 1280 - 32 - 81 - 321 - 32)
+        var index by mutableIntStateOf(0)
+        render(widths.size, {
+            val scale = if (index == widths.lastIndex) HCTextSizeScale.extraLarge else HCTextSizeScale.standard
+            HappyClawTheme(AppearancePreferences(textSize = scale), carMode = true) {
+                val sidebar = if (index == 0) null else SplitSidebarState(false) {}
+                CompositionLocalProvider(LocalSplitSidebar provides sidebar) {
+                    HeaderPane(widths[index]) {
+                        ConversationHeader("会话标题", "工作区", ContextUsage(), false, null, ConversationFilter.All, {}, {}, {})
+                    }
+                }
+            }
+        }) { step, nodes ->
+            nodes.assertHeaderWidth(widths[step])
+            fun SemanticsNode.actionBounds() = ancestors().first { it.config.contains(SemanticsActions.OnClick) }.boundsInRoot
+            val filters = nodes.single { it.config.contains(SemanticsProperties.HorizontalScrollAxisRange) }
+            assertEquals("Every chip must fit without scrolling", 0f, filters.config[SemanticsProperties.HorizontalScrollAxisRange].maxValue(), 0f)
+            val chips = listOf("全部", "对话", "定时任务").map { label ->
+                val text = nodes.single { it.text(label) }
+                assertTrue(text.boundsInRoot.width > 0f)
+                assertEquals(label, text.size.width.toFloat(), text.boundsInRoot.width, 0f)
+                text.actionBounds()
+            }
+            val title = nodes.single { it.text("会话标题") }.actionBounds()
+            val ring = nodes.single { it.config.contains(SemanticsProperties.ProgressBarRangeInfo) }.actionBounds()
+            val inspector = nodes.single { it.description("会话检查器") }.actionBounds()
+            assertTrue("Title target too small at ${widths[step]}dp: $title", title.width >= 48f)
+            assertTrue("Inspector outside ${widths[step]}dp pane: $inspector", inspector.right <= widths[step])
+            (listOf(title) + chips + listOf(ring, inspector)).zipWithNext().forEach { (left, right) ->
+                assertTrue(left.right <= right.left)
+                assertEquals(left.center.y, right.center.y, 1f)
+            }
+            if (step < widths.lastIndex) index++
+        }
+    }
+
+    @Test fun compactCarHeaderKeepsLongTitlesAndOptionalControlsIndependent() {
+        val title = "很长的会话标题".repeat(30)
+        var filter by mutableStateOf<ConversationFilter?>(ConversationFilter.All)
+        var hidden by mutableStateOf(false)
+        var sessions = 0
+        var inspections = 0
+        render(3, {
+            HappyClawTheme(AppearancePreferences(), carMode = true) {
+                CompositionLocalProvider(LocalSplitSidebar provides SplitSidebarState(hidden) { hidden = !hidden }) {
+                    HeaderPane(600) {
+                        ConversationHeader(title, "工作区", if (filter != null) ContextUsage() else null, false, null,
+                            filter, { filter = it }, { sessions++ }, { inspections++ })
+                    }
+                }
+            }
+        }) { step, nodes ->
+            nodes.assertHeaderWidth(600)
+            val name = nodes.single { it.text(title) }
+            val inspector = nodes.single { it.description("会话检查器") }
+            assertTrue(name.boundsInRoot.width > 0 && name.boundsInRoot.height <= 30f)
+            assertEquals(name.boundsInRoot.center.y, inspector.boundsInRoot.center.y, 1f)
+            when (step) {
+                0 -> {
+                    assertTrue(name.boundsInRoot.right <= nodes.single { it.text("全部") }.boundsInRoot.left)
+                    nodes.single { it.description("收起会话列表") }.click()
+                    nodes.single { it.conversationChip() }.click()
+                    name.click()
+                    nodes.single { it.text("0") }.click()
+                }
+                1 -> {
+                    assertEquals(1, sessions)
+                    assertEquals(1, inspections)
+                    assertEquals(ConversationFilter.Conversation, filter)
+                    nodes.single { it.description("展开会话列表") }.click()
+                    filter = null
+                }
+                2 -> {
+                    assertFalse(hidden)
+                    assertFalse(nodes.any { it.conversationChip() || it.config.contains(SemanticsProperties.ProgressBarRangeInfo) })
+                    inspector.click()
+                    assertEquals(2, inspections)
+                }
+            }
+        }
+    }
+
+    @Test fun narrowCarImeKeepsVoiceFirstAndMakesOverflowingActionsReachable() {
+        var width by mutableIntStateOf(344)
+        render(2, {
+            SnapshotWindowInsets(imeBottom = 240) {
+                Box(Modifier.width(width.dp)) {
+                    DesignPreview(PreviewScreen.Chat, dark = true, previewDraft = "继续", carMode = true)
+                }
+            }
+        }) { step, nodes ->
+            fun SemanticsNode.button() = ancestors().first { it.config.contains(SemanticsActions.OnClick) }
+            val voice = nodes.single { it.description("语音输入") }.button()
+            val attach = nodes.single { it.description("图片") }.button()
+            val hide = nodes.single { it.description("收起键盘") }.button()
+            val queue = nodes.single { it.description("排队发送") }.button()
+            val stop = nodes.single { it.text("停止") }.button()
+            assertTrue(voice.boundsInRoot.width >= 56f && voice.boundsInRoot.height >= 48f)
+            listOf(voice, attach, hide, queue, stop).zipWithNext().forEach { (left, right) ->
+                assertTrue(left.positionInRoot.x + left.size.width <= right.positionInRoot.x)
+            }
+            val scroll = stop.ancestors().firstOrNull { it.config.contains(SemanticsProperties.HorizontalScrollAxisRange) }
+            if (step == 0) {
+                assertNull(scroll)
+                assertTrue(stop.boundsInRoot.width >= 48f && stop.boundsInRoot.right <= width)
+                width = 300
+            } else {
+                val range = requireNotNull(scroll).config[SemanticsProperties.HorizontalScrollAxisRange]
+                assertTrue(range.maxValue() > 0f)
+                assertTrue(stop.positionInRoot.x + stop.size.width <= scroll.boundsInRoot.right + range.maxValue())
+            }
+        }
+    }
 
     @Test fun chatRestoresTheSelectedFilterAndOpenSidebarAfterTyping() {
         var ime by mutableIntStateOf(0)

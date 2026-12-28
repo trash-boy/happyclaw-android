@@ -7,6 +7,8 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.*
@@ -24,6 +26,7 @@ import androidx.navigation.NavGraph.Companion.findStartDestination
 import androidx.navigation.compose.*
 import androidx.navigation.navigation
 import io.happyclaw.design.LocalCarMode
+import io.happyclaw.design.LocalHappyClawTokens
 import io.happyclaw.domain.*
 import kotlinx.coroutines.delay
 
@@ -44,6 +47,49 @@ private fun AppTab.icon(): ImageVector = when (this) {
 
 private fun NavDestination.isPlatform() = hierarchy.any { it.route == AppTab.platform.name }
 
+internal fun AppState.refreshing(tab: AppTab) =
+    (if (tab == AppTab.chat) AppTab.workspaces else tab) in refreshingTabs
+
+@Composable
+private fun ColumnScope.RailTabs(tab: AppTab, navigate: (AppTab) -> Unit) {
+    AppTab.entries.forEach { item ->
+        NavigationRailItem(selected = item == tab, onClick = { navigate(item) },
+            icon = { Icon(item.icon(), contentDescription = null) }, label = { Text(stringResource(item.label())) })
+    }
+}
+
+@Composable
+internal fun CarRailActions(
+    appearance: AppearancePreferences,
+    update: (AppearancePreferences) -> Unit,
+    open: (String) -> Unit,
+    refreshEnabled: Boolean,
+    refresh: () -> Unit,
+) {
+    val dark = LocalHappyClawTokens.current.isDark
+    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+        HorizontalDivider(Modifier.width(48.dp).padding(vertical = 6.dp))
+        RailShortcut(if (dark) Icons.Rounded.LightMode else Icons.Rounded.DarkMode,
+            if (dark) R.string.car_day else R.string.car_night) {
+            update(appearance.copy(appearanceMode = if (dark) HappyClawAppearanceMode.light else HappyClawAppearanceMode.dark))
+        }
+        RailShortcut(Icons.Rounded.Palette, R.string.car_appearance) { open("appearance") }
+        RailShortcut(Icons.Rounded.Settings, R.string.car_settings) { open("settings") }
+        RailShortcut(Icons.Rounded.Refresh, R.string.platform_refresh, refreshEnabled, refresh)
+    }
+}
+
+@Composable
+private fun RailShortcut(icon: ImageVector, label: Int, enabled: Boolean = true, onClick: () -> Unit) {
+    TextButton(onClick, Modifier.width(80.dp).heightIn(min = 52.dp), enabled = enabled,
+        colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.onSurface),
+        contentPadding = PaddingValues(horizontal = 4.dp)) {
+        Icon(icon, null, Modifier.size(22.dp))
+        Spacer(Modifier.width(4.dp))
+        Text(stringResource(label), maxLines = 1)
+    }
+}
+
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun MainShell(model: AppViewModel, state: AppState, appearance: AppearancePreferences, scan: () -> Unit, canScanQr: Boolean = true) {
@@ -59,20 +105,35 @@ internal fun MainShell(model: AppViewModel, state: AppState, appearance: Appeara
             restoreState = true
         }
     }
+    fun open(route: String) {
+        nav.navigate(when (route) { "appearance", "settings" -> route; else -> "platform/detail/$route" })
+    }
     BoxWithConstraints(Modifier.fillMaxSize()) {
         val wide = maxWidth >= 600.dp
+        val carRail = wide && LocalCarMode.current
         val imeOpen = WindowInsets.isImeVisible
         val safeInsets = appSystemInsets
         Row(Modifier.fillMaxSize()) {
             if (wide) {
                 NavigationRail(containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
-                    windowInsets = safeInsets.only(WindowInsetsSides.Vertical + WindowInsetsSides.Start), header = {
-                    BrandMark(Modifier.padding(top = 12.dp, bottom = 24.dp).size(40.dp))
-                }) {
-                    AppTab.entries.forEach { item ->
-                        NavigationRailItem(selected = item == tab, onClick = { navigate(item) },
-                            icon = { Icon(item.icon(), contentDescription = null) }, label = { Text(stringResource(item.label())) })
-                    }
+                    windowInsets = safeInsets.only(WindowInsetsSides.Vertical + WindowInsetsSides.Start),
+                    header = if (carRail) null else {
+                        { BrandMark(Modifier.padding(top = 12.dp, bottom = 24.dp).size(40.dp)) }
+                    },
+                ) {
+                    if (carRail) {
+                        // Keep the footer at the safe bottom, with one scroll range for short windows and IME.
+                        Column(Modifier.fillMaxHeight().imePadding().verticalScroll(rememberScrollState()),
+                            horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.SpaceBetween) {
+                            Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                if (!imeOpen) BrandMark(Modifier.padding(vertical = 12.dp).size(40.dp))
+                                RailTabs(tab, ::navigate)
+                            }
+                            CarRailActions(appearance, model::updateAppearance,
+                                open = { route -> if (nav.currentDestination?.route != route) open(route) },
+                                refreshEnabled = !state.isDemo && !state.refreshing(tab), refresh = model::refresh)
+                        }
+                    } else RailTabs(tab, ::navigate)
                 }
                 VerticalDivider()
             }
@@ -101,7 +162,7 @@ internal fun MainShell(model: AppViewModel, state: AppState, appearance: Appeara
                     AppTab.entries.forEach { item ->
                         navigation(startDestination = "${item.name}/home", route = item.name) {
                             composable("${item.name}/home") {
-                                TabContent(item, state, model, imeOpen, { route -> nav.navigate(when (route) { "appearance", "settings" -> route; else -> "platform/detail/$route" }) }) { ws, sid ->
+                                TabContent(item, state, model, showCarToolbar = LocalCarMode.current && !wide && !imeOpen, open = ::open) { ws, sid ->
                                     model.selectSession(ws, sid); navigate(AppTab.chat)
                                 }
                             }
@@ -126,7 +187,7 @@ internal fun MainShell(model: AppViewModel, state: AppState, appearance: Appeara
 
 @Composable
 @OptIn(ExperimentalMaterial3Api::class)
-private fun TabContent(tab: AppTab, state: AppState, model: AppViewModel, imeOpen: Boolean, open: (String) -> Unit, selectSession: (String, String) -> Unit) {
+private fun TabContent(tab: AppTab, state: AppState, model: AppViewModel, showCarToolbar: Boolean, open: (String) -> Unit, selectSession: (String, String) -> Unit) {
     // Grace period (inspired by Alma's ReconnectingNote) avoids transient startup/tunnel flicker;
     // explicit refresh failures show immediately.
     var recoveryVisible by remember { mutableStateOf(state.refreshFailed && state.showConnectionRecovery) }
@@ -142,7 +203,7 @@ private fun TabContent(tab: AppTab, state: AppState, model: AppViewModel, imeOpe
     }
     val carMode = LocalCarMode.current
     Column(Modifier.fillMaxSize()) {
-        if (carMode && tab == AppTab.chat && !imeOpen) {
+        if (showCarToolbar && tab == AppTab.chat) {
             Row(
                 Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp),
                 verticalAlignment = Alignment.CenterVertically,
@@ -151,7 +212,7 @@ private fun TabContent(tab: AppTab, state: AppState, model: AppViewModel, imeOpe
                 Text(stringResource(R.string.car_app_name), Modifier.weight(1f), style = MaterialTheme.typography.titleMedium)
                 TextButton(
                     onClick = model::refresh,
-                    enabled = !state.isDemo && AppTab.workspaces !in state.refreshingTabs,
+                    enabled = !state.isDemo && !state.refreshing(tab),
                     modifier = Modifier.heightIn(min = 48.dp),
                 ) { Text(stringResource(R.string.platform_refresh)) }
                 TextButton(onClick = { open("appearance") }, modifier = Modifier.heightIn(min = 48.dp)) {
@@ -163,7 +224,7 @@ private fun TabContent(tab: AppTab, state: AppState, model: AppViewModel, imeOpe
             }
         }
         PullToRefreshBox(
-            isRefreshing = (if (tab == AppTab.chat) AppTab.workspaces else tab) in state.refreshingTabs,
+            isRefreshing = state.refreshing(tab),
             onRefresh = model::refresh,
             modifier = Modifier.weight(1f).fillMaxWidth(),
         ) {

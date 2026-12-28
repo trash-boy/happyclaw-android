@@ -64,6 +64,70 @@ class CarVisualComponentsUiTest(private val car: Boolean, private val wide: Bool
         textSize = if (wide) HCTextSizeScale.compact else HCTextSizeScale.standard,
     )
 
+    @Test fun onlyWideCarShellMovesGlobalActionsIntoTheRail() {
+        val view = ComposeView(paparazzi.context).apply { setContent {
+            DesignPreview(PreviewScreen.ShellChat, dark = wide, carMode = car)
+        } }
+        var checked = false
+        frames(view) { frame ->
+            if (frame != 6) return@frames
+            val all = nodes(view)
+            fun label(text: String) = all.filter { node -> node.config.getOrNull(SemanticsProperties.Text)?.any { it.text == text } == true }
+            assertEquals(car && !wide, label("小氪助手").isNotEmpty())
+            assertEquals(car && wide, label("日间").isNotEmpty())
+            assertEquals(car, label("设置").isNotEmpty())
+            assertEquals(car, label("外观").isNotEmpty())
+            val inspector = all.single { it.config.getOrNull(SemanticsProperties.ContentDescription)?.contains("会话检查器") == true }
+            val filter = label("全部").single()
+            if (car && wide) {
+                assertEquals(inspector.boundsInRoot.center.y, filter.boundsInRoot.center.y, 1f)
+                assertTrue(label("设置").single().boundsInRoot.right < filter.boundsInRoot.left)
+            } else {
+                assertTrue(inspector.boundsInRoot.bottom <= filter.boundsInRoot.top)
+            }
+            checked = true
+        }
+        assertTrue(checked)
+    }
+
+    @Test fun leftVoiceActionRequiresACarAndAComposerTarget() {
+        var target by mutableStateOf<String?>(null)
+        val view = ComposeView(paparazzi.context).apply { setContent {
+            val scope = rememberCoroutineScope()
+            val store = remember { WorkflowStore({ null }, { scope }, { AppState() }, {}, {}) }
+            HappyClawTheme(preferences, carMode = car) {
+                FloatingComposer(ChatSessionState(), store, target, true, true, {}, {}, {}, {}, {}, {})
+            }
+        } }
+        var checked = 0
+        frames(view) { frame ->
+            if (frame != 4 && frame != 10) return@frames
+            val all = nodes(view)
+            fun button(label: String) = all.singleOrNull { node ->
+                node.config.getOrNull(SemanticsProperties.Text)?.any { it.text == label } == true ||
+                    node.config.getOrNull(SemanticsProperties.ContentDescription)?.contains(label) == true
+            }?.let { node -> generateSequence(node) { it.parent }.first { it.config.contains(SemanticsActions.OnClick) } }
+            val attach = requireNotNull(button("图片"))
+            val editor = all.single { it.config.contains(SemanticsProperties.EditableText) }.boundsInRoot
+            val voice = button("语音输入")
+            if (car) {
+                requireNotNull(voice)
+                assertEquals(frame == 4, voice.config.contains(SemanticsProperties.Disabled))
+                assertTrue(voice.boundsInRoot.height >= 56f && voice.boundsInRoot.width >= 56f)
+                assertTrue(voice.boundsInRoot.right <= attach.boundsInRoot.left)
+                if (wide) assertTrue(attach.boundsInRoot.right <= editor.left)
+                else assertTrue(editor.bottom <= voice.boundsInRoot.top)
+            } else {
+                assertNull(voice)
+                assertTrue(attach.boundsInRoot.right <= editor.left)
+                assertTrue(editor.right <= requireNotNull(button("发送")).boundsInRoot.left)
+            }
+            target = "workspace#draft"
+            checked++
+        }
+        assertEquals(2, checked)
+    }
+
     @Test fun sizeWarningsAreVisibleInChatAndWorkspaceAcrossLayouts() {
         val base = designPreviewState()
         val chat = ChatSessionState(draft = "保留草稿", images = listOf(io.happyclaw.kit.OutgoingImageAttachment(data = "YQ==")))
