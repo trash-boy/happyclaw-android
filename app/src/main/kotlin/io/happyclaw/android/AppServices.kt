@@ -38,10 +38,7 @@ interface AppSocket : Closeable {
 
 class ApiAppSocket(private val socket: HappyClawWebSocketClient) : AppSocket {
     override val events = socket.events()
-    override fun reconnect() {
-        socket.redialNow()
-        socket.forceReconnect()
-    }
+    override fun reconnect() = socket.reconnect()
     override fun close() = socket.close()
 }
 
