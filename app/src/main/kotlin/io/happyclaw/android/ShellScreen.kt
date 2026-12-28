@@ -23,6 +23,7 @@ import androidx.navigation.NavDestination
 import androidx.navigation.NavGraph.Companion.findStartDestination
 import androidx.navigation.compose.*
 import androidx.navigation.navigation
+import io.happyclaw.design.LocalCarMode
 import io.happyclaw.domain.*
 import kotlinx.coroutines.delay
 
@@ -139,8 +140,9 @@ private fun TabContent(tab: AppTab, state: AppState, model: AppViewModel, imeOpe
             recoveryVisible = true
         }
     }
+    val carMode = LocalCarMode.current
     Column(Modifier.fillMaxSize()) {
-        if (BuildConfig.JITUO && tab == AppTab.chat && !imeOpen) {
+        if (carMode && tab == AppTab.chat && !imeOpen) {
             Row(
                 Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp),
                 verticalAlignment = Alignment.CenterVertically,
@@ -177,7 +179,7 @@ private fun TabContent(tab: AppTab, state: AppState, model: AppViewModel, imeOpe
                     tonalElevation = 2.dp,
                 ) {
                     Row(
-                        Modifier.heightIn(min = if (BuildConfig.JITUO) 48.dp else 40.dp).padding(horizontal = 16.dp, vertical = 8.dp),
+                        Modifier.heightIn(min = if (carMode) 48.dp else 40.dp).padding(horizontal = 16.dp, vertical = 8.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {

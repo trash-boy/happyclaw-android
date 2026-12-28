@@ -20,6 +20,7 @@ import androidx.compose.foundation.selection.selectable
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontFamily
+import io.happyclaw.design.LocalCarMode
 import io.happyclaw.design.LocalHappyClawTokens
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.Image
@@ -86,8 +87,9 @@ internal fun AdaptiveChat(state: AppState, store: WorkflowStore, select: (String
         // Measure available pane width (after NavigationRail) so split-screen / Jituo windows adapt accurately.
         val paneWidth = maxWidth
         val twoPane = paneWidth >= 760.dp
-        val compactHeight = (BuildConfig.JITUO && maxHeight < 520.dp) || maxHeight < 360.dp
-        val collapsibleSidebar = BuildConfig.JITUO || paneWidth < 960.dp
+        val carMode = LocalCarMode.current
+        val compactHeight = (carMode && maxHeight < 520.dp) || maxHeight < 360.dp
+        val collapsibleSidebar = carMode || paneWidth < 960.dp
         val sidebarHidden = collapsibleSidebar && splitListHidden(sidebarPutAway, hasConversation = state.composerKey() != null)
         val sidebarState = remember(twoPane, collapsibleSidebar, sidebarHidden) {
             if (twoPane && collapsibleSidebar) SplitSidebarState(sidebarHidden) { sidebarPutAway = !sidebarPutAway } else null
