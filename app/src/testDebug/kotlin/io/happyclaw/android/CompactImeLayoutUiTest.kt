@@ -32,6 +32,33 @@ class CompactImeLayoutUiTest {
         theme = "android:style/Theme.Material.Light.NoActionBar", snapshotHandler = HtmlReportWriter(),
     )
 
+    @Test fun resizingTheSameShellRestoresSessionSearchAfterSinglePaneMode() {
+        val widths = listOf(1100, 853, 427, 853, 1100)
+        var width by mutableIntStateOf(widths.first())
+        render(widths.size, {
+            SnapshotWindowInsets(landscape = true) {
+                Box(Modifier.width(width.dp)) {
+                    DesignPreview(PreviewScreen.ShellChat, dark = true, previewDraft = "草稿", carMode = true)
+                }
+            }
+        }) { step, nodes ->
+            val fields = nodes.filter { it.config.contains(SemanticsProperties.EditableText) }.sortedBy { it.boundsInRoot.left }
+            assertEquals(if (width == 427) 1 else 2, fields.size)
+            assertEquals("草稿", fields.last().config[SemanticsProperties.EditableText].text)
+            val tabs = nodes.filter { it.config.getOrNull(SemanticsProperties.Role) == Role.Tab }
+            assertEquals(5, tabs.size)
+            if (width == 427) {
+                assertTrue(tabs.all { it.boundsInRoot.top >= fields.last().boundsInRoot.bottom })
+            } else {
+                val search = fields.first()
+                assertTrue(tabs.all { it.boundsInRoot.right <= search.boundsInRoot.left })
+                if (step == 0) search.setText("主对话")
+                else assertEquals("主对话", search.config[SemanticsProperties.EditableText].text)
+            }
+            widths.getOrNull(step + 1)?.let { width = it }
+        }
+    }
+
     @Test fun chatRestoresTheSelectedFilterAndOpenSidebarAfterTyping() {
         var ime by mutableIntStateOf(0)
         render(4, {

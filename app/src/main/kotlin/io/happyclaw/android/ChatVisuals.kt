@@ -226,7 +226,7 @@ internal fun FloatingComposer(chat: ChatSessionState, store: WorkflowStore, targ
         BoxWithConstraints(Modifier.fillMaxWidth()) {
             // In narrow Jituo split-screen windows, place secondary controls on a bottom row
             // (inspired by Alma's ComposerBarLayout) so the text field always retains full width.
-            val stackedCarActions = carMode && maxWidth < 520.dp
+            val stackedCarActions = carMode && (LocalShellWidth.current == ShellWidth.Compact || maxWidth < 520.dp)
             val dictate = if (carMode) rememberCarDictation(store, target) { inputFocus.requestFocus(); keyboard?.show() } else null
             val actionLabel = stringResource(if (stopping) R.string.stop else R.string.send)
             val actionEnabled = stopping || canSendNow
@@ -329,9 +329,13 @@ internal fun FloatingComposer(chat: ChatSessionState, store: WorkflowStore, targ
                             }
                         }
                         if (dictate != null) {
-                            TextButton(onClick = dictate, enabled = hasTarget, modifier = Modifier.heightIn(min = 48.dp)) { Text(stringResource(R.string.car_voice_input)) }
+                            FilledTonalButton(
+                                onClick = dictate,
+                                enabled = hasTarget,
+                                modifier = Modifier.weight(1f).heightIn(min = 56.dp),
+                                contentPadding = PaddingValues(horizontal = 4.dp),
+                            ) { Text(stringResource(R.string.car_voice_input)) }
                         }
-                        Spacer(Modifier.weight(1f))
                         if (chat.streaming && hasDraft) FilledTonalIconButton(onClick = {
                             haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove); send()
                         }, enabled = hasTarget && canSend, modifier = Modifier.size(48.dp)) {

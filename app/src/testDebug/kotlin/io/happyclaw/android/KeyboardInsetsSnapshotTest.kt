@@ -68,18 +68,23 @@ class KeyboardInsetsSnapshotTest(private val dark: Boolean, private val tablet: 
         assertGeometry(requireNotNull(geometry), keyboard = true)
     }
 
-    private data class ShellGeometry(val tabs: Int, val input: Rect, val lowestControl: Float, val atBottom: () -> Boolean)
+    private data class ShellGeometry(
+        val tabs: Int, val input: Rect, val lowestControl: Float, val atBottom: () -> Boolean,
+        val timeline: Rect, val composer: Rect,
+    )
 
     private fun measureShell(root: SemanticsNode): ShellGeometry {
         fun descendants(node: SemanticsNode): List<SemanticsNode> = listOf(node) + node.children.flatMap(::descendants)
         val nodes = descendants(root)
-        val input = nodes.filter { it.config.contains(SemanticsProperties.EditableText) }.maxBy { it.boundsInRoot.right }.boundsInRoot
+        val input = nodes.filter { it.config.contains(SemanticsProperties.EditableText) }.maxBy { it.boundsInRoot.right }
         val controls = nodes.filter { it.config.getOrNull(SemanticsProperties.Text)?.any { text -> text.text in listOf("排队发送", "插队引导") } == true }
         val timeline = nodes.filter { it.config.contains(SemanticsProperties.VerticalScrollAxisRange) }
-            .maxBy { it.boundsInRoot.right }.config[SemanticsProperties.VerticalScrollAxisRange]
+            .maxBy { it.boundsInRoot.right }
+        val scroll = timeline.config[SemanticsProperties.VerticalScrollAxisRange]
         return ShellGeometry(
-            nodes.count { it.config.getOrNull(SemanticsProperties.Role) == Role.Tab }, input,
-            controls.maxOf { it.boundsInRoot.bottom }, { timeline.value() == timeline.maxValue() },
+            nodes.count { it.config.getOrNull(SemanticsProperties.Role) == Role.Tab }, input.boundsInRoot,
+            controls.maxOf { it.boundsInRoot.bottom }, { scroll.value() == scroll.maxValue() },
+            timeline.boundsInRoot, requireNotNull(input.parent).boundsInRoot,
         )
     }
 
@@ -89,6 +94,14 @@ class KeyboardInsetsSnapshotTest(private val dark: Boolean, private val tablet: 
         assertTrue("Input must be fully visible above IME", value.input.top >= 24 && value.input.bottom <= availableBottom)
         assertTrue("Composer's bottom controls must be above IME", value.lowestControl <= availableBottom)
         assertTrue("Following chat must keep the latest message visible", value.atBottom())
+        assertEquals(value.timeline.left, value.composer.left, 1f)
+        assertEquals(value.timeline.right, value.composer.right, 1f)
+        if (tablet) {
+            // At the 1100dp breakpoint the restored sidebar must still leave room for reading.
+            assertTrue("Tablet timeline width ${value.timeline.width}", value.timeline.width in 680f..720f)
+        } else {
+            assertEquals("Phone keeps both 16dp gutters", 393f - 32f, value.timeline.width, 1f)
+        }
     }
 
     companion object {
