@@ -43,6 +43,7 @@ class AppContainer(context: Context) {
         text = { context.applicationContext.getString(it) },
         snapshots = DiskStateSnapshotStore(File(context.cacheDir, "state-v1")),
         networkMonitor = AndroidNetworkMonitor(context.applicationContext),
+        pendingDictations = if (BuildConfig.JITUO) PendingDictationQueue(context.filesDir) else null,
         socketFactory = { ApiAppSocket(HappyClawWebSocketClient(it.serverURL, it.sessionToken, client = http)) })
 }
 

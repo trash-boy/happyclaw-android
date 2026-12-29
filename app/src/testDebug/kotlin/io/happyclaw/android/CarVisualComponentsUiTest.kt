@@ -70,6 +70,38 @@ class CarVisualComponentsUiTest(private val car: Boolean, private val wide: Bool
         textSize = if (wide) HCTextSizeScale.compact else HCTextSizeScale.standard,
     )
 
+    @Test fun carNightSwitchOverridesLightAtNightAndLeavesPhoneUnchanged() {
+        var selection by mutableStateOf(preferences.copy(appearanceMode = HappyClawAppearanceMode.light))
+        val night = java.time.Clock.fixed(java.time.Instant.parse("2026-01-01T18:30:00Z"), java.time.ZoneOffset.UTC)
+        var dark = false
+        val view = ComposeView(paparazzi.context).apply { setContent {
+            HappyClawTheme(selection, carMode = car, clock = night) {
+                dark = io.happyclaw.design.LocalHappyClawTokens.current.isDark
+                AppearanceScreen(selection, { selection = it }, {})
+            }
+        } }
+        var checks = 0
+        frames(view) { frame ->
+            if (frame == 4) {
+                val all = nodes(view)
+                val title = view.context.getString(R.string.car_auto_night)
+                assertEquals(car, all.any { it.config.getOrNull(SemanticsProperties.Text)?.any { text -> text.text == title } == true })
+                assertFalse(dark)
+                if (car) {
+                    val toggle = all.first { it.config.getOrNull(SemanticsProperties.Role) == Role.Switch }
+                    assertTrue(toggle.config[SemanticsActions.OnClick].action!!.invoke())
+                } else selection = selection.copy(carAutoNight = true)
+                checks++
+            } else if (frame == 11) {
+                assertTrue(selection.carAutoNight)
+                assertEquals(car, dark)
+                assertEquals(HappyClawAppearanceMode.light, selection.appearanceMode)
+                checks++
+            }
+        }
+        assertEquals(2, checks)
+    }
+
     @Test fun sizeWarningsAreVisibleInChatAndWorkspaceAcrossLayouts() {
         val base = designPreviewState()
         val chat = ChatSessionState(draft = "保留草稿", images = listOf(io.happyclaw.kit.OutgoingImageAttachment(data = "YQ==")))

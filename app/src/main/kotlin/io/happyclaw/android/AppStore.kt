@@ -58,6 +58,7 @@ class AppStore(
     streamClock: () -> Long = System::currentTimeMillis,
     text: (Int) -> String = { "" },
     private val loginMethods: LoginMethodRepository = MemoryLoginMethodRepository(),
+    private val pendingDictations: PendingDictationQueue? = null,
 ) : Closeable {
     private val mutableState = MutableStateFlow(AppState(restoring = autoRestore))
     val state = mutableState.asStateFlow()
@@ -88,12 +89,14 @@ class AppStore(
             credentialWarningCount = apps.sumOf { a -> a.entries.count { e -> e.expired || e.expiring_soon } })) } }).also { vault = it; if (state.value.wsConnected) it.handle(HappyClawSocketEvent.Connected) }
 
     val workflows = WorkflowStore({ service }, { sessionScope }, { state.value }, { block -> mutableState.update(block) },
-        unauthorized = { expire(R.string.login_expired) }, onMutation = { persistSnapshot() }, clockMs = streamClock, text = text)
+        unauthorized = { expire(R.string.login_expired) }, onMutation = { persistSnapshot() }, clockMs = streamClock,
+        pendingDictations = pendingDictations, text = text)
 
     val platforms = PlatformStore({ service }, { sessionScope }, { state.value }, { block -> mutableState.update(block) },
         unauthorized = { expire(R.string.login_expired) }, clock = streamClock, refreshWorkspaces = { refresh(AppTab.workspaces) })
 
     init {
+        pendingDictations?.let { queue -> scope.launch { queue.watchExpiry() } }
         networkMonitor?.let { monitor ->
             scope.launch {
                 monitor.available.distinctUntilChanged().collect { available ->
@@ -197,9 +200,11 @@ class AppStore(
                 val saved = persistence.withLock { credentials.read() }
                 ensureActive()
                 if (saved == null) {
+                    pendingDictations?.reset()
                     mutableState.update { it.copy(restoring = false) }
                     return@launch
                 }
+                pendingDictations?.restore(saved)
                 activeCredentials = saved
                 val client = serviceFactory(saved.serverURL, saved.sessionToken)
                 service = client
@@ -210,11 +215,7 @@ class AppStore(
                     data = cached ?: StateSnapshot()) }
                 val user = validateSavedSession(client)
                 ensureActive()
-                if (user.username != saved.username) {
-                    persistence.withLock { snapshots.clear(saved) }
-                    mutableState.update { it.copy(data = StateSnapshot()) }
-                }
-                val verified = saved.copy(username = user.username)
+                val verified = verifiedCredentials(saved, user)
                 activeCredentials = verified
                 persistence.withLock { credentials.save(verified) }
                 ensureActive()
@@ -232,6 +233,20 @@ class AppStore(
         }
     }
 
+    private suspend fun verifiedCredentials(saved: ServerCredentials, user: UserPublic): ServerCredentials {
+        val verified = saved.copy(username = user.username)
+        if (user.username != saved.username) {
+            // Invalidate pending recorder callbacks before suspending for snapshot cleanup.
+            workflows.reset()
+            platforms.reset()
+            pendingDictations?.reset(verified)
+            mutableState.update { it.copy(data = StateSnapshot(), workflow = WorkflowState(), platform = PlatformState()) }
+            persistence.withLock { snapshots.clear(saved) }
+            currentCoroutineContext().ensureActive()
+        }
+        return verified
+    }
+
     /** Revalidate the current identity without retiring its shell, drafts, or paginated history. */
     private fun retrySavedSession(): Job? {
         if (retryJob?.isActive == true) return retryJob
@@ -241,13 +256,7 @@ class AppStore(
             try {
                 val user = validateSavedSession(client)
                 ensureActive()
-                if (user.username != saved.username) {
-                    persistence.withLock { snapshots.clear(saved) }
-                    workflows.reset()
-                    platforms.reset()
-                    mutableState.update { it.copy(data = StateSnapshot(), workflow = WorkflowState(), platform = PlatformState()) }
-                }
-                val verified = saved.copy(username = user.username)
+                val verified = verifiedCredentials(saved, user)
                 persistence.withLock { credentials.save(verified) }
                 ensureActive()
                 activeCredentials = verified
@@ -379,6 +388,7 @@ class AppStore(
     }
 
     private fun connect(saved: ServerCredentials, user: UserPublic) {
+        pendingDictations?.reset(saved)
         activeCredentials = saved
         mutableState.update { it.copy(serverURL = saved.serverURL, connection = ConnectionState.connected,
             currentUser = user, mfaChallenge = null, authError = null) }
@@ -426,6 +436,7 @@ class AppStore(
 
     /** Returning from background suspension (mirrors Apple's HCReconnectPlan): cycle half-open sockets or retry offline. */
     fun onForeground() {
+        pendingDictations?.prune()
         if (!wasSuspended) return
         wasSuspended = false
         recoverConnection(networkChanged = false)
@@ -542,6 +553,7 @@ class AppStore(
     fun signOut(): Job {
         val wasDemo = state.value.isDemo
         val saved = activeCredentials
+        pendingDictations?.reset()
         val old = retire()
         // Cleanup has application lifetime and completes before any later credential save.
         return scope.launch(start = CoroutineStart.UNDISPATCHED) {
@@ -557,6 +569,7 @@ class AppStore(
 
     private suspend fun expire(message: Int) {
         val saved = activeCredentials
+        pendingDictations?.reset()
         val old = retire()
         old?.close()
         mutableState.update { it.copy(authError = AppMessage(message)) }

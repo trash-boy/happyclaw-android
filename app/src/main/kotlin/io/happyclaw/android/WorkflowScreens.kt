@@ -257,6 +257,13 @@ internal fun ColumnScope.ChatConversation(
             ActionIcon(Icons.Rounded.Tune, stringResource(R.string.inspector)) { inspector = true }
         }
     }
+    if (LocalCarMode.current && !state.isDemo) {
+        PendingDictationBar(
+            store, key, generation,
+            connected = !state.offline && state.currentUser != null,
+            supported = ServerCapability.audioTranscribe !in state.workflow.unsupported,
+        )
+    }
     if (hasAutomations && !compactIme) {
         Column(modifier = Modifier.fillMaxWidth().padding(top = 4.dp)) {
             Row(

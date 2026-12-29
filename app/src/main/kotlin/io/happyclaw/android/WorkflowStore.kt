@@ -115,6 +115,7 @@ class WorkflowStore(
     private val unauthorized: suspend () -> Unit,
     private val onMutation: () -> Unit = {},
     private val clockMs: () -> Long = System::currentTimeMillis,
+    internal val pendingDictations: PendingDictationQueue? = null,
     private val text: (Int) -> String = { "" },
 ) {
     private var imageLoader: Pair<String, CachedMarkdownImageLoader>? = null

@@ -338,14 +338,10 @@ val LocalCarMode = staticCompositionLocalOf { false }
 fun HappyClawTheme(
     preferences: AppearancePreferences = AppearancePreferences(),
     carMode: Boolean = false,
+    clock: java.time.Clock = java.time.Clock.systemDefaultZone(),
     content: @Composable () -> Unit,
 ) {
-    val dark =
-        when (preferences.appearanceMode) {
-            HappyClawAppearanceMode.system -> isSystemInDarkTheme()
-            HappyClawAppearanceMode.dark -> true
-            HappyClawAppearanceMode.light -> false
-        }
+    val dark = preferences.resolveDark(isSystemInDarkTheme(), carMode, clock)
     val tokens = HappyClawColorTokens.resolve(preferences.resolvedScheme(dark), dark)
     val accent =
         preferences.brandAccentPreset.hex?.let { Color(android.graphics.Color.parseColor(it)) }

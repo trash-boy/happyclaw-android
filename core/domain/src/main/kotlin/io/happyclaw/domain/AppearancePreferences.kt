@@ -1,5 +1,7 @@
 package io.happyclaw.domain
 
+import java.time.Clock
+import java.time.LocalTime
 import kotlinx.serialization.Serializable
 
 @Serializable
@@ -16,7 +18,20 @@ data class AppearancePreferences(
     var wrapsCodeLines: Boolean = false,
     var codeFontSize: Double = 13.0,
     var brandAccentPreset: HCBrandAccentPreset = HCBrandAccentPreset.themeDefault,
+    var carAutoNight: Boolean = false,
 ) {
+    fun resolveDark(systemDark: Boolean, carMode: Boolean, clock: Clock = Clock.systemDefaultZone()): Boolean {
+        if (carMode && carAutoNight) {
+            val time = LocalTime.now(clock)
+            if (time >= LocalTime.of(18, 30) || time < LocalTime.of(6, 30)) return true
+        }
+        return when (appearanceMode) {
+            HappyClawAppearanceMode.system -> systemDark
+            HappyClawAppearanceMode.dark -> true
+            HappyClawAppearanceMode.light -> false
+        }
+    }
+
     init {
         codeFontSize = codeFontSize.coerceIn(codeFontSizeRange)
     }
