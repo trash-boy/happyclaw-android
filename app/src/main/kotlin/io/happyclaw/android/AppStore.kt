@@ -88,9 +88,11 @@ class AppStore(
     // Keep credentials in the suspended caller. Match the exact prompt even on same-origin retries.
     private suspend fun askCleartext(origin: String, audioUpload: Boolean): Boolean {
         currentCoroutineContext().ensureActive()
-        if (state.value.cleartextPrompt != null) return false
         val prompt = CleartextPrompt(origin, audioUpload)
-        mutableState.update { it.copy(cleartextPrompt = prompt) }
+        val installed = mutableState.updateAndGet {
+            if (it.cleartextPrompt == null) it.copy(cleartextPrompt = prompt) else it
+        }
+        if (installed.cleartextPrompt !== prompt) return false
         return try { prompt.answer.await() } finally { clearPrompt(prompt) }
     }
 

@@ -7,6 +7,7 @@ import java.io.File
 import java.io.IOException
 import java.nio.file.Files
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.CyclicBarrier
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
@@ -192,6 +193,43 @@ class CarDictationTest {
             assertTrue(messages.isEmpty())
         }
         assertEquals(api.transcribeResponse.text, store.state.value.activeChat().draft)
+    }
+
+    @Test fun concurrentRecordingsCannotReplaceOrShareAnUploadPrompt() = runTest {
+        val store = newStore()
+        store.signIn("nas.local", "alice", "pw"); runCurrent()
+        store.answerCleartext(checkNotNull(store.state.value.cleartextPrompt), true); advanceUntilIdle()
+
+        val recordings = listOf(byteArrayOf(1), byteArrayOf(2))
+        val start = CyclicBarrier(recordings.size)
+        val declined = CompletableDeferred<Int>()
+        val uploadCount = AtomicInteger()
+        api.beforeTranscribe = { uploadCount.incrementAndGet() }
+        // Race the two undispatched confirmation requests on separate threads. Bound both waits
+        // so a lost prompt fails the test even if neither caller ever receives a decision.
+        withContext(Dispatchers.IO) {
+            withTimeout(5_000) {
+                val uploads = recordings.mapIndexed { index, bytes ->
+                    async {
+                        start.await(5, TimeUnit.SECONDS)
+                        try {
+                            store.workflows.transcribeDictationAudio(bytes)
+                        } catch (_: AudioUploadDeclined) {
+                            assertTrue(declined.complete(index))
+                        }
+                    }
+                }
+                val rejected = declined.await()
+                val prompt = checkNotNull(store.state.value.cleartextPrompt)
+                assertTrue(prompt.audioUpload)
+                assertNull(api.lastAudioBytes)
+                store.answerCleartext(prompt, true)
+                uploads.awaitAll()
+                assertEquals(1, uploadCount.get())
+                assertArrayEquals(recordings[1 - rejected], api.lastAudioBytes)
+                assertNull(store.state.value.cleartextPrompt)
+            }
+        }
     }
 
     @Test fun cancellingRecordingBeforeQueuedConsentResumesDoesNotUpload() = runTest {
