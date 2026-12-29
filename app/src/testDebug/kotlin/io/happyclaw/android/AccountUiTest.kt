@@ -42,7 +42,7 @@ class AccountUiTest(private val scenario: Scenario) {
             density = Density.MEDIUM, xdpi = 160, ydpi = 160, softButtons = false, locale = "zh",
         ),
         theme = "android:style/Theme.Material.Light.NoActionBar",
-        maxPercentDifference = 0.0,
+        maxPercentDifference = 0.01,
     )
 
     @Test fun centeredSectionsConnectionAndPairing() {

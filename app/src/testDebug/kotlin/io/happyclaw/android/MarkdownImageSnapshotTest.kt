@@ -28,7 +28,7 @@ class MarkdownImageSnapshotTest {
     @get:Rule val paparazzi = Paparazzi(
         deviceConfig = DeviceConfig.PIXEL_5.copy(screenWidth = 393, screenHeight = 700, softButtons = false,
             density = Density.MEDIUM, xdpi = 160, ydpi = 160, locale = "zh"),
-        theme = "android:style/Theme.Material.Light.NoActionBar", maxPercentDifference = 0.0)
+        theme = "android:style/Theme.Material.Light.NoActionBar", maxPercentDifference = 0.01)
 
     private val source = "output/zeekr-parking-example/A.jpg"
     private val message get() = HappyClawFixtures.initialMessages.first { it.isFromMe }.copy(

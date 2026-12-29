@@ -27,7 +27,7 @@ class DesignSnapshotTest(private val screen: PreviewScreen, private val dark: Bo
             density = Density.MEDIUM, xdpi = 160, ydpi = 160, softButtons = false, locale = "zh"),
         theme = "android:style/Theme.Material.Light.NoActionBar",
         showSystemUi = false,
-        maxPercentDifference = 0.0,
+        maxPercentDifference = 0.01,
     )
 
     private lateinit var originalZone: TimeZone

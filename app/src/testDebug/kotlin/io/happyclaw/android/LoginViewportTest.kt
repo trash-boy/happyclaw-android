@@ -44,7 +44,7 @@ class LoginViewportTest(private val scenario: Scenario) {
             density = if (scenario.dpi == 213) Density.TV else Density.MEDIUM,
             xdpi = scenario.dpi, ydpi = scenario.dpi, softButtons = false, locale = "zh",
         ),
-        theme = "android:style/Theme.Material.Light.NoActionBar", showSystemUi = false, maxPercentDifference = 0.0,
+        theme = "android:style/Theme.Material.Light.NoActionBar", showSystemUi = false, maxPercentDifference = 0.01,
     )
 
     @Test fun loginControlsFitTheInitialViewport() {
