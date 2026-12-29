@@ -212,6 +212,19 @@ class PlatformStore(
             edit { it.copy(runs = it.runs + (id to it.runs[id].orEmpty().map { r -> if (r.id in unread) r.copy(readAt = java.time.Instant.now().toString()) else r })) }
         }
     }
+    /** Join the hub's in-flight refresh, then freeze one playlist even if socket events arrive. */
+    internal suspend fun commuteBriefing(): List<CarBriefingItem> {
+        val identity = state().identity
+        if (!state().offline) {
+            val pending = jobs["inbox"] ?: if ("inbox" !in state().platform.completed) inbox() else null
+            pending?.join()
+        }
+        val snapshot = state()
+        if (identity != snapshot.identity) return emptyList()
+        val queue = withContext(Dispatchers.Default) { snapshot.briefingItems() }
+        return if (identity == state().identity) queue else emptyList()
+    }
+
     fun inbox(force: Boolean = false) = command("inbox") {
         if (!state().isDemo) refreshWorkspaces()?.join()
         load(PlatformDestination.workItems, force)?.join()

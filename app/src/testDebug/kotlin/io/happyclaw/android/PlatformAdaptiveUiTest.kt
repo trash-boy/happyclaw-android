@@ -24,6 +24,8 @@ import com.android.resources.Density
 import com.android.resources.ScreenOrientation
 import io.happyclaw.design.HappyClawTheme
 import io.happyclaw.domain.AppearancePreferences
+import io.happyclaw.domain.CarBriefingItem
+import io.happyclaw.domain.HappyClawAppearanceMode
 import org.junit.Assert.*
 import org.junit.Rule
 import org.junit.Test
@@ -37,6 +39,44 @@ class PlatformAdaptiveUiTest {
         theme = "android:style/Theme.Material.Light.NoActionBar",
         snapshotHandler = HtmlReportWriter(),
     )
+
+    @Test fun commuteBriefingReflowsLargeControlsAndShowsProgressAndEmptyState() {
+        val cards = listOf(CarBriefingItem("晨报", "早安"), CarBriefingItem("安排", "请查收"))
+        var step by mutableIntStateOf(0)
+        render(3, {
+            val wide = step == 0
+            val mode = if (wide) HappyClawAppearanceMode.dark else HappyClawAppearanceMode.light
+            HappyClawTheme(AppearancePreferences(appearanceMode = mode), carMode = true) {
+                Box(Modifier.width(if (wide) 1100.dp else 393.dp)) {
+                    CarBriefingContent(if (step == 2) emptyList() else cards,
+                        BriefingPlayback(index = step.coerceAtMost(1), playing = wide, rate = if (wide) 1f else 1.25f),
+                        {}, {}, {}, { step++ }, { step++ })
+                }
+            }
+        }) { frame, nodes ->
+            if (frame == 2) {
+                assertTrue(nodes.any { it.hasText("暂无待播内容，祝您一路顺风！") })
+                assertFalse(nodes.any { it.hasText("播放") })
+            } else {
+                val wide = frame == 0
+                assertTrue(nodes.any { it.hasText(if (wide) "1 / 2" else "2 / 2") })
+                assertTrue(nodes.any { it.hasText(cards[frame].title) })
+                val play = nodes.clickable(if (wide) "暂停" else "播放")
+                val rate = nodes.clickable(if (wide) "语速 1.0x" else "语速 1.25x")
+                val previous = nodes.clickable("上一条")
+                val next = nodes.clickable("下一条")
+                assertEquals(wide, previous.config.contains(SemanticsProperties.Disabled))
+                assertEquals(!wide, next.config.contains(SemanticsProperties.Disabled))
+                for (item in listOf(play, rate, previous, next)) {
+                    assertTrue(item.boundsInRoot.height >= 80f)
+                    assertTrue(item.boundsInRoot.right <= if (wide) 1100f else 393f)
+                }
+                if (wide) assertEquals(play.boundsInRoot.top, next.boundsInRoot.top, 1f)
+                else assertTrue(next.boundsInRoot.top > play.boundsInRoot.bottom)
+                assertTrue((if (wide) next else rate).config[SemanticsActions.OnClick].action!!.invoke())
+            }
+        }
+    }
 
     @Test fun hubReflowsWithinTheSameLandscapeWindow() {
         val state = designPreviewState()

@@ -13,6 +13,12 @@ class PlainTextPreviewTest {
         assertEquals("示例 val x = a * b; `value`", plainTextPreview("示例\n\n```kotlin\nval x = a * b;\n```\n\n`` `value` ``"))
     }
 
+    @Test fun omittingBlocksForSpeechPreservesInlineTextAndLeavesSessionPreviewsUnchanged() {
+        val markdown = "检查 `main`\n\n    debug()\n\n```kt\nrun()\n```\n\n完成 ```trace```"
+        assertEquals("检查 main 完成", plainTextPreview(markdown, omitCodeBlocks = true))
+        assertEquals("检查 main debug() run() 完成 trace", plainTextPreview(markdown))
+    }
+
     @Test fun flattensHeadingsQuotesListsAndWhitespace() {
         assertEquals("标题 引用 第一项 第二项", plainTextPreview("# 标题\n\n> 引用\n\n- 第一项\n- 第二项\n"))
         assertEquals("待办 完成", plainTextPreview("- [ ] 待办\n- [x] 完成"))

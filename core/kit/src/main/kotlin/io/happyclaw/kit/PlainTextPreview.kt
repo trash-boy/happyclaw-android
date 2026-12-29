@@ -8,8 +8,8 @@ import org.intellij.markdown.flavours.gfm.GFMTokenTypes
 import org.intellij.markdown.html.entities.Entities
 import org.intellij.markdown.parser.MarkdownParser
 
-/** One-line session preview. Parse markup so literal punctuation and code survive unchanged. */
-fun plainTextPreview(source: String): String {
+/** Session previews retain code by default. Speech can omit blocks while keeping short inline spans. */
+fun plainTextPreview(source: String, omitCodeBlocks: Boolean = false): String {
     val markdown = cjkFriendlyMarkdown(source)
     if (markdown.isBlank()) return ""
     val root = MarkdownParser(GFMFlavourDescriptor()).buildMarkdownTreeFromString(markdown)
@@ -50,16 +50,24 @@ fun plainTextPreview(source: String): String {
             Elements.CODE_SPAN -> {
                 val source = raw(node)
                 val delimiterLength = source.takeWhile { it == '`' }.length
+                // A single-line ```snippet``` is parsed as a span.
+                if (omitCodeBlocks && delimiterLength >= 3) {
+                    plain.append(' ')
+                    return
+                }
                 val code = source.drop(delimiterLength).dropLast(delimiterLength).replace('\n', ' ')
                 plain.append(if (code.startsWith(' ') && code.endsWith(' ') && code.isNotBlank()) code.drop(1).dropLast(1) else code)
                 return
             }
-            Elements.CODE_FENCE -> {
-                node.children.filter { it.type == Tokens.CODE_FENCE_CONTENT || it.type == Tokens.EOL }.forEach { plain.append(raw(it)) }
+            Elements.CODE_FENCE, Elements.CODE_BLOCK -> {
+                if (!omitCodeBlocks) {
+                    if (node.type == Elements.CODE_BLOCK) plain.append(raw(node))
+                    else node.children.filter { it.type == Tokens.CODE_FENCE_CONTENT || it.type == Tokens.EOL }
+                        .forEach { plain.append(raw(it)) }
+                }
                 plain.append(' ')
                 return
             }
-            Elements.CODE_BLOCK -> { plain.append(raw(node)); plain.append(' '); return }
             Tokens.EMPH -> if (node.parent?.type == Elements.EMPH || node.parent?.type == Elements.STRONG) return
             GFMTokenTypes.TILDE -> if (node.parent?.type == org.intellij.markdown.flavours.gfm.GFMElementTypes.STRIKETHROUGH) return
             Tokens.EXCLAMATION_MARK -> if (node.parent?.type == Elements.IMAGE) return

@@ -16,17 +16,19 @@ import kotlinx.coroutines.flow.asStateFlow
 internal interface ReplySpeechEngine {
     val maxLength: Int
     suspend fun awaitReady(): Boolean
+    fun setRate(rate: Float): Boolean = rate == 1f
     suspend fun speak(text: String): Boolean
     fun stop()
     fun shutdown()
 }
 
-private class AndroidReplySpeechEngine(context: Context) : ReplySpeechEngine {
+internal class AndroidReplySpeechEngine(context: Context) : ReplySpeechEngine {
     private val ready = CompletableDeferred<Boolean>()
     private val tts = TextToSpeech(context) { ready.complete(it == TextToSpeech.SUCCESS) }
     private var sequence = 0L
     override val maxLength get() = TextToSpeech.getMaxSpeechInputLength()
     override suspend fun awaitReady() = ready.await()
+    override fun setRate(rate: Float) = tts.setSpeechRate(rate) == TextToSpeech.SUCCESS
 
     override suspend fun speak(text: String): Boolean {
         // Binder callbacks can arrive on different threads, even after a new listener is installed.
@@ -73,14 +75,21 @@ internal class ReplySpeechController(
 
     fun toggle(id: String, text: String) {
         if (disposed || paused || !scope.isActive || text.isBlank()) return
-        val stopping = activeId.value == id
+        if (activeId.value == id) stopPlayback() else play(id, text)
+    }
+
+    fun stop() = stopPlayback(release = true)
+
+    fun play(id: String, text: String, rate: Float? = null, onDone: () -> Unit = {}) {
+        if (disposed || paused || !scope.isActive || text.isBlank()) return
         if (playback != null) stopPlayback()
-        if (stopping) return
         mutableActiveId.value = id
         val job = scope.launch(start = CoroutineStart.LAZY) {
             try {
                 val voice = engine ?: createEngine().also { engine = it }
                 check(withTimeoutOrNull(10_000) { voice.awaitReady() } == true)
+                ensureActive()
+                if (rate != null) check(voice.setRate(rate))
                 val limit = voice.maxLength
                 check(limit >= 2)
                 var start = 0
@@ -102,12 +111,15 @@ internal class ReplySpeechController(
                 ensureActive()
                 stopEngine(release = true)
                 unavailable()
+                return@launch
             } finally {
                 if (playback === coroutineContext.job) {
                     playback = null
                     mutableActiveId.value = null
                 }
             }
+            ensureActive()
+            onDone()
         }
         playback = job
         job.start()

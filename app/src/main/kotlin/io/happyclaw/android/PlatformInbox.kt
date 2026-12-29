@@ -1,10 +1,28 @@
 package io.happyclaw.android
 
+import io.happyclaw.domain.BriefingInboxItem
+import io.happyclaw.domain.CarCommuteBriefingBuilder
 import io.happyclaw.kit.*
 
 internal enum class InboxKind { question, approval, failure, running }
 internal enum class InboxTarget { session, workItem, automation }
 internal data class PlatformInboxItem(val id: String, val kind: InboxKind, val title: String?, val subtitle: String, val target: InboxTarget, val key: String)
+
+internal fun AppState.briefingItems() = CarCommuteBriefingBuilder.build(
+    automations = data.automations,
+    runs = platform.runs,
+    messages = workflow.chats.values.asSequence().flatMap { it.messages }.asIterable(),
+    inbox = inboxItems().mapNotNull { item ->
+        val kind = when (item.kind) {
+            InboxKind.question -> BriefingInboxItem.Kind.Question
+            InboxKind.approval -> BriefingInboxItem.Kind.Approval
+            InboxKind.failure -> BriefingInboxItem.Kind.Failure
+            InboxKind.running -> return@mapNotNull null
+        }
+        BriefingInboxItem(kind, item.title, item.subtitle, item.key.takeIf { item.target == InboxTarget.workItem })
+    },
+    workItems = workflow.workItems,
+)
 
 /** Apple PendingInbox ordering, deduplication, settled questions and unread failures. */
 internal fun AppState.inboxItems(): List<PlatformInboxItem> {
