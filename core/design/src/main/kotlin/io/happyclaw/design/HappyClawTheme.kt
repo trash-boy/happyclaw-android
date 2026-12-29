@@ -8,9 +8,11 @@ import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.lerp
 import io.happyclaw.domain.*
 
 data class HappyClawColorTokens(
+    val scheme: HappyClawColorScheme,
     val canvas: Color,
     val surface: Color,
     val elevated: Color,
@@ -32,6 +34,7 @@ data class HappyClawColorTokens(
             when (scheme to isDark) {
                 HappyClawColorScheme.orange to false ->
                     HappyClawColorTokens(
+                        scheme = scheme,
                         canvas = Color(0xFFFAF9F5),
                         surface = Color(0xFFF0EEE6),
                         elevated = Color(0xFFFDFCFA),
@@ -50,6 +53,7 @@ data class HappyClawColorTokens(
                     )
                 HappyClawColorScheme.orange to true ->
                     HappyClawColorTokens(
+                        scheme = scheme,
                         canvas = Color(0xFF1A1917),
                         surface = Color(0xFF252320),
                         elevated = Color(0xFF2E2B27),
@@ -68,6 +72,7 @@ data class HappyClawColorTokens(
                     )
                 HappyClawColorScheme.teal to false ->
                     HappyClawColorTokens(
+                        scheme = scheme,
                         canvas = Color(0xFFF8FAFC),
                         surface = Color(0xFFEFF4F8),
                         elevated = Color(0xFFFFFFFF),
@@ -86,6 +91,7 @@ data class HappyClawColorTokens(
                     )
                 HappyClawColorScheme.teal to true ->
                     HappyClawColorTokens(
+                        scheme = scheme,
                         canvas = Color(0xFF0F172A),
                         surface = Color(0xFF172236),
                         elevated = Color(0xFF1E293B),
@@ -104,6 +110,7 @@ data class HappyClawColorTokens(
                     )
                 HappyClawColorScheme.neutral to false ->
                     HappyClawColorTokens(
+                        scheme = scheme,
                         canvas = Color(0xFFFAFAFA),
                         surface = Color(0xFFF2F2F4),
                         elevated = Color(0xFFFFFFFF),
@@ -122,6 +129,7 @@ data class HappyClawColorTokens(
                     )
                 HappyClawColorScheme.neutral to true ->
                     HappyClawColorTokens(
+                        scheme = scheme,
                         canvas = Color(0xFF0C0C0E),
                         surface = Color(0xFF16161A),
                         elevated = Color(0xFF1F1F24),
@@ -140,6 +148,7 @@ data class HappyClawColorTokens(
                     )
                 HappyClawColorScheme.paper to false ->
                     HappyClawColorTokens(
+                        scheme = scheme,
                         canvas = Color(0xFFF8F4EC),
                         surface = Color(0xFFEFE9DD),
                         elevated = Color(0xFFFCF9F3),
@@ -158,6 +167,7 @@ data class HappyClawColorTokens(
                     )
                 HappyClawColorScheme.paper to true ->
                     HappyClawColorTokens(
+                        scheme = scheme,
                         canvas = Color(0xFF1F1E1C),
                         surface = Color(0xFF2A2926),
                         elevated = Color(0xFF33312D),
@@ -176,6 +186,7 @@ data class HappyClawColorTokens(
                     )
                 HappyClawColorScheme.midnight to false ->
                     HappyClawColorTokens(
+                        scheme = scheme,
                         canvas = Color(0xFFF5F7FC),
                         surface = Color(0xFFE9EDF7),
                         elevated = Color(0xFFFFFFFF),
@@ -194,6 +205,7 @@ data class HappyClawColorTokens(
                     )
                 HappyClawColorScheme.midnight to true ->
                     HappyClawColorTokens(
+                        scheme = scheme,
                         canvas = Color(0xFF080B1F),
                         surface = Color(0xFF121734),
                         elevated = Color(0xFF1A2044),
@@ -212,6 +224,7 @@ data class HappyClawColorTokens(
                     )
                 HappyClawColorScheme.ocean to false ->
                     HappyClawColorTokens(
+                        scheme = scheme,
                         canvas = Color(0xFFF3F8FA),
                         surface = Color(0xFFE4F0F5),
                         elevated = Color(0xFFFFFFFF),
@@ -230,6 +243,7 @@ data class HappyClawColorTokens(
                     )
                 HappyClawColorScheme.ocean to true ->
                     HappyClawColorTokens(
+                        scheme = scheme,
                         canvas = Color(0xFF08141B),
                         surface = Color(0xFF102029),
                         elevated = Color(0xFF162B36),
@@ -248,6 +262,7 @@ data class HappyClawColorTokens(
                     )
                 HappyClawColorScheme.iris to false ->
                     HappyClawColorTokens(
+                        scheme = scheme,
                         canvas = Color(0xFFF8F5FC),
                         surface = Color(0xFFEEE8F7),
                         elevated = Color(0xFFFFFFFF),
@@ -266,6 +281,7 @@ data class HappyClawColorTokens(
                     )
                 HappyClawColorScheme.iris to true ->
                     HappyClawColorTokens(
+                        scheme = scheme,
                         canvas = Color(0xFF100C1C),
                         surface = Color(0xFF1C162C),
                         elevated = Color(0xFF261F3B),
@@ -285,6 +301,18 @@ data class HappyClawColorTokens(
                 else -> error("Unregistered HappyClaw palette")
             }
     }
+
+    val cardCornerRadius get() = scheme.cardCornerRadius.dp
+    val bubbleCornerRadius get() = scheme.bubbleCornerRadius.dp
+    val borderOpacity get() = scheme.borderOpacity.toFloat()
+
+    internal fun shapes() = Shapes(
+        extraSmall = RoundedCornerShape(8.dp),
+        small = RoundedCornerShape(minOf(12.dp, cardCornerRadius)),
+        medium = RoundedCornerShape(cardCornerRadius),
+        large = RoundedCornerShape(bubbleCornerRadius),
+        extraLarge = RoundedCornerShape(28.dp),
+    )
 
     fun colorScheme(): ColorScheme {
         // Match HappyClawPalette.onAccent, including the dark monochrome exception.
@@ -310,17 +338,19 @@ data class HappyClawColorTokens(
             surfaceVariant = elevated,
             onSurfaceVariant = textSecondary,
             surfaceTint = accent,
-            outline = border,
-            outlineVariant = border,
+            outline = textMuted,
+            outlineVariant = border.copy(alpha = borderOpacity),
             error = danger,
             onError = canvas,
             surfaceDim = canvas,
             surfaceBright = elevated,
-            surfaceContainerLowest = canvas,
-            surfaceContainerLow = surface,
+            // Higher M3 containers get darker in light mode and lighter in dark mode.
+            // The light palettes reserve elevated for the brightest paper surface.
+            surfaceContainerLowest = if (isDark) canvas else elevated,
+            surfaceContainerLow = lerp(canvas, surface, .5f),
             surfaceContainer = surface,
-            surfaceContainerHigh = elevated,
-            surfaceContainerHighest = elevated,
+            surfaceContainerHigh = if (isDark) lerp(surface, elevated, .5f) else lerp(surface, border, 1f / 3f),
+            surfaceContainerHighest = if (isDark) elevated else lerp(surface, border, 2f / 3f),
         )
     }
 }
@@ -346,14 +376,17 @@ fun HappyClawTheme(
             HappyClawAppearanceMode.dark -> true
             HappyClawAppearanceMode.light -> false
         }
-    val tokens = HappyClawColorTokens.resolve(preferences.resolvedScheme(dark), dark)
-    val accent =
-        preferences.brandAccentPreset.hex?.let { Color(android.graphics.Color.parseColor(it)) }
-            ?: tokens.accent
+    val scheme = preferences.resolvedScheme(dark)
+    val accentHex = preferences.brandAccentPreset.hex
+    val tokens = remember(scheme, dark, accentHex) {
+        val palette = HappyClawColorTokens.resolve(scheme, dark)
+        val accent = accentHex?.let { Color(android.graphics.Color.parseColor(it)) } ?: palette.accent
+        palette.copy(accent = accent, accentSoft = accent.copy(alpha = if (dark) .18f else .13f))
+    }
     CompositionLocalProvider(
         LocalCarMode provides carMode,
-        LocalHappyClawTokens provides tokens.copy(accent = accent, accentSoft = accent.copy(alpha = if (dark) .18f else .13f)),
-        LocalHappyClawBrandAccent provides accent,
+        LocalHappyClawTokens provides tokens,
+        LocalHappyClawBrandAccent provides tokens.accent,
     ) {
         val font = when (preferences.fontFamily) {
             HCFontFamily.system -> FontFamily.Default
@@ -364,9 +397,12 @@ fun HappyClawTheme(
         val typography = remember(font, preferences.textSize, carMode) {
             happyClawTypography(font, preferences.textSize.multiplier.toFloat(), carMode)
         }
-        MaterialTheme(colorScheme = tokens.copy(accent = accent, accentSoft = accent.copy(alpha = if (dark) .18f else .13f)).colorScheme(), typography = typography,
-            shapes = Shapes(extraSmall = RoundedCornerShape(8.dp), small = RoundedCornerShape(12.dp),
-                medium = RoundedCornerShape(12.dp), large = RoundedCornerShape(24.dp), extraLarge = RoundedCornerShape(28.dp)), content = content)
+        MaterialTheme(
+            colorScheme = remember(tokens) { tokens.colorScheme() },
+            typography = typography,
+            shapes = remember(scheme) { tokens.shapes() },
+            content = content,
+        )
     }
 }
 

@@ -8,6 +8,7 @@ import androidx.activity.OnBackPressedDispatcher
 import androidx.activity.OnBackPressedDispatcherOwner
 import androidx.activity.compose.LocalOnBackPressedDispatcherOwner
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Dns
 import androidx.compose.material3.MaterialTheme
@@ -33,6 +34,7 @@ import app.cash.paparazzi.Paparazzi
 import com.android.resources.Density
 import com.android.resources.ScreenOrientation
 import io.happyclaw.design.HappyClawTheme
+import io.happyclaw.design.LocalHappyClawTokens
 import io.happyclaw.domain.*
 import io.happyclaw.kit.ContextUsage
 import io.happyclaw.kit.CredentialApp
@@ -66,6 +68,41 @@ class CarVisualComponentsUiTest(private val car: Boolean, private val wide: Bool
         appearanceMode = if (wide) HappyClawAppearanceMode.dark else HappyClawAppearanceMode.light,
         textSize = if (wide) HCTextSizeScale.compact else HCTextSizeScale.standard,
     )
+
+    @Test fun switchingAppearanceUpdatesLocalTokensAndMaterialShapesTogether() {
+        var prefs by mutableStateOf(preferences.copy(
+            separateLightDarkThemes = true,
+            lightColorScheme = HappyClawColorScheme.neutral,
+            darkColorScheme = HappyClawColorScheme.iris,
+            brandAccentPreset = HCBrandAccentPreset.cobalt,
+        ))
+        val seen = mutableSetOf<HappyClawColorScheme>()
+        val view = ComposeView(paparazzi.context).apply { setContent {
+            HappyClawTheme(prefs, carMode = car) {
+                val tokens = LocalHappyClawTokens.current
+                val shapes = MaterialTheme.shapes
+                val colors = MaterialTheme.colorScheme
+                val dark = prefs.appearanceMode == HappyClawAppearanceMode.dark
+                val expected = if (dark) HappyClawColorScheme.iris else HappyClawColorScheme.neutral
+                SideEffect {
+                    assertEquals(dark, tokens.isDark)
+                    assertEquals(expected, tokens.scheme)
+                    assertEquals(RoundedCornerShape(expected.cardCornerRadius.dp), shapes.medium)
+                    assertEquals(RoundedCornerShape(expected.bubbleCornerRadius.dp), shapes.large)
+                    assertEquals(tokens.border.copy(alpha = expected.borderOpacity.toFloat()), colors.outlineVariant)
+                    assertEquals(tokens.accent, colors.primary)
+                    seen += expected
+                }
+                PaperCard { MetaChip(tokens.scheme.displayName) }
+            }
+        } }
+        frames(view) { frame ->
+            if (frame == 5) prefs = prefs.copy(
+                appearanceMode = if (wide) HappyClawAppearanceMode.light else HappyClawAppearanceMode.dark,
+            )
+        }
+        assertEquals(setOf(HappyClawColorScheme.neutral, HappyClawColorScheme.iris), seen)
+    }
 
     @Test fun sizeWarningsAreVisibleInChatAndWorkspaceAcrossLayouts() {
         val base = designPreviewState()

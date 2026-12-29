@@ -5,8 +5,10 @@ import android.widget.FrameLayout
 import app.cash.paparazzi.DeviceConfig
 import app.cash.paparazzi.Paparazzi
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
@@ -17,9 +19,11 @@ import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsNode
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.semantics.getOrNull
+import androidx.compose.ui.unit.dp
 import com.android.resources.Density
 import com.android.resources.ScreenOrientation
 import io.happyclaw.design.HappyClawTheme
+import io.happyclaw.design.LocalHappyClawTokens
 import io.happyclaw.domain.AppearancePreferences
 import io.happyclaw.domain.HappyClawAppearanceMode
 import io.happyclaw.domain.HappyClawColorScheme
@@ -56,9 +60,19 @@ class AppearanceUiTest(
 
     @Test fun responsiveLayoutPaletteCardsAndLiveSelection() {
         var preferences by mutableStateOf(AppearancePreferences(appearanceMode = HappyClawAppearanceMode.light))
+        var renderedScheme: HappyClawColorScheme? = null
         val view = ComposeView(paparazzi.context).apply {
             setContent {
                 HappyClawTheme(preferences) {
+                    val tokens = LocalHappyClawTokens.current
+                    val cardShape = MaterialTheme.shapes.medium
+                    val divider = MaterialTheme.colorScheme.outlineVariant
+                    SideEffect {
+                        assertFalse(tokens.isDark)
+                        assertEquals(RoundedCornerShape(tokens.scheme.cardCornerRadius.dp), cardShape)
+                        assertEquals(tokens.border.copy(alpha = tokens.scheme.borderOpacity.toFloat()), divider)
+                        renderedScheme = tokens.scheme
+                    }
                     Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
                         AppearanceScreen(preferences, { preferences = it }, {})
                     }
@@ -73,6 +87,7 @@ class AppearanceUiTest(
                 super.dispatchDraw(canvas)
                 when (frame++) {
                     5 -> {
+                        assertEquals(HappyClawColorScheme.orange, renderedScheme)
                         val all = nodes(view)
                         val previewTitle = textNode(all, "实时主题画廊")
                         val modeTitle = textNode(all, "明暗外观")
@@ -136,6 +151,7 @@ class AppearanceUiTest(
                     10 -> {
                         val all = nodes(view)
                         assertEquals(HappyClawColorScheme.teal, preferences.colorScheme)
+                        assertEquals(HappyClawColorScheme.teal, renderedScheme)
                         assertTrue(paletteCard(all, HappyClawColorScheme.teal).config[SemanticsProperties.Selected])
                         assertFalse(paletteCard(all, HappyClawColorScheme.orange).config[SemanticsProperties.Selected])
                         assertEquals(

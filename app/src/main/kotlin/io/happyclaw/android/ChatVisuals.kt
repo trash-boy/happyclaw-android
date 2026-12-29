@@ -77,7 +77,7 @@ internal fun MessageSurface(message: ChatMessage, content: @Composable ColumnSco
         val tokens = LocalHappyClawTokens.current
         Surface(
             Modifier.widthIn(max = maxWidth * .7f),
-            shape = RoundedCornerShape(18.dp, 18.dp, 4.dp, 18.dp),
+            shape = userBubbleShape(MaterialTheme.shapes),
             color = tokens.userBubble,
             contentColor = tokens.textPrimary,
             border = userBubbleBorder(tokens),
@@ -89,8 +89,12 @@ internal fun MessageSurface(message: ChatMessage, content: @Composable ColumnSco
         }
     }
 }
+
+internal fun userBubbleShape(shapes: Shapes) = shapes.large.copy(bottomEnd = CornerSize(4.dp))
+
 internal fun userBubbleBorder(tokens: HappyClawColorTokens): BorderStroke =
-    BorderStroke(1.dp, tokens.border.copy(alpha = .6f))
+    BorderStroke(1.dp, tokens.border.copy(alpha = .6f * tokens.borderOpacity))
+
 internal val LocalAssistantReading = staticCompositionLocalOf { true }
 
 @OptIn(ExperimentalLayoutApi::class)

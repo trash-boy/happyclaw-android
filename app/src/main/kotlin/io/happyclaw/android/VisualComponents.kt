@@ -61,7 +61,10 @@ internal fun PinAction(pinned: Boolean, onClick: () -> Unit) {
 
 internal enum class PaperCardLevel { Elevated, Surface }
 
-internal data class PaperCardColors(val container: Color, val border: Color)
+internal data class PaperCardColors(val container: Color, val border: Color, val borderOpacity: Float) {
+    // Apply the palette opacity on top of the component's base stroke alpha.
+    val stroke get() = BorderStroke(1.dp, border.copy(alpha = border.alpha * borderOpacity))
+}
 
 internal fun paperCardColors(
     tokens: HappyClawColorTokens,
@@ -74,6 +77,7 @@ internal fun paperCardColors(
         else -> tokens.elevated
     },
     border = if (selected) tokens.accent.copy(alpha = .7f) else tokens.border.copy(alpha = .6f),
+    borderOpacity = if (selected) 1f else tokens.borderOpacity,
 )
 
 @Composable
@@ -88,7 +92,7 @@ internal fun PaperCard(
     content: @Composable ColumnScope.() -> Unit,
 ) {
     val colors = paperCardColors(LocalHappyClawTokens.current, selected = selected, level = level)
-    val border = BorderStroke(1.dp, colors.border)
+    val shape = MaterialTheme.shapes.medium
     val body: @Composable () -> Unit = {
         Column(Modifier.padding(contentPadding), verticalArrangement = verticalArrangement, content = content)
     }
@@ -97,17 +101,17 @@ internal fun PaperCard(
             onClick = onClick,
             modifier = modifier,
             enabled = enabled,
-            shape = RoundedCornerShape(12.dp),
+            shape = shape,
             color = colors.container,
-            border = border,
+            border = colors.stroke,
             content = body,
         )
     } else {
         Surface(
             modifier = modifier,
-            shape = RoundedCornerShape(12.dp),
+            shape = shape,
             color = colors.container,
-            border = border,
+            border = colors.stroke,
             content = body,
         )
     }

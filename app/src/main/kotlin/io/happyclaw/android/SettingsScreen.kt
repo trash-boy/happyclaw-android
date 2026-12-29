@@ -152,13 +152,12 @@ private fun AppearanceHeader(back: () -> Unit) {
 private fun AppearancePreviewCard(preferences: AppearancePreferences, modifier: Modifier = Modifier) {
     val tokens = LocalHappyClawTokens.current
     val accent = LocalHappyClawBrandAccent.current
-    val activeScheme = preferences.resolvedScheme(tokens.isDark)
-    val borderColor = tokens.border.copy(alpha = activeScheme.borderOpacity.toFloat())
+    val activeScheme = tokens.scheme
     Surface(
         modifier = modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(activeScheme.cardCornerRadius.dp),
+        shape = MaterialTheme.shapes.medium,
         color = tokens.elevated,
-        border = BorderStroke(1.dp, borderColor),
+        border = paperCardColors(tokens).stroke,
     ) {
         Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -180,7 +179,7 @@ private fun AppearancePreviewCard(preferences: AppearancePreferences, modifier: 
             Surface(
                 color = tokens.userBubble,
                 contentColor = tokens.textPrimary,
-                shape = RoundedCornerShape(activeScheme.bubbleCornerRadius.dp),
+                shape = userBubbleShape(MaterialTheme.shapes),
                 border = userBubbleBorder(tokens),
             ) {
                 Text(stringResource(R.string.preview_user), Modifier.padding(12.dp), style = MaterialTheme.typography.bodyMedium)
@@ -190,7 +189,7 @@ private fun AppearancePreviewCard(preferences: AppearancePreferences, modifier: 
                 modifier = Modifier.fillMaxWidth(),
                 color = tokens.codeBackground,
                 shape = RoundedCornerShape(10.dp),
-                border = BorderStroke(1.dp, borderColor.copy(alpha = 0.7f)),
+                border = BorderStroke(1.dp, tokens.border.copy(alpha = 0.7f * tokens.borderOpacity)),
             ) {
                 val codeModifier = if (preferences.wrapsCodeLines) {
                     Modifier.fillMaxWidth().padding(12.dp)
