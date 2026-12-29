@@ -166,6 +166,40 @@ class ReplySpeechTest {
         assertNull(speech.activeId.value)
     }
 
+    @Test fun carFocusDenialKeepsReadyEngineForRetryAndOnlyEngineErrorsRequireShutdown() = runTest {
+        val voice = Voice().apply { ready.complete(true) }
+        val focus = TestAudioFocus().apply { grant = false }
+        val notices = mutableListOf<Int>()
+        var created = 0
+        val speech = ReplySpeechController(this, { created++; voice }, focus.manager) { notices += it }
+        speech.toggle("a", "暂时无法播报")
+        runCurrent()
+        assertNull(speech.activeId.value)
+        assertEquals(listOf(R.string.car_focus_unavailable), notices)
+        assertTrue(voice.chunks.isEmpty())
+        assertTrue(voice.cleanup.isEmpty())
+        assertEquals(1, focus.abandons)
+
+        focus.grant = true
+        focus.loseImmediately = true
+        speech.toggle("a", "立即失焦")
+        runCurrent()
+        assertNull(speech.activeId.value)
+        assertEquals(1, notices.size)
+        assertEquals(2, focus.abandons)
+        focus.loseImmediately = false
+        speech.toggle("a", "再次播报")
+        runCurrent()
+        assertEquals(1, created)
+        assertEquals(listOf("再次播报"), voice.chunks)
+        voice.results.single().complete(false)
+        runCurrent()
+        assertEquals(listOf(R.string.car_focus_unavailable, R.string.reply_speech_unavailable), notices)
+        assertEquals(3, focus.abandons)
+        assertEquals(1, voice.cleanup.count { it == "shutdown" })
+        speech.dispose()
+    }
+
     @Test fun missingEngineTimeoutRejectedSpeechAndExceptionsClearStateAndAllowRetry() = runTest {
         var errors = 0
         var next: Voice? = null

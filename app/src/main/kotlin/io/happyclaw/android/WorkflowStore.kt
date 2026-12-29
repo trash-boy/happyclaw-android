@@ -203,8 +203,16 @@ class WorkflowStore(
         val last = chat(key).messages.maxOfOrNull { it.displayTimestamp }?.let { runCatching { Instant.parse(it) }.getOrNull() }
         return maxOf(Instant.now(), last?.plusMillis(1) ?: Instant.EPOCH).toString()
     }
-    private fun insert(key: String, incoming: ChatMessage) {
+    // Deliver live finals in store order on the main thread, without buffering other chats or replaying history.
+    private val replyListeners = mutableSetOf<(ChatMessage) -> Unit>()
+    internal fun observeLiveReplies(listener: (ChatMessage) -> Unit): AutoCloseable {
+        replyListeners += listener
+        return AutoCloseable { replyListeners -= listener }
+    }
+
+    private fun insert(key: String, incoming: ChatMessage, completeReply: Boolean = false) {
         val message = incoming.copy(chatJid = key)
+        var inserted = false
         edit(key) { current ->
             val list = current.messages.toMutableList()
             val isSynthetic = message.id.startsWith("reply-")
@@ -213,7 +221,8 @@ class WorkflowStore(
                 val candidate = if (isSynthetic) unmatched[key] else synthetic[key]
                 idx = list.indexOfLast { it.id == candidate && sameReply(it, message) }
             }
-            if (idx < 0) {
+            inserted = idx < 0
+            if (inserted) {
                 list += message
                 if (message.isFromMe) {
                     if (isSynthetic) synthetic[key] = message.id else unmatched[key] = message.id
@@ -227,6 +236,11 @@ class WorkflowStore(
             if (!message.isFromMe) { synthetic.remove(key); unmatched.remove(key) }
             current.copy(messages = list.sortedWith(compareBy<ChatMessage> { it.displayTimestamp }.thenBy { it.id }))
         }
+        if (inserted && completeReply && replyListeners.isNotEmpty() &&
+            message.content.isNotBlank() && message.messageKind() == MessageKind.Assistant
+        ) {
+            replyListeners.toList().forEach { it(message) }
+        }
     }
     private fun start(key: String, run: String?) {
         val recent = started.getOrPut(key) { mutableListOf() }
@@ -236,9 +250,9 @@ class WorkflowStore(
         if (!r.isStreaming) { r.reset(); r.start() }
         edit(key) { it.copy(runId = run ?: it.runId, error = null) }; publish(key)
     }
-    private fun commitReply(key: String, text: String, run: String?, clearRunId: Boolean = false) {
+    private fun commitReply(key: String, text: String, run: String?, clearRunId: Boolean = false, complete: Boolean = true) {
         val r = reducer(key); r.finish()
-        if (text.isNotEmpty() || r.steps.isNotEmpty()) insert(key, ChatMessage("reply-${run ?: UUID.randomUUID()}", key, "assistant", "HappyClaw", text, now(key), true, turnId = run, steps = r.steps))
+        if (text.isNotEmpty() || r.steps.isNotEmpty()) insert(key, ChatMessage("reply-${run ?: UUID.randomUUID()}", key, "assistant", "HappyClaw", text, now(key), true, turnId = run, steps = r.steps), completeReply = complete)
         r.reset(); publish(key, clearRunId = clearRunId)
     }
     /** Like Apple, limit high-frequency text/thinking publishes to one per 50ms. */
@@ -315,7 +329,8 @@ class WorkflowStore(
                 val m = event.message
                 confirmEcho(event.chatJid, m)
                 val terminal = m.isFromMe && m.sourceKind in listOf(null, "sdk_final", "interrupt_partial", "legacy")
-                insert(event.chatJid, if (terminal && m.steps.isNullOrEmpty()) m.copy(steps = reducer(event.chatJid).steps) else m)
+                insert(event.chatJid, if (terminal && m.steps.isNullOrEmpty()) m.copy(steps = reducer(event.chatJid).steps) else m,
+                    completeReply = terminal && m.sourceKind != "interrupt_partial")
                 if (!m.isFromMe && !m.isHiddenFollowUpInTimeline && m.deliveryStatus != "awaiting_companion") {
                     edit(event.chatJid) { it.copy(followUps = it.followUps.filterNot { q -> q.id == m.id }) }
                 }
@@ -343,7 +358,7 @@ class WorkflowStore(
                 refreshHistory(event.chatJid, afterRun = true)
             }
             is HappyClawSocketEvent.AgentError -> {
-                val r = reducer(event.chatJid); commitReply(event.chatJid, r.partialText, chat(event.chatJid).runId)
+                val r = reducer(event.chatJid); commitReply(event.chatJid, r.partialText, chat(event.chatJid).runId, complete = false)
                 edit(event.chatJid) { it.copy(error = event.message, runId = null) }
             }
         }
@@ -803,7 +818,7 @@ class WorkflowStore(
         if (state().isDemo) { demoJobs.remove(key)?.cancel(); edit(key) { it.copy(sending = false) } } else {
             val (ws, sid) = SessionAddress.split(key); guarded { service()!!.stop(ws, sid!!) }
         }
-        commitReply(key, reducer(key).partialText, chat(key).runId)
+        commitReply(key, reducer(key).partialText, chat(key).runId, complete = false)
     } }
     fun followUp(id: String, action: FollowUpQueueAction, content: String? = null): Job? {
         val key = state().activeKey() ?: return null

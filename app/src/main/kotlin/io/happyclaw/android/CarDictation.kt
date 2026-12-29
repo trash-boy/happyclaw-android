@@ -120,6 +120,9 @@ internal class CarDictationSessionController(
     private val maxDurationSeconds: Int = CAR_DICTATION_MAX_SECONDS,
     private val minPcmBytes: Int = CAR_DICTATION_MIN_PCM_BYTES,
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+    private val audioFocus: CarAudioFocusManager? = null,
+    private val onTranscript: (String, Long, String, String?) -> Boolean = store::appendDictation,
+    private val onCaptureFinished: (cancelled: Boolean) -> Unit = {},
 ) {
     private val _uiState = MutableStateFlow(CarDictationUiState(maxSeconds = maxDurationSeconds))
     val uiState: StateFlow<CarDictationUiState> = _uiState.asStateFlow()
@@ -217,6 +220,13 @@ internal class CarDictationSessionController(
             cancel()
             return
         }
+        if (audioFocus?.request { if (current === capture) interruptRecording() } == false) {
+            if (current === capture) {
+                cancel()
+                onNotifyMessage(R.string.car_focus_unavailable)
+            }
+            return
+        }
         val session = try {
             recorder.start(
                 maxDurationSeconds = maxDurationSeconds,
@@ -270,7 +280,11 @@ internal class CarDictationSessionController(
         transcribeJob = scope.launch {
             var tempFile: File? = null
             try {
-                val recorded = session.stopAndFinalize()
+                val recorded = try {
+                    session.stopAndFinalize()
+                } finally {
+                    if (current === capture) audioFocus?.abandon()
+                }
                 capture.session = null
                 tempFile = recorded?.file
                 if (current !== capture) return@launch
@@ -304,7 +318,7 @@ internal class CarDictationSessionController(
                 val transcript = response.text.trim()
                 when {
                     transcript.isEmpty() -> onNotifyMessage(R.string.car_voice_empty)
-                    !store.appendDictation(originalTarget, generation, transcript, currentTarget()) ->
+                    !onTranscript(originalTarget, generation, transcript, currentTarget()) ->
                         onNotifyMessage(R.string.car_voice_changed)
                 }
             } catch (e: CancellationException) {
@@ -339,6 +353,7 @@ internal class CarDictationSessionController(
                     current = null
                     transcribeJob = null
                     _uiState.value = CarDictationUiState(CarDictationPhase.Idle, 0, maxDurationSeconds)
+                    onCaptureFinished(false)
                 }
             }
         }
@@ -366,10 +381,12 @@ internal class CarDictationSessionController(
         current = null
         timerJob?.cancel()
         timerJob = null
+        audioFocus?.abandon()
         capture?.session?.cancelAndDelete()
         transcribeJob?.cancel()
         transcribeJob = null
         _uiState.value = CarDictationUiState(CarDictationPhase.Idle, 0, maxDurationSeconds)
+        if (capture != null) onCaptureFinished(true)
     }
 }
 
@@ -397,6 +414,7 @@ internal fun rememberCarDictation(store: WorkflowStore, target: String?, keyboar
         CarDictationSessionController(
             store = store,
             recorder = AndroidWavAudioRecorder(context.cacheDir),
+            audioFocus = if (BuildConfig.JITUO) CarAudioFocusManager.android(context) else null,
             scope = scope,
             currentTarget = { currentTarget },
             localeLanguage = {

@@ -61,7 +61,8 @@ private class AndroidReplySpeechEngine(context: Context) : ReplySpeechEngine {
 internal class ReplySpeechController(
     private val scope: CoroutineScope,
     private val createEngine: () -> ReplySpeechEngine,
-    private val unavailable: () -> Unit,
+    private val audioFocus: CarAudioFocusManager? = null,
+    private val unavailable: (Int) -> Unit,
 ) : DefaultLifecycleObserver {
     // Only the UI collection participates in Compose snapshots, never the playback jobs.
     private val mutableActiveId = MutableStateFlow<String?>(null)
@@ -81,8 +82,14 @@ internal class ReplySpeechController(
             try {
                 val voice = engine ?: createEngine().also { engine = it }
                 check(withTimeoutOrNull(10_000) { voice.awaitReady() } == true)
-                val limit = voice.maxLength
+                val limit = if (audioFocus == null) voice.maxLength else minOf(voice.maxLength, 180)
                 check(limit >= 2)
+                ensureActive()
+                if (audioFocus?.request { stopPlayback() } == false) {
+                    ensureActive() // A synchronous focus loss may have already cancelled this playback.
+                    unavailable(R.string.car_focus_unavailable)
+                    return@launch
+                }
                 var start = 0
                 while (start < text.length) {
                     ensureActive()
@@ -93,7 +100,10 @@ internal class ReplySpeechController(
                         if (split != null) end = split + 1
                         if (text[end - 1].isHighSurrogate()) end--
                     }
-                    check(voice.speak(text.substring(start, end)))
+                    val chunk = text.substring(start, end)
+                    // A broken car TTS service may never deliver onDone. Bound focus even in that case.
+                    if (audioFocus == null) check(voice.speak(chunk))
+                    else check(withTimeoutOrNull(15_000L + chunk.length * 500L) { voice.speak(chunk) } == true)
                     start = end
                 }
             } catch (cancelled: CancellationException) {
@@ -101,9 +111,10 @@ internal class ReplySpeechController(
             } catch (_: Exception) {
                 ensureActive()
                 stopEngine(release = true)
-                unavailable()
+                unavailable(R.string.reply_speech_unavailable)
             } finally {
                 if (playback === coroutineContext.job) {
+                    audioFocus?.abandon()
                     playback = null
                     mutableActiveId.value = null
                 }
@@ -113,12 +124,17 @@ internal class ReplySpeechController(
         job.start()
     }
 
+    fun stop() {
+        if (playback != null) stopPlayback()
+    }
+
     private fun stopPlayback(release: Boolean = false) {
         val old = playback
         playback = null
         mutableActiveId.value = null
         old?.cancel()
         stopEngine(release)
+        audioFocus?.abandon()
     }
 
     private fun stopEngine(release: Boolean) {
@@ -153,8 +169,9 @@ internal fun rememberReplySpeech(store: WorkflowStore, target: String?): ReplySp
     val scope = rememberCoroutineScope()
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     val controller = remember(context, lifecycle, store, store.generation, target) {
-        ReplySpeechController(scope, { AndroidReplySpeechEngine(context.applicationContext) }) {
-            Toast.makeText(context, R.string.reply_speech_unavailable, Toast.LENGTH_LONG).show()
+        val focus = if (BuildConfig.JITUO) CarAudioFocusManager.android(context) else null
+        ReplySpeechController(scope, { AndroidReplySpeechEngine(context.applicationContext) }, focus) {
+            Toast.makeText(context, it, Toast.LENGTH_LONG).show()
         }
     }
     DisposableEffect(controller) {

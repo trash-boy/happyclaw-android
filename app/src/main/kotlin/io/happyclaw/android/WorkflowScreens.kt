@@ -253,6 +253,22 @@ internal fun ColumnScope.ChatConversation(
                     Text(listOfNotNull(ws?.name, chat.model?.activeOption?.displayName ?: ws?.agentProfileName).joinToString(" · "), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
             }
+            if (BuildConfig.JITUO && LocalCarMode.current && key != null) {
+                var intercom by remember(store, generation) { mutableStateOf<String?>(null) }
+                ActionIcon(Icons.Rounded.RecordVoiceOver, stringResource(R.string.intercom_title)) {
+                    speech.stop()
+                    focusManager.clearFocus()
+                    keyboard?.hide()
+                    intercom = key
+                }
+                intercom?.let { target ->
+                    if (store.dictationTarget(target, generation, key) == null) {
+                        SideEffect { intercom = null }
+                    } else {
+                        CarIntercom(store, target, chat) { intercom = null }
+                    }
+                }
+            }
             if (ServerCapability.contextUsage !in state.workflow.unsupported) chat.context?.let { ContextRing(it) { inspector = true } }
             ActionIcon(Icons.Rounded.Tune, stringResource(R.string.inspector)) { inspector = true }
         }

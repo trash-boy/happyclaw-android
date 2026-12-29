@@ -67,6 +67,54 @@ class CarVisualComponentsUiTest(private val car: Boolean, private val wide: Bool
         textSize = if (wide) HCTextSizeScale.compact else HCTextSizeScale.standard,
     )
 
+    @Test fun intercomEntryRequiresCarBuildAndCarThemeAndFullScreenControlsFit() {
+        val state = designPreviewState()
+        var open by mutableStateOf(false)
+        val view = ComposeView(paparazzi.context).apply { setContent {
+            val scope = rememberCoroutineScope()
+            val store = remember { WorkflowStore({ null }, { scope }, { state }, {}, {}) }
+            HappyClawTheme(preferences, carMode = car) {
+                if (!open) {
+                    Column(Modifier.fillMaxSize()) { ChatConversation(state, store, { _, _ -> }) }
+                } else {
+                    CarIntercomContent(IntercomCaptions("天气如何", "今天晴朗"), CarDictationUiState(),
+                        speaking = true, error = null, toggle = {}, interrupt = {}, exit = {})
+                }
+            }
+        } }
+        var checked = 0
+        frames(view) { frame ->
+            if (frame == 4) {
+                val entry = nodes(view).filter { it.config.getOrNull(SemanticsProperties.ContentDescription)?.contains("驾驶语音对讲") == true }
+                assertEquals(if (car && BuildConfig.JITUO) 1 else 0, entry.size)
+                open = true
+                checked++
+            }
+            if (frame == 11) {
+                val all = nodes(view)
+                val buttons = all.filter { it.config.contains(SemanticsActions.OnClick) }
+                assertEquals(3, buttons.size)
+                val mic = buttons.minBy { it.boundsInRoot.top }.boundsInRoot
+                assertTrue(mic.width >= 96 && mic.height >= 96 && mic.center.x < view.width / 2)
+                buttons.forEach {
+                    val rect = it.boundsInRoot
+                    assertTrue(rect.left >= 0 && rect.right <= view.width && rect.top >= 0 && rect.bottom <= view.height)
+                    assertTrue(rect.height >= 64)
+                }
+                for ((label, minSize) in mapOf("天气如何" to 32f, "今天晴朗" to 32f, "打断播报" to 24f, "退出对讲" to 24f)) {
+                    val node = all.single { it.config.getOrNull(SemanticsProperties.Text)?.any { t -> t.text.contains(label) } == true }
+                    val layouts = mutableListOf<TextLayoutResult>()
+                    assertTrue(node.config[SemanticsActions.GetTextLayoutResult].action!!.invoke(layouts))
+                    val layout = layouts.single()
+                    assertTrue(layout.layoutInput.style.fontSize.value >= minSize)
+                    assertFalse("$label overflow: ${layout.size}, ${layout.multiParagraph.width} x ${layout.multiParagraph.height}, ${layout.layoutInput.constraints}", layout.hasVisualOverflow)
+                }
+                checked++
+            }
+        }
+        assertEquals(2, checked)
+    }
+
     @Test fun sizeWarningsAreVisibleInChatAndWorkspaceAcrossLayouts() {
         val base = designPreviewState()
         val chat = ChatSessionState(draft = "保留草稿", images = listOf(io.happyclaw.kit.OutgoingImageAttachment(data = "YQ==")))
