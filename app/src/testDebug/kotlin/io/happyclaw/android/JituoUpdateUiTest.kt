@@ -99,6 +99,46 @@ class JituoUpdateUiTest(private val width: Int, private val height: Int, private
         }
     }
 
+    @Test fun denialWaitsForExplicitChoiceWithThreeVisibleCarSizedActions() {
+        val actions = mutableListOf<String>()
+        val expected = listOf("重新授权", "浏览器下载", "稍后处理")
+        render({
+            UpdateBlockedPrompt(InstallBlock.PermissionDenied, { actions += "重新授权" },
+                { actions += "浏览器下载" }, { actions += "稍后处理" })
+        }) { nodes ->
+            assertTrue(nodes.any { it.text()?.contains("未获得安装权限") == true && it.boundsInRoot.height > 0 })
+            val buttons = nodes.filter { it.config.contains(SemanticsActions.OnClick) }
+            assertEquals(3, buttons.size)
+            for (button in buttons) {
+                val bounds = button.boundsInRoot
+                assertTrue(bounds.height >= 64 && bounds.width >= 100)
+                assertTrue(bounds.left >= 0 && bounds.right <= width && bounds.top >= 0 && bounds.bottom <= height)
+            }
+            if (actions.isEmpty()) {
+                for (label in expected) {
+                    val button = buttons.single { descendants(it).any { node -> node.text() == label } }
+                    assertTrue(button.config[SemanticsActions.OnClick].action!!.invoke())
+                    assertEquals(label, actions.last())
+                }
+            }
+        }
+        assertEquals(expected, actions)
+    }
+
+    @Test fun missingSettingsInstallerAndCacheShowSpecificRecoveryOptions() {
+        val (reason, message) = when (width) {
+            1280 -> InstallBlock.SettingsUnavailable to "无法打开安装权限设置"
+            640 -> InstallBlock.InstallerUnavailable to "无法打开系统安装程序"
+            else -> InstallBlock.CacheEvicted to "缓存的安装包已被清理"
+        }
+        render({ UpdateBlockedPrompt(reason, { fail() }, { fail() }, { fail() }) }) { nodes ->
+            val labels = nodes.mapNotNull { it.text() }
+            assertTrue(labels.any { message in it })
+            assertTrue(labels.containsAll(listOf("浏览器下载", "稍后处理")))
+            assertEquals(reason == InstallBlock.SettingsUnavailable, "重新授权" in labels)
+        }
+    }
+
     @Test fun settingsOnlyOffersManualCheckWhenConfigured() {
         val enabled = width == 1280
         render({

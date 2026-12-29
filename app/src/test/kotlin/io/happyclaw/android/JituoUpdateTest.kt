@@ -7,6 +7,7 @@ import java.io.File
 import java.io.IOException
 import java.security.MessageDigest
 import java.util.concurrent.TimeUnit
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.test.runTest
@@ -29,21 +30,24 @@ class JituoUpdateTest {
     private val sha = MessageDigest.getInstance("SHA-256").digest(payload.toByteArray()).joinToString("") { "%02X".format(it) }
 
     // Keep production URL validation intact. Only the test transport routes to loopback HTTP.
-    private val client by lazy {
-        JituoUpdateClient(OkHttpClient.Builder().addInterceptor { chain ->
-            val request = chain.request()
-            check(request.url.isHttps && request.url.host == server.hostName)
-            check(request.header("Authorization") == null)
-            chain.proceed(request.newBuilder().url(request.url.newBuilder().scheme("http").build()).build())
-        }.build())
-    }
+    private val http = OkHttpClient.Builder().addInterceptor { chain ->
+        val request = chain.request()
+        check(request.url.isHttps && request.url.host == server.hostName)
+        check(request.header("Authorization") == null)
+        chain.proceed(request.newBuilder().url(request.url.newBuilder().scheme("http").build()).build())
+    }.build()
+    private val installed = ApkIdentity(BuildConfig.APPLICATION_ID, 2, setOf("a".repeat(64)))
+    private val candidate = installed.copy(version = 3)
+    private val verifier = ApkArchiveVerifier({ installed }, { candidate })
+    private val client = JituoUpdateClient(verifier, http)
+    private val manifest get() = JituoManifest(3, "v3", apkUrl, sha, "")
 
     private fun json(code: Int = 3, url: String = apkUrl, hash: String = sha) = """
         {"versionCode":$code,"versionName":"3.0","apkUrl":"$url","sha256":"$hash",
          "notes":"更新说明","extra":{"ignored":true}}
     """.trimIndent()
 
-    private fun CoroutineScope.start() = requireNotNull(JituoUpdates.create(
+    private fun CoroutineScope.start(client: JituoUpdateClient = this@JituoUpdateTest.client) = requireNotNull(JituoUpdates.create(
         temp.root, true, manifestUrl, 2, client = { client }, scope = { this },
     ))
 
@@ -57,7 +61,7 @@ class JituoUpdateTest {
             assertEquals(1, BuildConfig.VERSION_CODE)
             assertEquals("0.1.0", BuildConfig.VERSION_NAME)
             assertEquals("", BuildConfig.JITUO_UPDATE_URL)
-            assertNull(JituoUpdates.create(temp.root))
+            assertNull(JituoUpdates.create(temp.root, client = { error("phone must stay disabled") }))
         }
     }
 
@@ -125,6 +129,151 @@ class JituoUpdateTest {
             server.enqueue(response)
             assertTrue(runCatching { client.download(manifest, temp.root) { _, _ -> } }.isFailure)
             assertTrue(updatesDir.listFiles()!!.isEmpty())
+        }
+    }
+
+    @Test fun archiveMustMatchInstalledPackageActualVersionAndEntireCurrentSignerSet() = runTest {
+        val second = "b".repeat(64)
+        val signers = setOf(second) + installed.signerDigests
+        val cases = listOf(
+            installed to candidate.copy(packageName = "other.app"),
+            installed to candidate.copy(version = 4),
+            installed to candidate.copy(version = (1L shl 32) + 3),
+            installed.copy(version = 3) to candidate,
+            installed.copy(version = 4) to candidate,
+            installed to candidate.copy(signerDigests = setOf(second)),
+            installed to candidate.copy(signerDigests = signers),
+            installed.copy(signerDigests = signers) to candidate,
+            installed.copy(signerDigests = emptySet()) to candidate.copy(signerDigests = emptySet()),
+            null to candidate, installed to null,
+        )
+        for ((local, archive) in cases) {
+            val checking = ApkArchiveVerifier({ local }, { archive })
+            server.enqueue(MockResponse().setBody(json()))
+            val updates = start(JituoUpdateClient(checking, http))
+            updates.state.first { it is UpdateState.Available }
+            server.enqueue(MockResponse().setBody(payload))
+            updates.startDownload()
+            assertEquals(UpdateState.Notice(R.string.car_update_identity_failed),
+                updates.state.first { it !is UpdateState.Downloading })
+            assertTrue(updatesDir.listFiles()!!.isEmpty())
+        }
+        ApkArchiveVerifier({ installed.copy(signerDigests = signers) }, {
+            candidate.copy(signerDigests = signers.reversed().toSet())
+        }).verify(temp.root, 3)
+    }
+
+    @Test fun onlyVerifiedClosedPartIsPublishedAndCancellationOrParserErrorsCleanUp() = runTest {
+        var inspections = 0
+        val checking = ApkArchiveVerifier({ installed }) { part ->
+            assertEquals("part", part.extension)
+            assertEquals(listOf(part), updatesDir.listFiles()!!.toList())
+            assertEquals(payload, part.readText())
+            when (++inspections) {
+                1 -> throw SecurityException()
+                2 -> throw CancellationException()
+                else -> candidate
+            }
+        }
+        val checked = JituoUpdateClient(checking, http)
+        val stale = File(temp.newFolder("updates"), "update-stale.part").apply { writeText("stale") }
+        server.enqueue(MockResponse().setBody("tampered"))
+        try {
+            checked.download(manifest, temp.root) { _, _ -> }
+            fail("checksum must precede inspection")
+        } catch (_: ApkChecksumMismatch) {
+            assertEquals(0, inspections)
+            assertFalse(stale.exists())
+        }
+        for (expected in listOf(R.string.car_update_identity_failed, null, 0)) {
+            server.enqueue(MockResponse().setBody(json()))
+            val updates = start(checked)
+            updates.state.first { it is UpdateState.Available }
+            server.enqueue(MockResponse().setBody(payload))
+            updates.startDownload()
+            val result = updates.state.first { it !is UpdateState.Downloading }
+            when (expected) {
+                null -> assertEquals(UpdateState.Idle, result)
+                0 -> {
+                    val file = (result as UpdateState.Ready).file
+                    assertEquals("apk", file.extension)
+                    assertEquals(listOf(file), updatesDir.listFiles()!!.toList())
+                }
+                else -> assertEquals(UpdateState.Notice(expected), result)
+            }
+            if (expected != 0) assertTrue(updatesDir.listFiles()!!.isEmpty())
+        }
+        assertEquals(3, inspections)
+    }
+
+    @Test fun rejectsOversizedHeadersAndChunkedBodyBeforeWritingPastLimit() = runTest {
+        val limit = 16_384L
+        val limited = JituoUpdateClient(verifier, http, maxBytes = limit)
+        for (chunked in listOf(false, true)) {
+            val response = if (chunked) MockResponse().setChunkedBody(payload, 1024) else MockResponse().setBody(payload)
+            server.enqueue(response)
+            var last = 0L
+            try {
+                limited.download(manifest, temp.root) { bytes, _ ->
+                    assertTrue(bytes <= limit)
+                    assertEquals(bytes, updatesDir.listFiles()!!.single().length())
+                    last = bytes
+                }
+                fail("oversized download")
+            } catch (_: ApkTooLarge) {
+                if (chunked) assertTrue(last > 0) else assertEquals(0L, last)
+                assertTrue(updatesDir.listFiles()!!.isEmpty())
+            }
+        }
+    }
+
+    @Test fun checksCacheSpaceBeforeWritingAndAcceptsExactLimitsWithThrottledProgress() = runTest {
+        val limit = payload.length.toLong()
+        var space = 0L
+        var time = 0L
+        val limited = JituoUpdateClient(verifier, http, maxBytes = limit,
+            usableSpace = { assertEquals(temp.root, it); space }, nanoTime = { time })
+        for (available in listOf(0L, limit - 1, limit - 1)) {
+            space = available
+            if (space > 0) server.enqueue(if (server.requestCount == 0) MockResponse().setBody(payload)
+                else MockResponse().setChunkedBody(payload, 1024))
+            try {
+                limited.download(manifest, temp.root) { _, _ -> fail("no space") }
+                fail("insufficient space")
+            } catch (_: InsufficientUpdateSpace) {
+                if (space == 0L) assertEquals(0, server.requestCount)
+                assertTrue(updatesDir.listFiles()!!.isEmpty())
+            }
+        }
+        space = limit
+        for (jump in listOf(199_000_000L, 200_000_000L)) {
+            server.enqueue(MockResponse().setChunkedBody(payload, 1024))
+            val progress = mutableListOf<Long>()
+            val apk = limited.download(manifest, temp.root) { bytes, _ ->
+                if (progress.isEmpty()) time += jump
+                progress += bytes
+            }
+            assertEquals(if (jump < 200_000_000L) 2 else 3, progress.size)
+            assertEquals(limit, progress.last())
+            assertEquals(payload, apk.readText())
+        }
+    }
+
+    @Test fun idleAndTotalTimeoutsAbortStalledAndContinuouslyTricklingBodies() = runTest {
+        for (stalled in listOf(true, false)) {
+            val bounded = JituoUpdateClient(verifier, http,
+                totalTimeoutMillis = if (stalled) 5000 else 450, idleTimeoutMillis = if (stalled) 300 else 2000)
+            val response = MockResponse().setBody(payload)
+            server.enqueue(if (stalled) response.setBodyDelay(1, TimeUnit.SECONDS)
+                else response.throttleBody(1024, 50, TimeUnit.MILLISECONDS))
+            var received = 0L
+            try {
+                bounded.download(manifest, temp.root) { bytes, _ -> received = bytes }
+                fail("timed out body should not be published")
+            } catch (_: IOException) {
+                if (stalled) assertEquals(0L, received) else assertTrue(received in 1L until payload.length.toLong())
+                assertTrue(updatesDir.listFiles()!!.isEmpty())
+            }
         }
     }
 
@@ -240,18 +389,24 @@ class JituoUpdateTest {
             updates.installWhenResumed(ready, { false }, {
                 // The host can pause immediately, before the next composition.
                 host.lifecycle.currentState = Lifecycle.State.STARTED
-            }, installs::add, opened::add)
+            }, installs::add)
             assertEquals(UpdateState.AwaitingPermission(ready, hostPaused = true), updates.state.value)
             host.lifecycle.currentState = Lifecycle.State.RESUMED
             val returned = ready.copy(permissionRequested = true)
             assertEquals(returned, updates.state.value)
             repeat(2) {
-                updates.installWhenResumed(returned, { granted }, { fail("reopened Settings") }, installs::add, opened::add)
-                updates.onPermissionResult() // Settings eventually closes after returning via the dock.
+                updates.installWhenResumed(returned, { granted }, { fail("reopened Settings") }, installs::add)
+                updates.onPermissionResult(ready) // Settings eventually closes after returning via the dock.
                 host.lifecycle.currentState = Lifecycle.State.STARTED
                 host.lifecycle.currentState = Lifecycle.State.RESUMED
             }
             assertEquals(if (granted) listOf(ready.file) else emptyList(), installs)
+            if (!granted) {
+                val blocked = UpdateState.Blocked(returned, InstallBlock.PermissionDenied)
+                assertEquals(blocked, updates.state.value)
+                assertTrue(opened.isEmpty())
+                repeat(2) { updates.downloadInBrowser(blocked, opened::add) }
+            }
             assertEquals(if (granted) emptyList() else listOf(apkUrl), opened)
             assertEquals(UpdateState.Idle, updates.state.value)
             server.enqueue(MockResponse().setBody(json(2)))
@@ -267,7 +422,7 @@ class JituoUpdateTest {
         host.lifecycle.addObserver(updates)
         host.lifecycle.currentState = Lifecycle.State.STARTED
         host.lifecycle.currentState = Lifecycle.State.RESUMED
-        updates.installWhenResumed(ready, { false }, {}, { fail() }, { fail() })
+        updates.installWhenResumed(ready, { false }, {}, { fail() })
         host.lifecycle.removeObserver(updates)
         host.lifecycle.addObserver(updates) // Replays ON_RESUME without having left for Settings yet.
         assertEquals(UpdateState.AwaitingPermission(ready), updates.state.value)
@@ -285,23 +440,23 @@ class JituoUpdateTest {
         var requests = 0
         val installs = mutableListOf<File>()
         fun resume(value: UpdateState.Ready) = updates.installWhenResumed(
-            value, { granted }, { requests++ }, installs::add, { fail("unexpected browser") },
+            value, { granted }, { requests++ }, installs::add,
         )
-        updates.onPermissionResult() // A stale callback cannot advance a fresh download.
+        updates.onPermissionResult(ready) // A stale callback cannot advance a fresh download.
         repeat(2) { resume(ready) }
         assertEquals(UpdateState.AwaitingPermission(ready), updates.state.value)
         updates.checkManually()
         updates.startDownload()
         updates.dismiss()
         granted = true
-        repeat(2) { updates.onPermissionResult() }
+        repeat(2) { updates.onPermissionResult(ready) }
         val returned = updates.state.value as UpdateState.Ready
         assertEquals(ready.copy(permissionRequested = true), returned)
         assertTrue(installs.isEmpty())
         resume(ready)
         assertTrue(installs.isEmpty())
         repeat(2) { resume(returned) }
-        updates.onPermissionResult()
+        updates.onPermissionResult(ready)
         assertEquals(listOf(ready.file), installs)
         assertEquals(payload, installs.single().readText())
         assertEquals(1, requests)
@@ -309,26 +464,31 @@ class JituoUpdateTest {
         assertEquals(UpdateState.Idle, updates.state.value)
     }
 
-    @Test fun deniedGrantOrMissingSettingsOpensBrowserOnceWithoutRePrompting() = runTest {
+    @Test fun deniedGrantOrMissingSettingsWaitsForExplicitBrowserChoiceWithoutRePrompting() = runTest {
         for (missingSettings in listOf(false, true)) {
             val updates = verifiedUpdate()
+            val ready = updates.state.value as UpdateState.Ready
             val opened = mutableListOf<String>()
             var requests = 0
             fun resume(value: UpdateState.Ready) = updates.installWhenResumed(
                 value, { false }, {
                     requests++
                     if (missingSettings) throw SecurityException()
-                }, { fail("unauthorized install") }, opened::add,
+                }, { fail("unauthorized install") },
             )
             resume(updates.state.value as UpdateState.Ready)
             if (!missingSettings) {
                 assertTrue(opened.isEmpty())
-                updates.onPermissionResult()
+                updates.onPermissionResult(ready)
                 val returned = updates.state.value as UpdateState.Ready
                 repeat(2) { resume(returned) }
             }
-            updates.onPermissionResult()
+            updates.onPermissionResult(ready)
             assertEquals(1, requests)
+            val blocked = updates.state.value as UpdateState.Blocked
+            assertEquals(if (missingSettings) InstallBlock.SettingsUnavailable else InstallBlock.PermissionDenied, blocked.reason)
+            assertTrue(opened.isEmpty())
+            repeat(2) { updates.downloadInBrowser(blocked, opened::add) }
             assertEquals(listOf(apkUrl), opened)
             assertEquals(UpdateState.Idle, updates.state.value)
         }
@@ -339,13 +499,17 @@ class JituoUpdateTest {
             val updates = verifiedUpdate()
             val ready = updates.state.value as UpdateState.Ready
             if (inSettings) {
-                updates.installWhenResumed(ready, { false }, {}, { fail() }, { fail() })
+                updates.installWhenResumed(ready, { false }, {}, { fail() })
                 assertEquals(UpdateState.AwaitingPermission(ready), updates.state.value)
             }
             assertTrue(ready.file.delete())
-            if (inSettings) updates.onPermissionResult()
+            if (inSettings) updates.onPermissionResult(ready)
             val opened = mutableListOf<String>()
-            updates.installWhenResumed(updates.state.value as UpdateState.Ready, { true }, { fail() }, { fail() }, opened::add)
+            updates.installWhenResumed(updates.state.value as UpdateState.Ready, { true }, { fail() }, { fail() })
+            val blocked = updates.state.value as UpdateState.Blocked
+            assertEquals(InstallBlock.CacheEvicted, blocked.reason)
+            assertTrue(opened.isEmpty())
+            updates.downloadInBrowser(blocked, opened::add)
             assertEquals(listOf(apkUrl), opened)
             assertEquals(UpdateState.Idle, updates.state.value)
         }
@@ -362,22 +526,94 @@ class JituoUpdateTest {
                     installs++
                     assertEquals(ready.file, file)
                     if (reject) throw SecurityException()
-                }, opened::add)
+                })
             }
             assertEquals(1, installs)
+            if (reject) {
+                val blocked = UpdateState.Blocked(ready, InstallBlock.InstallerUnavailable)
+                assertEquals(blocked, updates.state.value)
+                assertTrue(opened.isEmpty())
+                updates.downloadInBrowser(blocked, opened::add)
+            }
             assertEquals(if (reject) listOf(apkUrl) else emptyList(), opened)
             assertEquals(UpdateState.Idle, updates.state.value)
         }
     }
 
-    @Test fun installerUnavailableOrDeniedFallsBackOnlyToHttps() {
+    @Test fun installerUnavailableOrDeniedOffersOnlyExplicitHttpsDownloads() = runTest {
         val opened = mutableListOf<String>()
-        launchVerifiedUpdate(apkUrl, { true }, opened::add)
-        assertTrue(opened.isEmpty())
-        launchVerifiedUpdate(apkUrl, { false }, opened::add)
-        launchVerifiedUpdate(apkUrl, { throw SecurityException() }, opened::add)
-        launchVerifiedUpdate(apkUrl, { throw IllegalStateException() }, opened::add)
-        launchVerifiedUpdate(server.url("/").toString(), { fail(); false }, opened::add)
+        for (failure in listOf(null, SecurityException(), IllegalStateException())) {
+            val updates = verifiedUpdate()
+            val ready = updates.state.value as UpdateState.Ready
+            updates.installWhenResumed(ready, { failure != null }, {}, { failure?.let { throw it } })
+            if (failure == null) {
+                updates.onPermissionResult(ready)
+                updates.installWhenResumed(updates.state.value as UpdateState.Ready, { false }, { fail() }, { fail() })
+                assertTrue(opened.isEmpty())
+            }
+            val blocked = updates.state.value as UpdateState.Blocked
+            val invalid = blocked.copy(ready = ready.copy(apkUrl = server.url("/").toString()))
+            assertNull(updateHttpsUrl(invalid.ready.apkUrl))
+            updates.downloadInBrowser(invalid) { fail("HTTP") }
+            updates.downloadInBrowser(blocked, opened::add)
+        }
         assertEquals(listOf(apkUrl, apkUrl, apkUrl), opened)
+    }
+
+    @Test fun retryAfterDenialIgnoresOldResultsAndInstallsSameFileOnce() = runTest {
+        val updates = verifiedUpdate()
+        val initial = updates.state.value as UpdateState.Ready
+        var requests = 0
+        val installs = mutableListOf<File>()
+        fun resume(ready: UpdateState.Ready, granted: Boolean = false) =
+            updates.installWhenResumed(ready, { granted }, { requests++ }, installs::add)
+        resume(initial)
+        updates.onPermissionResult(initial)
+        val returned = updates.state.value as UpdateState.Ready
+        resume(returned)
+        val blocked = UpdateState.Blocked(returned, InstallBlock.PermissionDenied)
+        assertEquals(blocked, updates.state.value)
+        assertEquals(1, requests)
+        repeat(2) { updates.retryPermission(blocked) }
+        val retry = updates.state.value as UpdateState.Ready
+        resume(initial, true)
+        updates.postpone(blocked)
+        updates.downloadInBrowser(blocked) { fail("stale action") }
+        repeat(2) { resume(retry) }
+        updates.onPermissionResult(initial)
+        assertEquals(UpdateState.AwaitingPermission(retry), updates.state.value)
+        assertEquals(2, requests)
+        assertTrue(installs.isEmpty())
+        updates.onPermissionResult(retry)
+        val granted = updates.state.value as UpdateState.Ready
+        repeat(2) { resume(granted, true) }
+        assertEquals(listOf(initial.file), installs)
+        assertEquals(UpdateState.Idle, updates.state.value)
+        assertEquals(2, server.requestCount)
+    }
+
+    @Test fun postponeMissingBrowserAndCancellationLeaveNoPendingPermission() = runTest {
+        for (action in listOf("later", "browser", "cancel")) {
+            val updates = verifiedUpdate()
+            val ready = updates.state.value as UpdateState.Ready
+            try {
+                updates.installWhenResumed(ready, { false }, {
+                    if (action == "cancel") throw CancellationException()
+                    throw SecurityException()
+                }, { fail() })
+                val blocked = updates.state.value as UpdateState.Blocked
+                if (action == "later") updates.postpone(blocked) else {
+                    updates.downloadInBrowser(blocked) { throw IllegalStateException() }
+                    assertEquals(UpdateState.Notice(R.string.car_update_no_browser), updates.state.value)
+                    updates.dismiss()
+                }
+                updates.retryPermission(blocked)
+                assertNotEquals("cancel", action)
+            } catch (_: CancellationException) {
+                assertEquals("cancel", action)
+            }
+            updates.onPermissionResult(ready)
+            assertEquals(UpdateState.Idle, updates.state.value)
+        }
     }
 }

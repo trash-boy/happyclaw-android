@@ -14,6 +14,19 @@ The wrapper pins Gradle **8.11.1**, generated using the system `gradle wrapper` 
 
 Debug APK: `app/build/outputs/apk/debug/app-debug.apk`.
 
+### Jituo car updates
+
+`-Pjituo=true` alone builds a local car variant with version code 2 and no update service. Startup checks and **检查更新** require a valid HTTPS manifest URL. Phone builds omit the package-install permission and ignore the Jituo properties.
+
+Run the release preflight with the same properties as the release build. It checks the car flag, HTTPS URL without credentials, and an explicit code above 2. Also compare the code against the last published release, which the offline task cannot inspect.
+
+```sh
+./gradlew :app:validateJituoRelease :app:assembleRelease -Pjituo=true \
+  -PjituoUpdateUrl="$MANIFEST_URL" -PjituoVersionCode="$VERSION_CODE" -PjituoVersionName="$VERSION_NAME"
+```
+
+Sign the APK with the same signing certificates as the installed app. Publish the final signed APK (at most 200 MiB) over HTTPS before publishing the manifest. Set `versionCode` (integer) and `versionName` (string) to the APK values, `apkUrl` to its HTTPS URL, `sha256` to the 64 hexadecimal digits from `shasum -a 256` on the signed file, and `notes` to the release text. The client checks the file digest, package name, strictly newer version code and complete current signer set before requesting permission to install.
+
 ### Optional live E2E regression
 
 `LiveE2ETest` ports the read coverage of Apple's `LiveE2ETests.swift`. JUnit skips the whole class when any of `HAPPYCLAW_E2E_URL`, `HAPPYCLAW_E2E_USERNAME`, or `HAPPYCLAW_E2E_PASSWORD` is missing/blank, keeping ordinary builds offline. Export the username/password securely in your shell, then run:

@@ -1,4 +1,6 @@
 import groovy.json.JsonOutput
+import java.net.URI
+import java.net.URISyntaxException
 
 plugins {
     alias(libs.plugins.paparazzi)
@@ -10,6 +12,26 @@ plugins {
 
 // Opt in with -Pjituo=true; keep the phone launcher and controls unchanged.
 val jituo = providers.gradleProperty("jituo").orNull == "true"
+
+// Opt-in release preflight. Local car builds can still run without an update service.
+tasks.register("validateJituoRelease") {
+    group = "verification"
+    description = "Check the Jituo update manifest URL and release version code."
+    val enabledCarBuild = jituo
+    val manifestUrl = providers.gradleProperty("jituoUpdateUrl")
+    val code = providers.gradleProperty("jituoVersionCode")
+    doLast {
+        check(enabledCarBuild) { "Set -Pjituo=true for a Jituo release." }
+        val uri = try { URI(manifestUrl.getOrElse("")) } catch (_: URISyntaxException) { null }
+        check(uri?.host != null && uri.scheme.equals("https", ignoreCase = true) && uri.rawUserInfo == null &&
+            (uri.port == -1 || uri.port in 1..65535)) {
+            "Set -PjituoUpdateUrl to an HTTPS manifest URL without credentials."
+        }
+        check((code.orNull?.toIntOrNull() ?: 0) > 2) {
+            "Set -PjituoVersionCode above the development default (2) and the last published version."
+        }
+    }
+}
 
 android {
     namespace = "io.happyclaw.android"
