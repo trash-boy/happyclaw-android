@@ -89,7 +89,16 @@ class CarVisualComponentsUiTest(private val car: Boolean, private val wide: Bool
                     assertEquals(expected, tokens.scheme)
                     assertEquals(RoundedCornerShape(expected.cardCornerRadius.dp), shapes.medium)
                     assertEquals(RoundedCornerShape(expected.bubbleCornerRadius.dp), shapes.large)
+                    assertEquals(tokens.textMuted, colors.outline)
                     assertEquals(tokens.border.copy(alpha = expected.borderOpacity.toFloat()), colors.outlineVariant)
+                    assertNotEquals(colors.outline, colors.outlineVariant)
+                    val containers = listOf(
+                        colors.surfaceContainerLowest, colors.surfaceContainerLow, colors.surfaceContainer,
+                        colors.surfaceContainerHigh, colors.surfaceContainerHighest,
+                    )
+                    assertEquals(5, containers.distinct().size)
+                    assertEquals(if (dark) tokens.canvas else tokens.elevated, containers.first())
+                    assertEquals(tokens.surface, colors.surfaceContainer)
                     assertEquals(tokens.accent, colors.primary)
                     seen += expected
                 }
