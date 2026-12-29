@@ -50,12 +50,14 @@ class CarDictationTest {
 
     private fun TestScope.newStore(
         credentials: MemoryCredentials = MemoryCredentials(),
+        audio: CarAudioCoordinator = CarAudioCoordinator(),
         serviceFactory: (String, String?) -> AppService = { _, _ -> api },
     ): AppStore =
         AppStore(
             credentials = credentials,
             appearanceRepository = MemoryAppearance(),
             serviceFactory = serviceFactory,
+            audio = audio,
             snapshots = MemorySnapshots(),
             socketFactory = {
                 object : AppSocket {
@@ -71,8 +73,8 @@ class CarDictationTest {
             streamClock = { testScheduler.currentTime },
         ).also { stores += it }
 
-    private suspend fun TestScope.signedInStore(): AppStore {
-        val store = newStore()
+    private suspend fun TestScope.signedInStore(audio: CarAudioCoordinator = CarAudioCoordinator()): AppStore {
+        val store = newStore(audio = audio)
         store.signIn("https://claw.example", "alice", "pw")
         advanceUntilIdle()
         return store
@@ -124,6 +126,74 @@ class CarDictationTest {
         assertEquals("00:12 / 01:00", formatDictationDuration(12, 60))
         assertEquals("01:00 / 01:00", formatDictationDuration(60, 60))
         assertEquals("00:00 / 01:00", formatDictationDuration(-3, 60))
+    }
+
+    @Test fun recordingReservesAudioBeforeDialogFocusAndSignOutCancelsCapture() = runTest {
+        val focus = FakeSpeechFocus()
+        val audio = CarAudioCoordinator(focus)
+        val store = signedInStore(audio)
+        assertSame(store.workflows.audio, store.platforms.audio)
+        val file = createTempAudioFile()
+        val recorder = FakeCarAudioRecorder(file)
+        val messages = mutableListOf<Int>()
+        val controller = interruptionController(store, recorder, messages)
+        val voice = PendingSpeech()
+        val reply = ReplySpeechController(this, { voice }, store.workflows.audio) {}
+        reply.toggle("a", "消息"); runCurrent()
+        assertTrue(voice.started)
+        controller.requestRecording(key, store.workflows.generation - 1)
+        assertEquals("a", reply.activeId.value)
+        assertEquals(0, focus.releases)
+        controller.requestRecording(key, store.workflows.generation)
+        assertNull(reply.activeId.value)
+        assertEquals(1, voice.shutdowns)
+        assertEquals(1, focus.releases)
+        assertEquals(0, recorder.startCalls)
+        assertTrue(audio.recordingActive)
+        reply.toggle("b", "等待中")
+        assertNull(reply.activeId.value)
+        controller.onDialogFocusChanged(true)
+        assertEquals(1, recorder.startCalls)
+        reply.toggle("b", "录音中")
+        assertEquals(1, focus.requests)
+        assertEquals(CarDictationPhase.Recording, controller.uiState.value.phase)
+        store.signOut()
+        assertEquals(CarDictationPhase.Idle, controller.uiState.value.phase)
+        assertFalse(audio.recordingActive)
+        assertEquals(1, recorder.lastSession!!.cancelCalls)
+        assertFalse(file.exists())
+        voice.result.complete(true); runCurrent()
+        assertNull(reply.activeId.value)
+        assertEquals(listOf(R.string.car_voice_changed), messages)
+    }
+
+    @Test fun briefingStopsForSystemRecognizerAndLogoutStopsFreshPlaybackBeforeDispatch() = runTest {
+        val focus = FakeSpeechFocus()
+        val audio = CarAudioCoordinator(focus)
+        val store = signedInStore(audio)
+        val controller = interruptionController(store, FakeCarAudioRecorder(), mutableListOf())
+        val voice = PendingSpeech()
+        val player = CarBriefingPlayer(listOf(io.happyclaw.domain.CarBriefingItem("今日", "晨报")), this,
+            store.platforms.audio) { voice }
+        player.toggle(); runCurrent()
+        var launches = 0
+        controller.onVoiceInputTriggered(true, false, { _, _ ->
+            assertTrue(audio.recordingActive)
+            assertFalse(player.state.value.playing)
+            assertEquals(1, voice.shutdowns)
+            assertEquals(1, focus.releases)
+            launches++
+        }, { _, _ -> fail() })
+        assertEquals(1, launches)
+        controller.onSystemSpeechFinished()
+        assertFalse(audio.recordingActive)
+        player.toggle()
+        assertTrue(player.state.value.playing)
+        store.signOut()
+        assertFalse(player.state.value.playing)
+        assertEquals(2, focus.releases)
+        runCurrent()
+        assertEquals(1, voice.shutdowns)
     }
 
     @Test

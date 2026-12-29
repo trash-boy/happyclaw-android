@@ -149,13 +149,17 @@ internal class CarDictationSessionController(
                 onFallbackToKeyboard()
                 onNotifyMessage(R.string.car_voice_demo_unsupported)
             }
-            CarDictationEngine.SystemSpeech -> launchSystemSpeech(activeTarget, generation)
+            CarDictationEngine.SystemSpeech -> {
+                if (store.audio.startRecording(this, ::cancel)) launchSystemSpeech(activeTarget, generation)
+            }
             CarDictationEngine.ServerRecording -> requestBuiltInRecording(activeTarget, generation)
         }
     }
 
+    fun onSystemSpeechFinished() = store.audio.release(this)
+
     fun preflightBuiltInRecording(): Boolean =
-        _uiState.value.phase == CarDictationPhase.Idle && canRecord()
+        scope.isActive && !store.audio.recordingActive && _uiState.value.phase == CarDictationPhase.Idle && canRecord()
 
     private fun canRecord(): Boolean {
         if (currentTarget() == null) return false
@@ -191,6 +195,8 @@ internal class CarDictationSessionController(
         }
         if (!preflightBuiltInRecording()) return
         val capture = Capture(target, startedAtGeneration)
+        // The activity can stay RESUMED while our own dialog acquires focus.
+        if (!store.audio.startRecording(capture, ::cancel)) return
         current = capture
         _uiState.value = CarDictationUiState(CarDictationPhase.AwaitingFocus, 0, maxDurationSeconds)
         // Never start a stale request when returning from navigation or a permission overlay.
@@ -272,6 +278,7 @@ internal class CarDictationSessionController(
             try {
                 val recorded = session.stopAndFinalize()
                 capture.session = null
+                store.audio.release(capture)
                 tempFile = recorded?.file
                 if (current !== capture) return@launch
                 capture.failure.get()?.let { interruptRecording(it); return@launch }
@@ -337,6 +344,8 @@ internal class CarDictationSessionController(
                 deleteTempAudioFileQuietly(tempFile)
                 if (current === capture) {
                     current = null
+                    capture.session?.cancelAndDelete()
+                    store.audio.release(capture)
                     transcribeJob = null
                     _uiState.value = CarDictationUiState(CarDictationPhase.Idle, 0, maxDurationSeconds)
                 }
@@ -367,6 +376,7 @@ internal class CarDictationSessionController(
         timerJob?.cancel()
         timerJob = null
         capture?.session?.cancelAndDelete()
+        store.audio.release(capture ?: this)
         transcribeJob?.cancel()
         transcribeJob = null
         _uiState.value = CarDictationUiState(CarDictationPhase.Idle, 0, maxDurationSeconds)
@@ -443,6 +453,7 @@ internal fun rememberCarDictation(store: WorkflowStore, target: String?, keyboar
     }
 
     val speechLauncher = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
+        controller.onSystemSpeechFinished()
         val generation = pendingGeneration
         val originalTarget = pendingTarget
         pendingGeneration = null
@@ -481,10 +492,12 @@ internal fun rememberCarDictation(store: WorkflowStore, target: String?, keyboar
                     try {
                         speechLauncher.launch(request)
                     } catch (_: ActivityNotFoundException) {
+                        controller.onSystemSpeechFinished()
                         pendingGeneration = null
                         pendingTarget = null
                         startBuiltInRecording(activeTarget, generation)
                     } catch (_: SecurityException) {
+                        controller.onSystemSpeechFinished()
                         pendingGeneration = null
                         pendingTarget = null
                         startBuiltInRecording(activeTarget, generation)

@@ -58,6 +58,7 @@ class AppStore(
     streamClock: () -> Long = System::currentTimeMillis,
     text: (Int) -> String = { "" },
     private val loginMethods: LoginMethodRepository = MemoryLoginMethodRepository(),
+    private val audio: CarAudioCoordinator = CarAudioCoordinator(),
 ) : Closeable {
     private val mutableState = MutableStateFlow(AppState(restoring = autoRestore))
     val state = mutableState.asStateFlow()
@@ -88,10 +89,10 @@ class AppStore(
             credentialWarningCount = apps.sumOf { a -> a.entries.count { e -> e.expired || e.expiring_soon } })) } }).also { vault = it; if (state.value.wsConnected) it.handle(HappyClawSocketEvent.Connected) }
 
     val workflows = WorkflowStore({ service }, { sessionScope }, { state.value }, { block -> mutableState.update(block) },
-        unauthorized = { expire(R.string.login_expired) }, onMutation = { persistSnapshot() }, clockMs = streamClock, text = text)
+        unauthorized = { expire(R.string.login_expired) }, onMutation = { persistSnapshot() }, clockMs = streamClock, text = text, audio = audio)
 
     val platforms = PlatformStore({ service }, { sessionScope }, { state.value }, { block -> mutableState.update(block) },
-        unauthorized = { expire(R.string.login_expired) }, clock = streamClock, refreshWorkspaces = { refresh(AppTab.workspaces) })
+        unauthorized = { expire(R.string.login_expired) }, clock = streamClock, refreshWorkspaces = { refresh(AppTab.workspaces) }, audio = audio)
 
     init {
         networkMonitor?.let { monitor ->
@@ -125,6 +126,7 @@ class AppStore(
     }
 
     private fun retire(): AppService? {
+        audio.cancelAll()
         pairingJob?.cancel()
         pairingJob = null
         vault?.close(); vault = null
@@ -583,5 +585,5 @@ class AppStore(
         catch (e: CancellationException) { throw e }
         catch (_: Exception) { null }
 
-    override fun close() { vault?.close(); lifetime.cancel(); socket?.close(); service?.close(); scope.cancel() }
+    override fun close() { audio.cancelAll(); vault?.close(); lifetime.cancel(); socket?.close(); service?.close(); scope.cancel() }
 }

@@ -27,7 +27,7 @@ internal class AndroidReplySpeechEngine(context: Context) : ReplySpeechEngine {
     private val tts = TextToSpeech(context) { ready.complete(it == TextToSpeech.SUCCESS) }
     private var sequence = 0L
     override val maxLength get() = TextToSpeech.getMaxSpeechInputLength()
-    override suspend fun awaitReady() = ready.await()
+    override suspend fun awaitReady() = ready.await() && tts.setAudioAttributes(speechAttributes()) == TextToSpeech.SUCCESS
     override fun setRate(rate: Float) = tts.setSpeechRate(rate) == TextToSpeech.SUCCESS
 
     override suspend fun speak(text: String): Boolean {
@@ -59,10 +59,21 @@ internal class AndroidReplySpeechEngine(context: Context) : ReplySpeechEngine {
     override fun shutdown() { tts.shutdown() }
 }
 
+// Budget half a second per character at normal speed plus startup slack. Keep even
+// a long Chinese reply in chunks that fit inside the two-minute watchdog.
+private const val MAX_SPEECH_CHUNK = 220
+internal fun speechTimeoutMillis(length: Int, rate: Float): Long {
+    val speed = rate.takeIf { it.isFinite() && it > 0f } ?: 1f
+    return (10_000.0 + 500.0 * length.coerceAtLeast(0) / speed).toLong().coerceAtMost(120_000L)
+}
+
 /** Main-thread confined. Only the current tap may advance to another chunk or change the highlight. */
 internal class ReplySpeechController(
     private val scope: CoroutineScope,
     private val createEngine: () -> ReplySpeechEngine,
+    private val audio: CarAudioCoordinator = CarAudioCoordinator(),
+    private val interrupted: () -> Unit = {},
+    private val focusDenied: (() -> Unit)? = null,
     private val unavailable: () -> Unit,
 ) : DefaultLifecycleObserver {
     // Only the UI collection participates in Compose snapshots, never the playback jobs.
@@ -82,7 +93,11 @@ internal class ReplySpeechController(
 
     fun play(id: String, text: String, rate: Float? = null, onDone: () -> Unit = {}) {
         if (disposed || paused || !scope.isActive || text.isBlank()) return
-        if (playback != null) stopPlayback()
+        if (playback != null) stopPlayback(keepFocus = true)
+        if (!audio.startPlayback(this) { stop(); interrupted() }) {
+            (focusDenied ?: unavailable)()
+            return
+        }
         mutableActiveId.value = id
         val job = scope.launch(start = CoroutineStart.LAZY) {
             try {
@@ -90,7 +105,7 @@ internal class ReplySpeechController(
                 check(withTimeoutOrNull(10_000) { voice.awaitReady() } == true)
                 ensureActive()
                 if (rate != null) check(voice.setRate(rate))
-                val limit = voice.maxLength
+                val limit = minOf(voice.maxLength, MAX_SPEECH_CHUNK)
                 check(limit >= 2)
                 var start = 0
                 while (start < text.length) {
@@ -102,35 +117,44 @@ internal class ReplySpeechController(
                         if (split != null) end = split + 1
                         if (text[end - 1].isHighSurrogate()) end--
                     }
-                    check(voice.speak(text.substring(start, end)))
+                    val timeout = speechTimeoutMillis(end - start, rate ?: 1f)
+                    check(withTimeoutOrNull(timeout) { voice.speak(text.substring(start, end)) } == true)
                     start = end
                 }
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (_: Exception) {
                 ensureActive()
-                stopEngine(release = true)
+                stop()
                 unavailable()
                 return@launch
-            } finally {
-                if (playback === coroutineContext.job) {
-                    playback = null
-                    mutableActiveId.value = null
-                }
             }
             ensureActive()
-            onDone()
+            playback = null
+            mutableActiveId.value = null
+            // A briefing may start the next card synchronously under the same focus.
+            try { onDone() } finally {
+                if (playback == null) audio.release(this@ReplySpeechController)
+            }
         }
         playback = job
+        // Scope cancellation can happen before the first dispatch, skipping the job body entirely.
+        job.invokeOnCompletion {
+            if (playback === job) {
+                stop()
+                interrupted()
+            }
+        }
         job.start()
     }
 
-    private fun stopPlayback(release: Boolean = false) {
+    private fun stopPlayback(release: Boolean = false, keepFocus: Boolean = false) {
         val old = playback
         playback = null
         mutableActiveId.value = null
         old?.cancel()
         stopEngine(release)
+        if (!keepFocus) audio.release(this)
     }
 
     private fun stopEngine(release: Boolean) {
@@ -165,7 +189,7 @@ internal fun rememberReplySpeech(store: WorkflowStore, target: String?): ReplySp
     val scope = rememberCoroutineScope()
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     val controller = remember(context, lifecycle, store, store.generation, target) {
-        ReplySpeechController(scope, { AndroidReplySpeechEngine(context.applicationContext) }) {
+        ReplySpeechController(scope, { AndroidReplySpeechEngine(context.applicationContext) }, store.audio) {
             Toast.makeText(context, R.string.reply_speech_unavailable, Toast.LENGTH_LONG).show()
         }
     }

@@ -6,6 +6,7 @@ import androidx.lifecycle.LifecycleRegistry
 import io.happyclaw.domain.CarBriefingItem
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.*
@@ -14,19 +15,6 @@ import org.junit.Test
 @OptIn(ExperimentalCoroutinesApi::class)
 class CarBriefingPlayerTest {
     private val cards = listOf("晨报", "收件箱", "工作").map { CarBriefingItem(it, it) }
-
-    private class Focus : BriefingAudioFocus {
-        var requests = 0
-        var releases = 0
-        var allow = true
-        lateinit var lost: () -> Unit
-        override fun request(onLoss: () -> Unit): Boolean {
-            requests++
-            lost = onLoss
-            return allow
-        }
-        override fun abandon() { releases++ }
-    }
 
     private class Voice : ReplySpeechEngine {
         override val maxLength = 2
@@ -47,9 +35,9 @@ class CarBriefingPlayerTest {
     }
 
     @Test fun playsEveryChunkInOrderStopsAtEndAndReplaysFromFirst() = runTest {
-        val focus = Focus()
+        val focus = FakeSpeechFocus()
         val voice = Voice()
-        val player = CarBriefingPlayer(cards, this, focus) { voice }
+        val player = CarBriefingPlayer(cards, this, CarAudioCoordinator(focus)) { voice }
         player.toggle()
         runCurrent()
         for ((i, index) in listOf(0, 1, 1, 2).withIndex()) {
@@ -72,8 +60,8 @@ class CarBriefingPlayerTest {
 
     @Test fun manualNavigationAndSpeedCancelOldCallbacksAndPausedSelectionStaysSilent() = runTest {
         val voice = Voice()
-        val focus = Focus()
-        val player = CarBriefingPlayer(cards, this, focus) { voice }
+        val focus = FakeSpeechFocus()
+        val player = CarBriefingPlayer(cards, this, CarAudioCoordinator(focus)) { voice }
         player.previous(); player.toggle(); runCurrent()
         voice.pending.single().complete(true)
         player.next(); runCurrent()
@@ -97,12 +85,12 @@ class CarBriefingPlayerTest {
 
     @Test fun emptyQueueDeniedFocusAndEngineErrorsNeverAdvanceAndAllowRetry() = runTest {
         val voice = Voice()
-        val focus = Focus()
-        val empty = CarBriefingPlayer(emptyList(), this, focus) { error("no voice expected") }
+        val focus = FakeSpeechFocus()
+        val empty = CarBriefingPlayer(emptyList(), this, CarAudioCoordinator(focus)) { error("no voice expected") }
         empty.toggle(); empty.next(); empty.cycleRate(); empty.dispose()
         assertEquals(BriefingPlayback(), empty.state.value)
         assertEquals(0, focus.requests)
-        val player = CarBriefingPlayer(cards, this, focus) { voice }
+        val player = CarBriefingPlayer(cards, this, CarAudioCoordinator(focus)) { voice }
         focus.allow = false
         player.toggle(); runCurrent()
         assertEquals(R.string.briefing_focus_unavailable, player.state.value.error)
@@ -122,13 +110,83 @@ class CarBriefingPlayerTest {
         player.dispose()
     }
 
+    @Test fun splitScreenLossBeforeTheQueueArrivesConsumesAutoplayEvenAfterRefocus() = runTest {
+        val focus = FakeSpeechFocus()
+        val audio = CarAudioCoordinator(focus)
+        val gate = BriefingAutoPlay()
+        gate.onWindowFocusChanged(true)
+        gate.onWindowFocusChanged(false) // Multi-resume keeps the lifecycle RESUMED.
+        gate.onWindowFocusChanged(true)
+        val player = CarBriefingPlayer(cards, this, audio) { Voice() }
+        if (gate.consume(true, true, audio.recordingActive)) player.toggle()
+        runCurrent()
+        assertEquals(0, focus.requests)
+        assertFalse(player.state.value.playing)
+        player.toggle()
+        runCurrent()
+        assertTrue(player.state.value.playing)
+        player.dispose()
+    }
+
+    @Test fun autoplayRequiresAllThreeConditionsAndNeverRetriesOnResumeOrRecordingEnd() {
+        for (resumed in listOf(true, false)) for (focused in listOf(true, false)) for (recording in listOf(true, false)) {
+            val gate = BriefingAutoPlay()
+            assertEquals(resumed && focused && !recording, gate.consume(resumed, focused, recording))
+            assertFalse(gate.consume(true, true, false))
+        }
+        val paused = BriefingAutoPlay()
+        paused.cancel()
+        assertFalse(paused.consume(true, true, false))
+    }
+
+    @Test fun hungSecondChunkReleasesFocusAndRetryRestartsCurrentCardAtSelectedRate() = runTest {
+        val focus = FakeSpeechFocus()
+        val voice = Voice()
+        val player = CarBriefingPlayer(cards, this, CarAudioCoordinator(focus)) { voice }
+        player.next(); player.cycleRate(); player.toggle(); runCurrent()
+        advanceTimeBy(speechTimeoutMillis(2, 1.25f) - 1)
+        voice.pending.single().complete(true); runCurrent()
+        assertEquals(listOf("收件", "箱"), voice.spoken)
+        advanceTimeBy(speechTimeoutMillis(1, 1.25f) - 1); runCurrent()
+        assertTrue(player.state.value.playing)
+        advanceTimeBy(1); runCurrent()
+        assertEquals(BriefingPlayback(1, rate = 1.25f, error = R.string.reply_speech_unavailable), player.state.value)
+        assertEquals(1, voice.stops)
+        assertEquals(1, voice.releases)
+        assertEquals(1, focus.releases)
+        player.toggle(); runCurrent()
+        voice.pending[1].complete(true); runCurrent()
+        assertEquals(listOf("收件", "箱", "收件"), voice.spoken)
+        assertTrue(player.state.value.playing)
+        player.dispose()
+        assertEquals(2, focus.releases)
+    }
+
+    @Test fun noisyRoutePausesAtCurrentCardAndOldBroadcastCannotStopTheReplay() = runTest {
+        val focus = FakeSpeechFocus()
+        val routes = FakeRoutes()
+        val voice = Voice()
+        val player = CarBriefingPlayer(cards, this, CarAudioCoordinator(focus, routes)) { voice }
+        player.next(); player.toggle(); runCurrent()
+        val disconnected = routes.listeners.single()
+        disconnected()
+        assertEquals(BriefingPlayback(index = 1), player.state.value)
+        assertEquals(1, routes.removed)
+        assertEquals(1, focus.releases)
+        player.toggle(); runCurrent()
+        disconnected(); voice.pending.first().complete(true); runCurrent()
+        assertEquals(BriefingPlayback(index = 1, playing = true), player.state.value)
+        player.dispose()
+        assertEquals(2, routes.removed)
+    }
+
     @Test fun focusLossBackgroundAndExitDuringDispatchReleaseImmediatelyWithoutAutoplay() = runTest {
         val owner = object : LifecycleOwner {
             override val lifecycle = LifecycleRegistry.createUnsafe(this).apply { currentState = Lifecycle.State.RESUMED }
         }
         val voice = Voice()
-        val focus = Focus()
-        val player = CarBriefingPlayer(cards, this, focus) { voice }
+        val focus = FakeSpeechFocus()
+        val player = CarBriefingPlayer(cards, this, CarAudioCoordinator(focus)) { voice }
         owner.lifecycle.addObserver(player)
         player.toggle(); runCurrent()
         focus.lost()

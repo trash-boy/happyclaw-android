@@ -116,6 +116,7 @@ class WorkflowStore(
     private val onMutation: () -> Unit = {},
     private val clockMs: () -> Long = System::currentTimeMillis,
     private val text: (Int) -> String = { "" },
+    internal val audio: CarAudioCoordinator = CarAudioCoordinator(),
 ) {
     private var imageLoader: Pair<String, CachedMarkdownImageLoader>? = null
     internal fun markdownImageLoader(context: android.content.Context): MarkdownImageLoader {

@@ -38,6 +38,7 @@ class AppContainer(context: Context) {
     val credentials: CredentialStore = KeystoreCredentialStore(context.applicationContext)
     val appearance = AppearanceStore(context.applicationContext)
     val appStore = AppStore(credentials, appearance,
+        audio = androidCarAudio(context.applicationContext),
         loginMethods = DataStoreLoginMethodRepository(context),
         serviceFactory = { server, token -> ApiAppService(HappyClawApiClient(server, token, client = http, enableResponseCache = true)) },
         text = { context.applicationContext.getString(it) },

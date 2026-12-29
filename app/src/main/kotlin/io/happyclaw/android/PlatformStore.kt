@@ -46,6 +46,7 @@ class PlatformStore(
     private val unauthorized: suspend () -> Unit,
     private val clock: () -> Long = System::currentTimeMillis,
     private val refreshWorkspaces: () -> Job? = { null },
+    internal val audio: CarAudioCoordinator = CarAudioCoordinator(),
 ) {
     private val jobs = mutableMapOf<String, Job>()
     private val freshness = mutableMapOf<String, Long>()

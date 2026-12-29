@@ -1,8 +1,5 @@
 package io.happyclaw.android
 
-import android.media.AudioAttributes
-import android.media.AudioFocusRequest
-import android.media.AudioManager
 import androidx.lifecycle.DefaultLifecycleObserver
 import androidx.lifecycle.LifecycleOwner
 import io.happyclaw.domain.CarBriefingItem
@@ -10,37 +7,6 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
-
-internal interface BriefingAudioFocus {
-    fun request(onLoss: () -> Unit): Boolean
-    fun abandon()
-}
-
-internal class AndroidBriefingAudioFocus(private val manager: AudioManager) : BriefingAudioFocus {
-    private var held: AudioFocusRequest? = null
-
-    override fun request(onLoss: () -> Unit): Boolean {
-        val attributes = AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_MEDIA)
-            .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH).build()
-        lateinit var request: AudioFocusRequest
-        request = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
-            .setAudioAttributes(attributes)
-            .setWillPauseWhenDucked(true)
-            .setOnAudioFocusChangeListener { change ->
-                // Delivered on the main looper. A retired request can't pause a new trip.
-                if (held === request && change < 0) onLoss()
-            }.build()
-        if (manager.requestAudioFocus(request) != AudioManager.AUDIOFOCUS_REQUEST_GRANTED) return false
-        held = request
-        return true
-    }
-
-    override fun abandon() {
-        val request = held ?: return
-        held = null
-        manager.abandonAudioFocusRequest(request)
-    }
-}
 
 internal data class BriefingPlayback(
     val index: Int = 0,
@@ -54,12 +20,16 @@ internal data class BriefingPlayback(
 internal class CarBriefingPlayer(
     private val items: List<CarBriefingItem>,
     private val scope: CoroutineScope,
-    private val focus: BriefingAudioFocus,
+    audio: CarAudioCoordinator,
     createEngine: () -> ReplySpeechEngine,
 ) : DefaultLifecycleObserver {
     private val playback = MutableStateFlow(BriefingPlayback())
     val state = playback.asStateFlow()
-    private val speech = ReplySpeechController(scope, createEngine) { pause(R.string.reply_speech_unavailable) }
+    private val speech = ReplySpeechController(scope, createEngine, audio,
+        interrupted = { pause() },
+        focusDenied = { pause(R.string.briefing_focus_unavailable) },
+        unavailable = { pause(R.string.reply_speech_unavailable) },
+    )
     private var disposed = false
     private var background = false
 
@@ -67,10 +37,6 @@ internal class CarBriefingPlayer(
         val current = state.value
         if (current.playing) return pause()
         if (items.isEmpty() || disposed || background || !scope.isActive) return
-        if (!runCatching { focus.request { pause() } }.getOrDefault(false)) {
-            playback.value = current.copy(error = R.string.briefing_focus_unavailable)
-            return
-        }
         play(if (current.completed) 0 else current.index)
     }
 
@@ -94,6 +60,7 @@ internal class CarBriefingPlayer(
     private fun play(index: Int) {
         val rate = state.value.rate
         playback.value = BriefingPlayback(index, playing = true, rate = rate)
+        if (items[index].speech.isBlank()) return pause(R.string.reply_speech_unavailable)
         speech.play(index.toString(), items[index].speech, rate) {
             if (index < items.lastIndex) play(index + 1)
             else pause(completed = true)
@@ -104,7 +71,6 @@ internal class CarBriefingPlayer(
         if (!state.value.playing) return
         playback.value = state.value.copy(playing = false, completed = completed, error = error)
         speech.stop()
-        runCatching { focus.abandon() }
     }
 
     override fun onResume(owner: LifecycleOwner) { background = false }

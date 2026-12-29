@@ -1,16 +1,18 @@
 package io.happyclaw.android
 
-import android.media.AudioManager
+import android.view.ViewTreeObserver
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.Saver
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -23,43 +25,63 @@ import io.happyclaw.domain.CarBriefingItem
 
 internal const val BRIEFING_ROUTE = "commuteBriefing"
 
+/** Losing focus while the inbox is loading permanently consumes this visit's auto-play. */
+internal class BriefingAutoPlay(private var pending: Boolean = true) {
+    fun cancel() { pending = false }
+    fun onWindowFocusChanged(focused: Boolean) { if (!focused) cancel() }
+
+    fun consume(lifecycleResumed: Boolean, windowFocused: Boolean, recordingActive: Boolean): Boolean {
+        val allowed = pending && lifecycleResumed && windowFocused && !recordingActive
+        cancel()
+        return allowed
+    }
+
+    companion object {
+        val saver = Saver<BriefingAutoPlay, Boolean>(save = { it.pending }, restore = { BriefingAutoPlay(it) })
+    }
+}
+
 @Composable
 internal fun CarBriefingScreen(store: PlatformStore, identity: Long, back: () -> Unit) = key(store, identity) {
     val context = LocalContext.current.applicationContext
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     val scope = rememberCoroutineScope()
-    var autoPlay by rememberSaveable { mutableStateOf(true) }
+    val view = LocalView.current
+    val autoPlay = rememberSaveable(saver = BriefingAutoPlay.saver) { BriefingAutoPlay() }
+    DisposableEffect(view, lifecycle) {
+        val listener = ViewTreeObserver.OnWindowFocusChangeListener(autoPlay::onWindowFocusChanged)
+        view.viewTreeObserver.addOnWindowFocusChangeListener(listener)
+        autoPlay.onWindowFocusChanged(view.hasWindowFocus())
+        val observer = LifecycleEventObserver { _, event -> if (event == Lifecycle.Event.ON_PAUSE) autoPlay.cancel() }
+        lifecycle.addObserver(observer)
+        onDispose {
+            lifecycle.removeObserver(observer)
+            view.viewTreeObserver.takeIf { it.isAlive }?.removeOnWindowFocusChangeListener(listener)
+        }
+    }
     var queue by remember { mutableStateOf<List<CarBriefingItem>?>(null) }
     LaunchedEffect(Unit) { queue = store.commuteBriefing() }
     val player = remember(queue, lifecycle) {
         queue?.takeIf { it.isNotEmpty() }?.let { items ->
-            CarBriefingPlayer(items, scope, AndroidBriefingAudioFocus(context.getSystemService(AudioManager::class.java))) {
+            CarBriefingPlayer(items, scope, store.audio) {
                 AndroidReplySpeechEngine(context)
             }
         }
     }
     DisposableEffect(lifecycle, player) {
-        // A backgrounded refresh or restored tab must not start speaking on its own.
-        val observer = LifecycleEventObserver { _, event -> if (event == Lifecycle.Event.ON_PAUSE) autoPlay = false }
-        lifecycle.addObserver(observer)
         player?.let { lifecycle.addObserver(it) }
-        onDispose {
-            lifecycle.removeObserver(observer)
-            player?.let { lifecycle.removeObserver(it); it.dispose() }
-        }
+        onDispose { player?.let { lifecycle.removeObserver(it); it.dispose() } }
     }
-    LaunchedEffect(player) {
+    LaunchedEffect(player, view) {
         if (player != null) lifecycle.withResumed {
-            if (autoPlay) {
-                autoPlay = false
-                player.toggle()
-            }
+            if (autoPlay.consume(lifecycle.currentState == Lifecycle.State.RESUMED,
+                    view.hasWindowFocus(), store.audio.recordingActive)) player.toggle()
         }
     }
-    val exit = { autoPlay = false; player?.dispose(); back() }
+    val exit = { autoPlay.cancel(); player?.dispose(); back() }
     BackHandler(onBack = exit)
     val playback = player?.state?.collectAsState()?.value ?: BriefingPlayback()
-    CarBriefingContent(queue, playback, exit, { player?.toggle() }, { player?.previous() },
+    CarBriefingContent(queue, playback, exit, { autoPlay.cancel(); player?.toggle() }, { player?.previous() },
         { player?.next() }, { player?.cycleRate() })
 }
 
