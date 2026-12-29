@@ -33,12 +33,14 @@ class CarRestSessionTest {
         assertThrows(IllegalArgumentException::class.java) { RestTimer.start(0, 0, 0) }
     }
 
-    private class Window(override var brightness: Float = -1f, override var keepAwake: Boolean = false) : RestWindow {
+    internal class Window(override var brightness: Float = -1f, override var keepAwake: Boolean = false) : RestWindow {
         var fullscreen = false
         var fail = false
+        var releases = 0
         override fun systemBrightness() = 0.6f
-        override fun enterFullscreen() { fullscreen = true; check(!fail) }
-        override fun leaveFullscreen() { fullscreen = false }
+        override fun enterFullscreen() { hideSystemBars(); check(!fail) }
+        override fun hideSystemBars() { fullscreen = true }
+        override fun leaveFullscreen() { fullscreen = false; releases++ }
     }
 
     private class Owner : LifecycleOwner {
@@ -84,6 +86,43 @@ class CarRestSessionTest {
         assertTrue(window.keepAwake)
         assertFalse(window.fullscreen)
         assertEquals(RestPhase.Cancelled, rest.timer.phase)
+    }
+
+    @Test fun inPlaceChangesPreserveTheFadeAndManualBrightnessOnlyWhileStarted() = runTest {
+        val owner = Owner()
+        val window = Window(0.45f)
+        val rest = create(window) { _, _ -> error("unexpected wake") }
+        rest.refreshFullscreen()
+        assertFalse(window.fullscreen || window.keepAwake)
+        rest.onStart(owner)
+        advanceTimeBy(250)
+        val partial = window.brightness
+        assertTrue(partial in 0.03f..0.44f)
+        window.fullscreen = false
+        rest.refreshFullscreen()
+        assertTrue(window.fullscreen && window.keepAwake)
+        assertEquals(partial, window.brightness)
+        advanceTimeBy(320)
+        assertEquals(0.025f, window.brightness)
+        rest.toggleBrightness()
+        advanceTimeBy(600)
+        rest.refreshFullscreen()
+        advanceTimeBy(600)
+        assertEquals(0.45f, window.brightness)
+        assertFalse(rest.state.value.dim)
+        assertEquals(0, window.releases)
+        rest.onStop(owner)
+        window.brightness = 0.27f
+        rest.refreshFullscreen()
+        assertFalse(window.fullscreen || window.keepAwake)
+        rest.onStart(owner)
+        rest.toggleBrightness()
+        advanceTimeBy(600)
+        rest.cancel()
+        rest.refreshFullscreen()
+        assertEquals(0.27f, window.brightness)
+        assertEquals(2, window.releases)
+        assertFalse(window.fullscreen || window.keepAwake)
     }
 
     @Test fun failedSetupRollsBackAndAnAlreadyDarkerWindowNeverBrightens() = runTest {

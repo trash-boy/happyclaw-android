@@ -68,8 +68,12 @@ private class AndroidRestWindow(private val window: Window) : RestWindow {
         for (type in listOf(WindowInsetsCompat.Type.statusBars(), WindowInsetsCompat.Type.navigationBars())) {
             if (insets?.isVisible(type) != false) visibleBars = visibleBars or type
         }
+        hideSystemBars()
+    }
+
+    override fun hideSystemBars() {
         bars.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
-        bars.hide(visibleBars)
+        bars.hide(WindowInsetsCompat.Type.statusBars() or WindowInsetsCompat.Type.navigationBars())
     }
 
     override fun leaveFullscreen() {
@@ -82,7 +86,6 @@ private class AndroidRestWindow(private val window: Window) : RestWindow {
 internal fun CarRestScreen(window: Window, state: StateFlow<AppState>, identity: Long, exit: () -> Unit) {
     val context = LocalContext.current.applicationContext
     val scope = rememberCoroutineScope()
-    val lifecycle = LocalLifecycleOwner.current.lifecycle
     val session = remember(window, identity) {
         CarRestSession(scope, RestWindowLease(AndroidRestWindow(window)), SystemClock::elapsedRealtime,
             System::currentTimeMillis) { start, end ->
@@ -97,21 +100,31 @@ internal fun CarRestScreen(window: Window, state: StateFlow<AppState>, identity:
             }
         }
     }
-    // The manifest handles split-screen, font and night changes in place. Rebind the lease
-    // without restarting the monotonic timer or replaying an already delivered greeting.
-    DisposableEffect(lifecycle, session, LocalConfiguration.current) {
-        lifecycle.addObserver(session)
-        onDispose {
-            lifecycle.removeObserver(session)
-            session.detach()
-        }
-    }
+    RestSessionEffects(session)
     val close = { session.cancel(); exit() }
     BackHandler(onBack = close)
     val rest by session.state.collectAsState()
     CarRestContent(clockFormat.format(Instant.ofEpochMilli(rest.time).atZone(ZoneId.systemDefault())),
         rest.timer, rest.dim, rest.waking, rest.error, session::preset, session::extend,
         session::toggle, session::toggleBrightness, session::mute, close)
+}
+
+@Composable
+internal fun RestSessionEffects(session: CarRestSession) {
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    // In-place resize and night changes can reveal the bars. Keep the same window snapshot,
+    // fade and greeting until STOP, window replacement or removal of the overlay.
+    DisposableEffect(session, LocalConfiguration.current) {
+        session.refreshFullscreen()
+        onDispose {}
+    }
+    DisposableEffect(lifecycle, session) {
+        lifecycle.addObserver(session)
+        onDispose {
+            lifecycle.removeObserver(session)
+            session.detach()
+        }
+    }
 }
 
 @OptIn(ExperimentalLayoutApi::class)

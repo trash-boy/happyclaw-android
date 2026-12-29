@@ -50,6 +50,7 @@ internal interface RestWindow {
     var keepAwake: Boolean
     fun systemBrightness(): Float?
     fun enterFullscreen()
+    fun hideSystemBars()
     fun leaveFullscreen()
 }
 
@@ -68,6 +69,10 @@ internal class RestWindowLease(private val window: RestWindow) {
             release()
             throw error
         }
+    }
+
+    fun refreshFullscreen() {
+        if (original != null) window.hideSystemBars()
     }
 
     fun setCounting(counting: Boolean) {
@@ -129,6 +134,8 @@ internal class CarRestSession(
     private var ticker: Job? = null
     private var fade: Job? = null
     private var greeting: Job? = null
+
+    fun refreshFullscreen() = window.refreshFullscreen()
 
     override fun onStart(owner: LifecycleOwner) {
         if (ticker != null || timer.phase == RestPhase.Cancelled) return
