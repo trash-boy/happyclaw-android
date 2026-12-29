@@ -64,7 +64,8 @@ class WorkflowPresentationTest {
 
     @Test fun connectionRecoveryIsHiddenWhenHealthyOrInDemo() {
         for (demo in listOf(false, true)) for (connected in listOf(false, true)) for (failed in listOf(false, true)) {
-            val state = AppState(isDemo = demo, wsConnected = connected, refreshFailed = failed)
+            val state = AppState(isDemo = demo, wsConnected = connected,
+                failedTabs = if (failed) setOf(io.happyclaw.domain.AppTab.workspaces) else emptySet())
             assertEquals(!demo && (!connected || failed), state.showConnectionRecovery)
         }
         assertFalse(AppState(wsConnected = true, banner = AppMessage(R.string.invalid_pairing)).showConnectionRecovery)

@@ -182,6 +182,49 @@ class WorkflowStoreTest {
         assertEquals(before + 2, api.messageCalls)
     }
 
+    @Test fun connectedDuringFailedHydrationRetriesOnceAndDoesNotLoopOnFailure() = runTest {
+        val s = live()
+        for (recover in listOf(true, false)) {
+            val gate = CompletableDeferred<Unit>()
+            var reads = 0
+            api.beforeHydrate = {
+                if (++reads == 1) { gate.await(); throw IOException("old route") }
+                if (!recover) throw IOException("new route")
+            }
+            api.hydration = SessionHydrationPayload(listOf(msg("latest", 1)), false, null, emptyList(), null)
+            s.workflows.loadSession()
+            repeat(4) { s.event(HappyClawSocketEvent.Connected) }
+            assertEquals(1, reads)
+            gate.complete(Unit); advanceUntilIdle()
+            assertEquals(2, reads)
+            assertEquals("latest", s.chat().messages.single().id)
+            assertEquals(if (recover) null else "new route", s.chat().error)
+            assertFalse(s.chat().loading)
+        }
+    }
+
+    @Test fun disconnectInvalidatesInFlightSuccessAndCancellationDiscardsQueuedRetry() = runTest {
+        val s = live()
+        for (cancel in listOf(true, false)) {
+            val gate = CompletableDeferred<Unit>()
+            var reads = 0
+            api.beforeHydrate = {
+                if (++reads == 1) withContext(NonCancellable) { gate.await() }
+                api.hydration = SessionHydrationPayload(listOf(msg("page-$reads", 1)), false, null, emptyList(), null)
+            }
+            val job = s.workflows.loadSession()!!
+            s.event(HappyClawSocketEvent.Disconnected("tunnel"))
+            s.event(HappyClawSocketEvent.Connected)
+            if (cancel) job.cancel()
+            gate.complete(Unit); advanceUntilIdle()
+            assertFalse(s.chat().loading)
+            assertNull(s.chat().error)
+            assertEquals(cancel, job.isCancelled)
+            assertEquals(if (cancel) 1 else 2, reads)
+            assertEquals(if (cancel) emptyList() else listOf("page-2"), s.chat().messages.map { it.id })
+        }
+    }
+
     @Test fun duplicateLoadsAndIdleSnapshotsDoNotEnqueueHistory() = runTest {
         val s = live()
         val before = api.messageCalls
@@ -1784,8 +1827,10 @@ class WorkflowStoreTest {
     private inner class WorkflowFake : AppService {
         var hydration: SessionHydrationPayload? = null
         val hydrationRequests = mutableListOf<String>()
+        var beforeHydrate: suspend () -> Unit = {}
         override suspend fun hydrate(ws: String, sid: String): SessionHydrationPayload? {
             hydrationRequests += sid
+            beforeHydrate()
             return hydration
         }
         var beforeFiles: suspend () -> Unit = {}

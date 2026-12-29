@@ -30,12 +30,21 @@ data class AppState(
     val selectedTab: AppTab = AppTab.chat,
     val data: StateSnapshot = StateSnapshot(),
     val offline: Boolean = false,
+    // Device reachability is independent of browsing an unvalidated saved session.
+    val networkAvailable: Boolean = true,
     val loadingTabs: Set<AppTab> = emptySet(),
     val refreshingTabs: Set<AppTab> = emptySet(),
-    val refreshFailed: Boolean = false,
+    val failedTabs: Set<AppTab> = emptySet(),
     val platform: PlatformState = PlatformState(),
     val workflow: WorkflowState = WorkflowState(),
     val demoMessages: List<ChatMessage> = emptyList(),
+) {
+    val refreshFailed: Boolean get() = failedTabs.isNotEmpty()
+}
+
+private fun AppState.refreshResult(tab: AppTab, error: AppMessage? = null) = copy(
+    failedTabs = if (error == null) failedTabs - tab else failedTabs + tab,
+    banner = error,
 )
 
 internal val AppState.showConnectionRecovery: Boolean
@@ -97,6 +106,7 @@ class AppStore(
         networkMonitor?.let { monitor ->
             scope.launch {
                 monitor.available.distinctUntilChanged().collect { available ->
+                    mutableState.update { it.copy(networkAvailable = available) }
                     if (available) onNetworkReady()
                 }
             }
@@ -141,8 +151,9 @@ class AppStore(
         activeCredentials = null
         lifetime = SupervisorJob(scope.coroutineContext[Job])
         sessionScope = CoroutineScope(scope.coroutineContext + lifetime)
-        val server = state.value.serverURL
-        mutableState.value = AppState(identity = ++identity, serverURL = server)
+        val previous = state.value
+        mutableState.value = AppState(identity = ++identity, serverURL = previous.serverURL,
+            networkAvailable = previous.networkAvailable)
         return old
     }
 
@@ -164,13 +175,9 @@ class AppStore(
                 return@launch
             }
             socket?.reconnect()
-            if (current.refreshFailed) refresh()
-            // A workspace refresh already loads the selected session after updating its selection.
-            val refreshLoadsSession = current.refreshFailed && when (current.selectedTab) {
-                AppTab.chat, AppTab.workspaces, AppTab.platform -> true
-                AppTab.agents, AppTab.automations -> false
-            }
-            if (!refreshLoadsSession && (networkChanged || !current.wsConnected)) workflows.loadSession()
+            // Session recovery must not depend on the workspace retry also succeeding.
+            if (networkChanged || !current.wsConnected) workflows.requestLatest()
+            current.failedTabs.forEach { refresh(it) }
         }
     }
 
@@ -415,7 +422,15 @@ class AppStore(
     }
 
     fun reconnect() {
-        if (state.value.showConnectionRecovery) socket?.reconnect()
+        val current = state.value
+        if (!current.showConnectionRecovery) return
+        socket?.reconnect()
+        // The shell also refreshes the visible tab (including its workspace dependency).
+        current.failedTabs.forEach { tab ->
+            if (tab == current.selectedTab) return@forEach
+            if (tab == AppTab.workspaces && current.selectedTab in setOf(AppTab.chat, AppTab.platform)) return@forEach
+            refresh(tab)
+        }
     }
 
     fun onBackground() {
@@ -439,7 +454,7 @@ class AppStore(
         refreshJobs[key]?.takeIf { it.isActive }?.let { job ->
             if (userInitiated) mutableState.update { it.copy(refreshingTabs = it.refreshingTabs + key) }
             // Workspace sync may have failed after the overview started. Its own job coalesces retries.
-            if (key == AppTab.platform && state.value.refreshFailed) refresh(AppTab.workspaces)
+            if (key == AppTab.platform && AppTab.workspaces in state.value.failedTabs) refresh(AppTab.workspaces)
             return job
         }
         val requestIdentity = identity
@@ -455,10 +470,12 @@ class AppStore(
                 when (key) {
                     AppTab.platform -> {
                         // Overview reads have their own errors and cannot clear a failed workspace sync.
-                        val workspaces = if (userInitiated || state.value.refreshFailed) refresh(AppTab.workspaces) else null
+                        val workspaces = if (userInitiated || AppTab.workspaces in state.value.failedTabs) refresh(AppTab.workspaces) else null
                         try { workspaces?.join() } finally { if (!isActive) workspaces?.cancel() }
                         val overview = platforms.overview(userInitiated)
                         try { overview?.join() } finally { if (!isActive) overview?.cancel() }
+                        ensureActive()
+                        mutableState.update { it.copy(failedTabs = it.failedTabs - key) }
                     }
                     AppTab.workspaces -> {
                         val result = client.workspaces()
@@ -475,25 +492,29 @@ class AppStore(
                         mutableState.update { old ->
                             val ws = result.workspaces.firstOrNull { it.jid == old.data.selectedWorkspaceJid } ?: result.workspaces.firstOrNull()
                             val sid = sessions[ws?.jid]?.firstOrNull { it.id == old.data.selectedSessionId } ?: sessions[ws?.jid]?.firstOrNull()
-                            old.copy(refreshFailed = sessionError != null, banner = sessionError?.let { errorMessage(it) }, data = old.data.copy(workspaces = result.workspaces, sessionsByWorkspace = sessions,
+                            old.refreshResult(key, sessionError?.let(::errorMessage)).copy(data = old.data.copy(workspaces = result.workspaces, sessionsByWorkspace = sessions,
                                 selectedWorkspaceJid = ws?.jid, selectedSessionId = sid?.id))
                         }
                     }
-                    AppTab.agents -> { val items = client.agents(); ensureActive(); mutableState.update { it.copy(refreshFailed = false, banner = null, data = it.data.copy(agents = items)) } }
+                    AppTab.agents -> {
+                        val items = client.agents()
+                        ensureActive()
+                        mutableState.update { it.refreshResult(key).copy(data = it.data.copy(agents = items)) }
+                    }
                     AppTab.automations -> {
+                        val workRequest = platforms.beginWorkRefresh()
                         try {
                             val items = client.automations()
                             ensureActive()
-                            mutableState.update { it.copy(banner = null, data = it.data.copy(automations = items)) }
+                            mutableState.update { it.copy(data = it.data.copy(automations = items)) }
                             persistSnapshot()
                         } catch (e: HappyClawApiError.UnsupportedEndpoint) {
                             ensureActive()
                             workflows.unsupported(e)
-                            mutableState.update { it.copy(banner = null) }
                         }
-                        val work = client.workItems()
+                        platforms.refreshWorkItems(workRequest)
                         ensureActive()
-                        mutableState.update { it.copy(refreshFailed = false, workflow = it.workflow.copy(workItems = work)) }
+                        mutableState.update { it.refreshResult(key) }
                     }
                     else -> Unit
                 }
@@ -503,12 +524,12 @@ class AppStore(
             catch (e: HappyClawApiError.UnsupportedEndpoint) {
                 ensureActive()
                 workflows.unsupported(e)
-                mutableState.update { it.copy(refreshFailed = false, banner = null) }
+                mutableState.update { it.refreshResult(key) }
             }
             catch (e: Exception) { e.rethrowIfCancellation();
                 ensureActive()
                 if (e is HappyClawApiError.Unauthorized) expire(R.string.login_expired)
-                else mutableState.update { it.copy(refreshFailed = true, banner = errorMessage(e)) }
+                else mutableState.update { it.refreshResult(key, errorMessage(e)) }
             } finally {
                 // Cancellation still owns cleanup, unless this identity has been retired.
                 cleanup(currentCoroutineContext()[Job])
@@ -531,6 +552,7 @@ class AppStore(
         retire()?.close()
         val fixtures = HappyClawFixtures
         mutableState.value = AppState(identity = identity, connection = ConnectionState.connected, isDemo = true,
+            networkAvailable = state.value.networkAvailable,
             currentUser = fixtures.demoUser,
             data = StateSnapshot(fixtures.workspaces, fixtures.workspaces.associate { it.jid to fixtures.sessions }, fixtures.agentProfiles,
                 fixtures.automations, fixtures.workspaces.firstOrNull()?.jid, fixtures.sessions.firstOrNull()?.id),

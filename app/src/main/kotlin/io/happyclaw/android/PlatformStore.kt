@@ -50,10 +50,17 @@ class PlatformStore(
     private val jobs = mutableMapOf<String, Job>()
     private val freshness = mutableMapOf<String, Long>()
     private val workRevisions = mutableMapOf<String, Int>()
+    private var workRequestId = 0L
+    private var appliedWorkRequest = 0L
     private val runRevisions = mutableMapOf<String, Int>()
     private var memoryRequest: String? = null
     private var demoMemories = HappyClawFixtures.memories
-    fun reset() { jobs.values.forEach { it.cancel() }; jobs.clear(); freshness.clear(); workRevisions.clear(); runRevisions.clear(); memoryRequest = null; demoMemories = HappyClawFixtures.memories }
+    fun reset() {
+        appliedWorkRequest = workRequestId
+        jobs.values.toList().forEach { it.cancel() }
+        jobs.clear(); freshness.clear(); workRevisions.clear(); runRevisions.clear()
+        memoryRequest = null; demoMemories = HappyClawFixtures.memories
+    }
     private fun edit(block: (PlatformState) -> PlatformState) = update { it.copy(platform = block(it.platform)) }
     private fun command(key: String, block: suspend () -> Unit): Job? {
         if (jobs[key]?.isActive == true) return jobs[key]
@@ -105,12 +112,10 @@ class PlatformStore(
     fun load(destination: PlatformDestination, force: Boolean = false): Job? = when (destination) {
         PlatformDestination.credentials -> load(ServerCapability.credentials, force, { HappyClawFixtures.credentialApps }, { it.credentialApps() }) { v -> edit { it.copy(credentialCount = v.size, credentialWarningCount = v.sumOf { a -> a.entries.count { e -> e.expired || e.expiring_soon } }) } }
         PlatformDestination.memory -> memories(force = force)
-        PlatformDestination.workItems -> load(ServerCapability.workItems, force, { HappyClawFixtures.workItems to emptyMap<String, Int>() }, { api -> val before = workRevisions.toMap(); api.workItems() to before }) { (items, before) ->
-            val fetched = items.map { item -> if (before[item.id] != workRevisions[item.id]) state().platform.workDetails[item.id] ?: item else item }
-            val changed = workRevisions.filter { (id, revision) -> before[id] != revision && fetched.none { it.id == id } }.keys.mapNotNull { state().platform.workDetails[it] }
-            val latest = fetched + changed
-            update { it.copy(workflow = it.workflow.copy(workItems = latest), platform = it.platform.copy(workDetails = it.platform.workDetails + latest.associateBy { w -> w.id })) }
-        }
+        PlatformDestination.workItems -> load(ServerCapability.workItems, force,
+            { beginWorkRefresh() to HappyClawFixtures.workItems },
+            { api -> beginWorkRefresh() to api.workItems() },
+        ) { (request, items) -> applyWorkItems(request, items) }
         PlatformDestination.skills -> load(ServerCapability.skills, force, { HappyClawFixtures.skills }, { it.skills() }) { v -> update { it.copy(workflow = it.workflow.copy(skills = v)) } }
         PlatformDestination.mcpServers -> load(ServerCapability.mcpServers, force, { HappyClawFixtures.mcpServers }, { it.mcpServers() }) { v -> edit { it.copy(mcp = v) } }
         PlatformDestination.plugins -> load(ServerCapability.plugins, force, { HappyClawFixtures.plugins }, { it.plugins() }) { v -> edit { it.copy(plugins = v) } }
@@ -167,6 +172,31 @@ class PlatformStore(
         if (state().data.selectedWorkspaceJid == ws) edit { it.copy(memories = it.memories.filterNot { m -> m.id == item.id }) }
         freshness.keys.removeAll { it.startsWith("memory:$ws:") }
     }
+    internal data class WorkRequest(val id: Long, val revisions: Map<String, Int>)
+
+    internal fun beginWorkRefresh() = WorkRequest(++workRequestId, workRevisions.toMap())
+
+    // Keep the Automations caller's cancellation and error handling while sharing the merge.
+    internal suspend fun refreshWorkItems(request: WorkRequest) {
+        applyWorkItems(request, fetch { it.workItems() })
+    }
+
+    private fun applyWorkItems(request: WorkRequest, items: List<WorkItem>) {
+        if (request.id <= appliedWorkRequest) return
+        appliedWorkRequest = request.id
+        val changed = workRevisions.filter { (id, revision) -> request.revisions[id] != revision }.keys
+        update { current ->
+            val details = current.platform.workDetails
+            // Replacing a value retains REST order. Newly arrived items absent from REST survive too.
+            val latest = items.associateByTo(linkedMapOf()) { it.id }
+            for (id in changed) details[id]?.let { latest[id] = it }
+            current.copy(
+                workflow = current.workflow.copy(workItems = latest.values.toList()),
+                platform = current.platform.copy(workDetails = details + latest),
+            )
+        }
+    }
+
     fun workItem(item: WorkItem, approve: Boolean? = null): Job? {
         if (item.id !in state().platform.workDetails) edit { it.copy(workDetails = it.workDetails + (item.id to item)) }
         return command("workItem:${item.id}") {

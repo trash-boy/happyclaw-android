@@ -157,7 +157,11 @@ class WorkflowStore(
     // Picker and speech callbacks can outlive the workspace draft they captured.
     private val promotedDrafts = mutableMapOf<String, String>()
     // Main-dispatcher confined. Only server reconciliation sets the trailing refresh bit.
-    private class SessionLoad(val job: Job, var pendingLatest: Boolean = false)
+    private class SessionLoad(val job: Job) {
+        var pendingLatest = false
+        var canShareLatest = false
+        var retryOnFailure = false
+    }
     private val sessionLoads = mutableMapOf<String, SessionLoad>()
     private val finishRefreshes = mutableMapOf<String, Job>()
     var generation: Long = 0
@@ -284,10 +288,17 @@ class WorkflowStore(
                         else current.data.selectedSessionId))
             }
             is HappyClawSocketEvent.RunnerState -> work { it.copy(runnerStates = it.runnerStates + (event.chatJid to event.state)) }
-            is HappyClawSocketEvent.WorkItemUpdated -> work { it.copy(workItems = listOf(event.item) + it.workItems.filterNot { w -> w.id == event.item.id }) }
-            is HappyClawSocketEvent.CredentialLogin, is HappyClawSocketEvent.AutomationChanged, is HappyClawSocketEvent.AutomationRunUpdated -> Unit
-            HappyClawSocketEvent.Connected -> { update { it.copy(wsConnected = true) }; loadSession() }
-            is HappyClawSocketEvent.Disconnected -> update { it.copy(wsConnected = false) }
+            // PlatformStore owns both the work list and its per-item revisions.
+            is HappyClawSocketEvent.WorkItemUpdated, is HappyClawSocketEvent.CredentialLogin,
+            is HappyClawSocketEvent.AutomationChanged, is HappyClawSocketEvent.AutomationRunUpdated -> Unit
+            HappyClawSocketEvent.Connected -> {
+                update { it.copy(wsConnected = true) }
+                requestLatest(shareInFlight = true)
+            }
+            is HappyClawSocketEvent.Disconnected -> {
+                sessionLoads.values.forEach { it.canShareLatest = false }
+                update { it.copy(wsConnected = false) }
+            }
             is HappyClawSocketEvent.Resumed -> if (event.gap) state().activeKey()?.let { refreshHistory(it) }
             is HappyClawSocketEvent.StreamEvent -> { reducer(event.chatJid).apply(event.payload); publish(event.chatJid); lastFlushAt = clockMs() }
             is HappyClawSocketEvent.RunStarted -> start(event.chatJid, event.runId)
@@ -359,13 +370,21 @@ class WorkflowStore(
             ?: (beforeBootstrap && current.data.workspaces.isEmpty())
     }
 
+    internal fun requestLatest(key: String? = state().activeKey(), shareInFlight: Boolean = false) {
+        key ?: return
+        val load = sessionLoads[key]
+        // The initial handshake can share a successful bootstrap read. A path change,
+        // gap, pagination or already delivered page always needs a fresh latest page.
+        when {
+            load == null -> loadSession(key)
+            shareInFlight && load.canShareLatest -> load.retryOnFailure = true
+            else -> load.pendingLatest = true
+        }
+    }
+
     private fun refreshHistory(key: String, afterRun: Boolean = false) {
         val beforeBootstrap = state().data.sessionsByWorkspace.isEmpty()
         val api = service() ?: return
-        fun requestLatest() {
-            val load = sessionLoads[key]
-            if (load != null) load.pendingLatest = true else loadSession(key)
-        }
         if (!canRefreshHistory(key, beforeBootstrap)) return
         if (afterRun) {
             // The server may persist the reply shortly after RunFinished. Keep one delayed check.
@@ -376,10 +395,10 @@ class WorkflowStore(
                 delay(700)
                 finishRefreshes.remove(key)
                 if (generation == requestGeneration && state().identity == identity && service() === api &&
-                    canRefreshHistory(key, beforeBootstrap)) requestLatest()
+                    canRefreshHistory(key, beforeBootstrap)) requestLatest(key)
             }
         }
-        requestLatest()
+        requestLatest(key)
     }
 
     fun loadSession(key: String? = state().activeKey(), older: Boolean = false): Job? {
@@ -398,8 +417,11 @@ class WorkflowStore(
             suspend fun loadPage(older: Boolean, historyOnly: Boolean) {
                 val before = if (older) chat(key).messages.firstOrNull()?.timestamp else null
                 val beforeSequence = if (older) chat(key).messages.mapNotNull { it.ingestSequence }.minOrNull() else null
+                load.canShareLatest = !older
+                load.retryOnFailure = false
                 val hydration = if (older) null else guarded { api.hydrate(ws, sid) }
                 val page = hydration?.let { HappyClawApiClient.MessagesPage(it.messages, it.hasMore) } ?: guarded { api.messages(ws, sid, before, beforeSequence) }
+                load.canShareLatest = false
                 page.messages.forEach { confirmEcho(key, it) }
                 edit(key) { c ->
                     val rows = page.messages.map { it.copy(chatJid = key) }
@@ -461,6 +483,7 @@ class WorkflowStore(
                             unauthorized()
                             break
                         }
+                        if (load.retryOnFailure) load.pendingLatest = true
                         if (!load.pendingLatest) edit(key) { it.copy(error = e.message) }
                     }
                     if (!load.pendingLatest) break
@@ -532,7 +555,7 @@ class WorkflowStore(
         get() = state().isDemo
 
     internal val isOffline: Boolean
-        get() = state().offline || (!state().isDemo && service() == null)
+        get() = state().let { it.offline || (!it.isDemo && (!it.networkAvailable || service() == null)) }
 
     internal val isAudioTranscribeUnsupported: Boolean
         get() = ServerCapability.audioTranscribe in state().workflow.unsupported

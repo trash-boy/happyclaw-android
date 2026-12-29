@@ -4,6 +4,7 @@ import io.happyclaw.domain.*
 import io.happyclaw.kit.*
 import java.io.IOException
 import kotlinx.coroutines.*
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.test.*
 import org.junit.Assert.*
 import org.junit.Test
@@ -283,6 +284,61 @@ class PlatformStoreTest {
         h.store.forget(item, "ws"); h.store.versions(item, "ws"); advanceUntilIdle()
         assertEquals(item, h.value.platform.memories.single()); assertNotNull(h.value.platform.errors["memoryAction"]); assertNotNull(h.value.platform.errors["versions:${item.id}"]); h.scope.cancel()
     }
+    @Test fun automationsRefreshKeepsSocketUpdatesAndNewItemsMissingFromRest() = runTest {
+        val api = Fake()
+        val socket = MutableSharedFlow<HappyClawSocketEvent>()
+        val gate = CompletableDeferred<Unit>()
+        api.gate = { if (it == "workItems") gate.await() }
+        val unchanged = api.work.copy(id = "rest")
+        api.workList = listOf(api.work, unchanged)
+        AppStore(MemoryCredentials(), MemoryAppearance(), { _, _ -> api }, MemorySnapshots(),
+            socketFactory = { object : AppSocket {
+                override val events = socket
+                override fun close() {}
+            } }, scope = CoroutineScope(SupervisorJob() + StandardTestDispatcher(testScheduler)),
+            autoRestore = false).use { app ->
+            app.signIn("https://claw.example", "alice", "pw"); advanceUntilIdle()
+            app.refresh(AppTab.automations); runCurrent()
+            assertEquals(1, api.calls["workItems"])
+            val updated = api.work.copy(status = "ended", stage = "ended")
+            val created = api.work.copy(id = "from-socket")
+            socket.emit(HappyClawSocketEvent.WorkItemUpdated(updated))
+            socket.emit(HappyClawSocketEvent.WorkItemUpdated(created)); runCurrent()
+            gate.complete(Unit); advanceUntilIdle()
+            val expected = listOf(updated, unchanged, created)
+            assertEquals(expected, app.state.value.workflow.workItems)
+            assertEquals(expected.associateBy { it.id }, app.state.value.platform.workDetails)
+            api.workList = emptyList()
+            app.refresh(AppTab.automations); advanceUntilIdle()
+            assertTrue(app.state.value.workflow.workItems.isEmpty())
+            assertEquals(updated, app.state.value.platform.workDetails[updated.id])
+            assertNull(api.calls["approve"])
+            assertNull(api.calls["stop"])
+        }
+    }
+
+    @Test fun delayedListCannotOverwriteNewerListOrWriteAfterCancellation() = runTest {
+        val h = Harness(this)
+        try {
+            val gate = CompletableDeferred<Unit>()
+            h.api.gate = { if (it == "workItems" && h.api.calls[it] == 1) gate.await() }
+            h.store.load(PlatformDestination.workItems); runCurrent()
+            val fresh = h.api.work.copy(summary = "fresh")
+            h.api.workList = listOf(fresh)
+            h.store.refreshWorkItems(h.store.beginWorkRefresh())
+            h.api.workList = emptyList()
+            gate.complete(Unit); advanceUntilIdle()
+            assertEquals(listOf(fresh), h.value.workflow.workItems)
+            val retired = CompletableDeferred<Unit>()
+            h.api.gate = { withContext(NonCancellable) { retired.await() } }
+            val job = launch { h.store.refreshWorkItems(h.store.beginWorkRefresh()) }
+            runCurrent(); job.cancel(); retired.complete(Unit); advanceUntilIdle()
+            assertTrue(job.isCancelled)
+            assertEquals(listOf(fresh), h.value.workflow.workItems)
+            assertTrue(h.value.platform.busy.isEmpty())
+        } finally { h.scope.cancel() }
+    }
+
     @Test fun workItemLoadApproveStopAndFailureRetainAuthoritativeState() = runTest {
         val h = Harness(this); h.store.load(PlatformDestination.workItems); advanceUntilIdle()
         assertTrue(h.value.workflow.workItems.single().needsApproval)
