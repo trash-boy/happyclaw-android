@@ -23,6 +23,7 @@ import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.AnnotatedString
@@ -32,10 +33,10 @@ import io.happyclaw.domain.*
 import io.happyclaw.kit.*
 
 @Composable
-internal fun PlatformHub(state: AppState, store: PlatformStore, open: (String) -> Unit) {
+internal fun PlatformHub(state: AppState, store: PlatformStore, open: (String) -> Unit, imeOpen: Boolean) {
     var query by rememberSaveable { mutableStateOf("") }
     LaunchedEffect(state.data.selectedWorkspaceJid) { store.overview(); store.inbox() }
-    PlatformHubContent(state, query, { query = it }, { store.overview(true); store.inbox(true) }, open)
+    PlatformHubContent(state, query, { query = it }, { store.overview(true); store.inbox(true) }, open, imeOpen = imeOpen)
 }
 
 internal data class PlatformHubLayout(
@@ -82,11 +83,13 @@ internal fun PlatformHubContent(
     refresh: () -> Unit,
     open: (String) -> Unit,
     jituo: Boolean = LocalCarMode.current,
+    imeOpen: Boolean = false,
 ) {
     val diagnosticsTitle = stringResource(R.string.platform_diagnostics)
     val layout = remember(state.isDemo, state.currentUser?.role, state.platform.loaded, state.workflow.unsupported, query, jituo) {
         platformHubLayout(state, query, jituo)
     }
+    val showRest = jituo && !imeOpen
     var developerExpanded by rememberSaveable { mutableStateOf(false) }
     var developerCollapsedInSearch by remember(query) { mutableStateOf(false) }
     val showDeveloperEntries = if (query.isNotBlank()) !developerCollapsedInSearch else developerExpanded
@@ -104,6 +107,13 @@ internal fun PlatformHubContent(
                     }
                 }
                 ActionIcon(Icons.Rounded.Refresh, stringResource(R.string.platform_refresh), onClick = refresh)
+            }
+        }
+        if (showRest) item(key = REST_ROUTE, span = { GridItemSpan(maxLineSpan) }) {
+            FilledTonalButton(onClick = { open(REST_ROUTE) }, modifier = Modifier.heightIn(min = 56.dp).testTag("rest.open")) {
+                Icon(Icons.Rounded.Bedtime, null)
+                Spacer(Modifier.width(8.dp))
+                Text(stringResource(R.string.rest_title), style = MaterialTheme.typography.titleMedium)
             }
         }
         item(span = { GridItemSpan(maxLineSpan) }) { SearchField(query, search, stringResource(R.string.platform_search)) }

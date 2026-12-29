@@ -22,7 +22,8 @@ internal interface ReplySpeechEngine {
     fun shutdown()
 }
 
-internal class AndroidReplySpeechEngine(context: Context) : ReplySpeechEngine {
+internal class AndroidReplySpeechEngine(context: Context, volume: Float? = null) : ReplySpeechEngine {
+    private val params = volume?.let { android.os.Bundle().apply { putFloat(TextToSpeech.Engine.KEY_PARAM_VOLUME, it) } }
     private val ready = CompletableDeferred<Boolean>()
     private val tts = TextToSpeech(context) { ready.complete(it == TextToSpeech.SUCCESS) }
     private var sequence = 0L
@@ -51,7 +52,7 @@ internal class AndroidReplySpeechEngine(context: Context) : ReplySpeechEngine {
             }
         }
         if (tts.setOnUtteranceProgressListener(listener) != TextToSpeech.SUCCESS) return false
-        if (tts.speak(text, TextToSpeech.QUEUE_FLUSH, null, id) != TextToSpeech.SUCCESS) return false
+        if (tts.speak(text, TextToSpeech.QUEUE_FLUSH, params, id) != TextToSpeech.SUCCESS) return false
         return finished.await()
     }
 

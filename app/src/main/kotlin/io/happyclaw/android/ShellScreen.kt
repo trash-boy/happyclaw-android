@@ -46,7 +46,8 @@ private fun NavDestination.isPlatform() = hierarchy.any { it.route == AppTab.pla
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-internal fun MainShell(model: AppViewModel, state: AppState, appearance: AppearancePreferences, scan: () -> Unit, canScanQr: Boolean = true, checkUpdates: (() -> Unit)? = null) {
+internal fun MainShell(model: AppViewModel, state: AppState, appearance: AppearancePreferences, scan: () -> Unit,
+    canScanQr: Boolean = true, checkUpdates: (() -> Unit)? = null, openRest: () -> Unit = {}) {
     val nav = rememberNavController()
     val entry by nav.currentBackStackEntryAsState()
     val initialTab = remember { state.selectedTab }
@@ -103,7 +104,13 @@ internal fun MainShell(model: AppViewModel, state: AppState, appearance: Appeara
                         navigation(startDestination = "${item.name}/home", route = item.name) {
                             composable("${item.name}/home") {
                                 CompositionLocalProvider(LocalShellWidth provides shellWidth) {
-                                    TabContent(item, state, model, imeOpen, { route -> nav.navigate(when (route) { "appearance", "settings" -> route; else -> "platform/detail/$route" }) }) { ws, sid ->
+                                    TabContent(item, state, model, imeOpen, { route ->
+                                        when (route) {
+                                            REST_ROUTE -> if (BuildConfig.JITUO) openRest()
+                                            "appearance", "settings" -> nav.navigate(route)
+                                            else -> nav.navigate("platform/detail/$route")
+                                        }
+                                    }) { ws, sid ->
                                         model.selectSession(ws, sid); navigate(AppTab.chat)
                                     }
                                 }
@@ -175,7 +182,7 @@ private fun TabContent(tab: AppTab, state: AppState, model: AppViewModel, imeOpe
             onRefresh = model::refresh,
             modifier = Modifier.weight(1f).fillMaxWidth(),
         ) {
-            if (tab == AppTab.platform) PlatformHub(state, model.platforms, open)
+            if (tab == AppTab.platform) PlatformHub(state, model.platforms, open, imeOpen)
             else WorkflowContent(tab, state, model, selectSession)
         }
         AnimatedVisibility(visible = recoveryVisible && state.showConnectionRecovery) {

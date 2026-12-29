@@ -98,6 +98,38 @@ object CarCommuteBriefingBuilder {
         }
     }
 
+    /** Freeze the socket-backed inbox at wake-up. Approval decisions take priority over reports. */
+    fun duringRest(
+        enteredAt: Long,
+        endedAt: Long,
+        workItems: List<WorkItem>,
+        automations: List<AutomationItem>,
+        runs: Map<String, List<AutomationRunRecord>>,
+        messages: Iterable<ChatMessage>,
+    ): List<CarBriefingItem> {
+        val start = Instant.ofEpochMilli(enteredAt)
+        val end = Instant.ofEpochMilli(endedAt)
+        fun arrived(timestamp: String?) = time(timestamp).let { it > start && it <= end }
+        // Resolve the newest state before filtering so a settled approval cannot resurface.
+        val pending = workItems.sortedByDescending { time(it.updatedAt) }.distinctBy { it.id }
+            .filter { it.needsApproval && it.stage != "answer" && arrived(it.updatedAt) }
+        val tasks = automations + (runs.keys - automations.map { it.id }.toSet()).map { AutomationItem(it, "定时任务") }
+        val outside = mutableSetOf<String>()
+        val recent = runs.mapValues { (_, records) ->
+            records.distinctBy { it.id }.filter { run ->
+                arrived(run.finishedAt ?: run.startedAt).also { if (!it) outside += run.id }
+            }
+        }
+        val failures = tasks.flatMap { task ->
+            recent[task.id].orEmpty().filter { it.isFailure && !it.silenced && it.readAt == null }.map {
+                BriefingInboxItem(BriefingInboxItem.Kind.Failure, task.name, it.summary ?: it.failure.orEmpty())
+            }
+        }
+        val results = messages.filter { it.sourceKind == "scheduled_task_result" &&
+            (it.automationRunId ?: it.automation?.runId) !in outside && arrived(it.displayTimestamp) }
+        return build(workItems = pending) + build(tasks, recent, results, failures)
+    }
+
     // Older Android versions only accept UTC in Instant.parse.
     private fun time(value: String?): Instant = try {
         if (value == null) Instant.MIN else OffsetDateTime.parse(value).toInstant()

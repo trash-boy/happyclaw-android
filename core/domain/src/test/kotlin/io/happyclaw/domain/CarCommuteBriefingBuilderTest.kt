@@ -14,6 +14,42 @@ class CarCommuteBriefingBuilderTest {
     private fun result(id: String, text: String) = ChatMessage(id, "chat", "automation", "", text, late,
         sourceKind = "scheduled_task_result", automation = AutomationOrigin("morning", "晨报", id))
 
+    @Test fun restUsesOpenStartClosedEndAndOnlyStillPendingApprovals() {
+        val start = java.time.Instant.parse("2026-01-02T00:00:00Z").toEpochMilli()
+        val item = WorkItem("1", "请确认", "waiting_human", updatedAt = late)
+        val work = listOf(item, item.copy(id = "2", title = "进入时已有", updatedAt = early),
+            item.copy(id = "3", updatedAt = null), item.copy(id = "4", updatedAt = "?") ,
+            item.copy(id = "5", updatedAt = "2026-01-02T01:00:00.001Z"),
+            item.copy(id = "6", status = "running"), item.copy(id = "7", stage = "answer"),
+            item.copy(id = "8", updatedAt = "2026-01-02T08:01:00+08:00"),
+            item.copy(id = "8", status = "ended"), item.copy(id = "9", stage = "ended"),
+            item.copy(id = "10", status = "open", title = "新审批", stage = "approval", updatedAt = "2026-01-02T08:00:00.001+08:00"))
+        fun pending(end: Long) = builder.duringRest(start, end, work, emptyList(), emptyMap(), emptyList())
+        assertEquals(listOf("请确认", "新审批"), pending(start + 3_600_000).map { it.title })
+        assertTrue(pending(start).isEmpty())
+        assertTrue(pending(start - 1).isEmpty())
+    }
+
+    @Test fun restUsesCompletionTimeAndDoesNotReviveMutedOrOldRunsThroughTimeline() {
+        val end = java.time.Instant.parse(late).toEpochMilli()
+        val run = AutomationRunRecord("new", "success", early, late, "**任务完成**")
+        val runs = mapOf(morning.id to listOf(run, run.copy(id = "muted", silenced = true),
+            run.copy(id = "old", finishedAt = early), run.copy(id = "no", finishedAt = "bad"),
+            run.copy(id = "reading", status = "running"), run.copy(id = "fail", status = "failed", summary = "未读"),
+            run.copy(id = "read", status = "failed", readAt = late, summary = "已读")),
+            "unknown" to listOf(run.copy(id = "fallback", startedAt = late, finishedAt = null, summary = "签到")))
+        val messages = listOf("new", "muted", "old", "fail", "reading", "no").map { result(it, "忽略") } +
+            result("other", "会话简报").copy(automation = AutomationOrigin("other", "会话", "other")) +
+            result("prompt", "提示词").copy(sourceKind = "scheduled_task_prompt")
+        val cards = builder.duringRest(end - 1000, end, emptyList(), listOf(morning), runs, messages)
+        assertEquals(4, cards.size)
+        assertTrue(cards.any { it.speech == "最新简报，研发晨报。任务完成。" })
+        assertTrue(cards.any { "会话简报" in it.speech })
+        assertTrue(cards.any { "签到" in it.speech })
+        assertTrue(cards.any { "未读" in it.speech })
+        assertTrue(builder.duringRest(end, end + 1, emptyList(), listOf(morning), runs, messages).isEmpty())
+    }
+
     @Test fun cleansFormattingAndLinksWithoutReadingCodeOrSwallowingFollowingSentences() {
         val url = "https://example.org/" + "x".repeat(200)
         val raw = "# **早安**\n> - [构建]($url) `通过`\n```kt\nsecret()\n```\n1. 详情 $url。请查收。\n~~~js\ncode\n~~~"

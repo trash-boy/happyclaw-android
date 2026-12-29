@@ -18,6 +18,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.runtime.*
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.platform.LocalUriHandler
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.Modifier
 import androidx.lifecycle.Lifecycle
@@ -136,8 +137,10 @@ class MainActivity : ComponentActivity() {
                     window.decorView.setBackgroundColor(tokens.canvas.toArgb())
                     onDispose {}
                 }
-                // Keep screen awake only while a visible chat conversation is actively streaming on a live link.
-                val keepAwake = state.connection == ConnectionState.connected &&
+                val connected = state.connection == ConnectionState.connected
+                var resting by remember(state.identity, connected) { mutableStateOf(false) }
+                // The rest overlay owns the window while the shell is covered.
+                val keepAwake = !resting && connected &&
                     state.selectedTab == AppTab.chat &&
                     (state.wsConnected || state.isDemo) &&
                     state.activeChat().streaming
@@ -155,7 +158,8 @@ class MainActivity : ComponentActivity() {
                     KeyboardAsLeft()
                     Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
                         // Destinations own system/IME insets; do not consume IME at the app root.
-                        Column(Modifier.fillMaxSize().then(if (state.banner != null)
+                        Column(Modifier.fillMaxSize().then(if (resting) Modifier.clearAndSetSemantics {} else Modifier)
+                            .then(if (state.banner != null)
                             Modifier.windowInsetsPadding(appSystemInsets.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal))
                             else Modifier)) {
                             state.banner?.let { message ->
@@ -168,12 +172,16 @@ class MainActivity : ComponentActivity() {
                                 }
                             }
                             Box(Modifier.weight(1f)) {
-                                val connected = state.connection == ConnectionState.connected
                                 key(state.identity, connected) {
-                                    if (connected) MainShell(model, state, appearance, ::scanPairing, canScanQr, updates?.let { it::checkManually })
+                                    if (connected) MainShell(model, state, appearance, ::scanPairing, canScanQr, updates?.let { it::checkManually },
+                                        openRest = { if (BuildConfig.JITUO) resting = true })
                                     else LoginNavigation(model, state, appearance, ::scanPairing, canScanQr)
                                 }
                             }
+                        }
+                        if (BuildConfig.JITUO && resting) {
+                            CarRestScreen(window, model.state, state.identity) { resting = false }
+                            return@Surface
                         }
                         if (updates != null) JituoUpdateHost(updates)
                         state.pendingPairing?.let { link ->
