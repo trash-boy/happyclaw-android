@@ -502,7 +502,6 @@ class AppStore(
                         mutableState.update { it.refreshResult(key).copy(data = it.data.copy(agents = items)) }
                     }
                     AppTab.automations -> {
-                        val workRequest = platforms.beginWorkRefresh()
                         try {
                             val items = client.automations()
                             ensureActive()
@@ -512,7 +511,7 @@ class AppStore(
                             ensureActive()
                             workflows.unsupported(e)
                         }
-                        platforms.refreshWorkItems(workRequest)
+                        platforms.refreshWorkItems()
                         ensureActive()
                         mutableState.update { it.refreshResult(key) }
                     }

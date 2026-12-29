@@ -35,7 +35,7 @@ class PlatformStoreTest {
         override suspend fun workspaces() = HappyClawApiClient.WorkspacesWithSessions(listOf(WorkspaceGroup("ws", "workspace", "folder")), mapOf("ws" to listOf(SessionInfo("s", "session"))))
         override suspend fun agents() = emptyList<AgentProfile>()
         var automationList = emptyList<AutomationItem>()
-        override suspend fun automations() = automationList
+        override suspend fun automations(): List<AutomationItem> { hit("automations"); return automationList }
         override fun close() {}
         override suspend fun messages(ws: String, sid: String, before: String?, beforeSequence: Long?): HappyClawApiClient.MessagesPage { hit("messages:$ws"); return HappyClawApiClient.MessagesPage(messageLists[ws].orEmpty(), false) }
         override suspend fun trace(key: String, turn: String): TurnTraceData { hit("trace"); return TurnTraceData(turn, steps = listOf(StreamingStep("question", StepKind.tool, toolName = "AskUserQuestion", questions = listOf(StepQuestion("Choose?", options = listOf("A", "B")))))) }
@@ -284,6 +284,34 @@ class PlatformStoreTest {
         h.store.forget(item, "ws"); h.store.versions(item, "ws"); advanceUntilIdle()
         assertEquals(item, h.value.platform.memories.single()); assertNotNull(h.value.platform.errors["memoryAction"]); assertNotNull(h.value.platform.errors["versions:${item.id}"]); h.scope.cancel()
     }
+    @Test fun automationsWorkReadSupersedesPlatformReadCompletedWhileWaitingForAutomations() = runTest {
+        val api = Fake()
+        val gate = CompletableDeferred<Unit>()
+        api.gate = { if (it == "automations") gate.await() }
+        AppStore(MemoryCredentials(), MemoryAppearance(), { _, _ -> api }, MemorySnapshots(),
+            scope = CoroutineScope(SupervisorJob() + StandardTestDispatcher(testScheduler)),
+            autoRestore = false).use { app ->
+            app.signIn("https://claw.example", "alice", "pw"); advanceUntilIdle()
+            app.refresh(AppTab.automations, userInitiated = true); runCurrent()
+            assertEquals(1, api.calls["automations"])
+            assertNull(api.calls["workItems"])
+
+            app.platforms.load(PlatformDestination.workItems); runCurrent()
+            assertEquals(listOf(api.work), app.state.value.workflow.workItems)
+            assertTrue(AppTab.automations in app.state.value.refreshingTabs)
+
+            val fresh = api.work.copy(status = "ended", stage = "ended")
+            api.workList = listOf(fresh)
+            gate.complete(Unit); advanceUntilIdle()
+            assertEquals(2, api.calls["workItems"])
+            assertEquals(listOf(fresh), app.state.value.workflow.workItems)
+            assertEquals(fresh, app.state.value.platform.workDetails[fresh.id])
+            assertTrue(app.state.value.refreshingTabs.isEmpty())
+            assertTrue(app.state.value.loadingTabs.isEmpty())
+            assertTrue(app.state.value.failedTabs.isEmpty())
+        }
+    }
+
     @Test fun automationsRefreshKeepsSocketUpdatesAndNewItemsMissingFromRest() = runTest {
         val api = Fake()
         val socket = MutableSharedFlow<HappyClawSocketEvent>()
@@ -325,13 +353,13 @@ class PlatformStoreTest {
             h.store.load(PlatformDestination.workItems); runCurrent()
             val fresh = h.api.work.copy(summary = "fresh")
             h.api.workList = listOf(fresh)
-            h.store.refreshWorkItems(h.store.beginWorkRefresh())
+            h.store.refreshWorkItems()
             h.api.workList = emptyList()
             gate.complete(Unit); advanceUntilIdle()
             assertEquals(listOf(fresh), h.value.workflow.workItems)
             val retired = CompletableDeferred<Unit>()
             h.api.gate = { withContext(NonCancellable) { retired.await() } }
-            val job = launch { h.store.refreshWorkItems(h.store.beginWorkRefresh()) }
+            val job = launch { h.store.refreshWorkItems() }
             runCurrent(); job.cancel(); retired.complete(Unit); advanceUntilIdle()
             assertTrue(job.isCancelled)
             assertEquals(listOf(fresh), h.value.workflow.workItems)

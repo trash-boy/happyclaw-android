@@ -114,7 +114,7 @@ class PlatformStore(
         PlatformDestination.memory -> memories(force = force)
         PlatformDestination.workItems -> load(ServerCapability.workItems, force,
             { beginWorkRefresh() to HappyClawFixtures.workItems },
-            { api -> beginWorkRefresh() to api.workItems() },
+            ::readWorkItems,
         ) { (request, items) -> applyWorkItems(request, items) }
         PlatformDestination.skills -> load(ServerCapability.skills, force, { HappyClawFixtures.skills }, { it.skills() }) { v -> update { it.copy(workflow = it.workflow.copy(skills = v)) } }
         PlatformDestination.mcpServers -> load(ServerCapability.mcpServers, force, { HappyClawFixtures.mcpServers }, { it.mcpServers() }) { v -> edit { it.copy(mcp = v) } }
@@ -172,13 +172,17 @@ class PlatformStore(
         if (state().data.selectedWorkspaceJid == ws) edit { it.copy(memories = it.memories.filterNot { m -> m.id == item.id }) }
         freshness.keys.removeAll { it.startsWith("memory:$ws:") }
     }
-    internal data class WorkRequest(val id: Long, val revisions: Map<String, Int>)
 
-    internal fun beginWorkRefresh() = WorkRequest(++workRequestId, workRevisions.toMap())
+    private data class WorkRequest(val id: Long, val revisions: Map<String, Int>)
 
-    // Keep the Automations caller's cancellation and error handling while sharing the merge.
-    internal suspend fun refreshWorkItems(request: WorkRequest) {
-        applyWorkItems(request, fetch { it.workItems() })
+    private fun beginWorkRefresh() = WorkRequest(++workRequestId, workRevisions.toMap())
+
+    // Order both callers by the start of the work-item read, after any other tab requests.
+    private suspend fun readWorkItems(api: AppService) = beginWorkRefresh() to api.workItems()
+
+    internal suspend fun refreshWorkItems() {
+        val (request, items) = fetch(::readWorkItems)
+        applyWorkItems(request, items)
     }
 
     private fun applyWorkItems(request: WorkRequest, items: List<WorkItem>) {
