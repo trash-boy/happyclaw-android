@@ -8,7 +8,9 @@ internal enum class InboxKind { question, approval, failure, running }
 internal enum class InboxTarget { session, workItem, automation }
 internal data class PlatformInboxItem(val id: String, val kind: InboxKind, val title: String?, val subtitle: String, val target: InboxTarget, val key: String)
 
-internal fun AppState.briefingItems() = CarCommuteBriefingBuilder.build(
+internal fun AppState.briefingItems() = briefingItems(data.sessionsByWorkspace.sessionKeys())
+
+private fun AppState.briefingItems(live: Set<String>) = CarCommuteBriefingBuilder.build(
     automations = data.automations,
     runs = platform.runs,
     messages = workflow.chats.values.asSequence().flatMap { it.messages }.asIterable(),

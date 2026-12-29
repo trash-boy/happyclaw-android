@@ -90,7 +90,8 @@ class AppStore(
 
     val workflows = WorkflowStore({ service }, { sessionScope }, { state.value }, { block -> mutableState.update(block) },
         unauthorized = { expire(R.string.login_expired) }, onMutation = { persistSnapshot() }, clockMs = streamClock,
-        pendingDictations = pendingDictations, text = text)
+        pendingDictations = pendingDictations, text = text,
+        onSessionRetired = { platforms.retireSession(it) })
 
     val platforms = PlatformStore({ service }, { sessionScope }, { state.value }, { block -> mutableState.update(block) },
         unauthorized = { expire(R.string.login_expired) }, clock = streamClock, refreshWorkspaces = { refresh(AppTab.workspaces) })

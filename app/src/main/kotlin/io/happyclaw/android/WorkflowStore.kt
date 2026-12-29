@@ -51,7 +51,17 @@ data class WorkflowState(
     val busy: Set<String> = emptySet(),
     val error: String? = null,
     val original: ByteArray? = null,
-)
+    // Runtime only. Both stores stamp reads before suspension, including inbox trace lookups.
+    val deletionRevision: Long = 0,
+    val deletedMessages: Map<String, Map<String, Long>> = emptyMap(),
+) {
+    internal fun deletedSince(key: String, id: String, revision: Long) =
+        (deletedMessages[key]?.get(id) ?: 0L) > revision
+}
+
+internal fun Map<String, List<SessionInfo>>.sessionKeys() = flatMapTo(mutableSetOf()) { (ws, sessions) ->
+    sessions.map { SessionAddress.runtimeJid(ws, it.id) }
+}
 
 internal fun AppState.activeKey(): String? = data.selectedWorkspaceJid?.let { ws -> data.selectedSessionId?.let { SessionAddress.runtimeJid(ws, it) } }
 internal fun AppState.composerKey(): String? = activeKey() ?: data.selectedWorkspaceJid?.let { "$it#draft" }
@@ -117,6 +127,7 @@ class WorkflowStore(
     private val clockMs: () -> Long = System::currentTimeMillis,
     internal val pendingDictations: PendingDictationQueue? = null,
     private val text: (Int) -> String = { "" },
+    private val onSessionRetired: (String) -> Unit = {},
 ) {
     private var imageLoader: Pair<String, CachedMarkdownImageLoader>? = null
     internal fun markdownImageLoader(context: android.content.Context): MarkdownImageLoader {
@@ -161,11 +172,67 @@ class WorkflowStore(
     private class SessionLoad(val job: Job, var pendingLatest: Boolean = false)
     private val sessionLoads = mutableMapOf<String, SessionLoad>()
     private val finishRefreshes = mutableMapOf<String, Job>()
+    private val sessionCommands = mutableMapOf<String, MutableMap<String, Job>>()
+    private val retiredSessions = mutableMapOf<String, Long>()
+    private var originalSession: String? = null
+
+    // A workspace request started before a socket removal cannot restore that session.
+    internal fun reconcileSessions(
+        sessions: Map<String, List<SessionInfo>>, revision: Long,
+    ): Map<String, List<SessionInfo>> {
+        val fresh = sessions.mapValues { (ws, list) ->
+            list.filterNot { (retiredSessions[SessionAddress.runtimeJid(ws, it.id)] ?: 0L) > revision }
+        }
+        val live = fresh.sessionKeys()
+        retiredSessions.keys.removeAll(live)
+        val current = state()
+        val known = current.data.sessionsByWorkspace.sessionKeys() + current.workflow.chats.keys +
+            current.workflow.runnerStates.keys + pendingDeltas.keys
+        for (key in known - live) if (SessionAddress.split(key).second != null) retireSession(key)
+        return fresh
+    }
+
+    private fun retireSession(key: String) {
+        val revision = state().workflow.deletionRevision + 1
+        retiredSessions[key] = revision
+        promotedDrafts.remove("${SessionAddress.split(key).first}#draft", key)
+        pendingDeltas.remove(key)
+        if (pendingDeltas.isEmpty()) { flushJob?.cancel(); flushJob = null }
+        reducers.remove(key)
+        started.remove(key)
+        synthetic.remove(key)
+        unmatched.remove(key)
+        cancelSessionLoads(key)
+        cancelSend(key)
+        demoJobs.remove(key)?.cancel()
+        val commands = sessionCommands.remove(key).orEmpty()
+        commands.values.forEach { it.cancel() }
+        onSessionRetired(key)
+        val clearOriginal = originalSession == key
+        if (clearOriginal) originalSession = null
+        work { current -> current.copy(
+            chats = current.chats - key,
+            runnerStates = current.runnerStates - key,
+            autocompleteFiles = current.autocompleteFiles - key,
+            traces = current.traces.filterKeys { !it.startsWith("$key:") },
+            traceErrors = current.traceErrors.filterNotTo(mutableSetOf()) { it.startsWith("$key:") },
+            loadingTraces = current.loadingTraces.filterNotTo(mutableSetOf()) { it.startsWith("$key:") },
+            busy = current.busy - commands.keys,
+            original = if (clearOriginal) null else current.original,
+            deletionRevision = revision,
+            deletedMessages = current.deletedMessages - key,
+        ) }
+    }
     var generation: Long = 0
         private set
     fun reset() {
         generation++
         promotedDrafts.clear()
+        retiredSessions.clear()
+        originalSession = null
+        sessionCommands.values.flatMap { it.values }.forEach { it.cancel() }
+        sessionCommands.clear()
+        demoJobs.values.toList().forEach { it.cancel() }
         unconfirmed.clear()
         sendingJobs.keys.toList().forEach(::cancelSend)
         (sessionLoads.keys + finishRefreshes.keys).forEach(::cancelSessionLoads)
@@ -179,24 +246,32 @@ class WorkflowStore(
         if (chat(key).loading) edit(key) { it.copy(loading = false) }
     }
     private fun chat(key: String) = state().workflow.chats[key] ?: ChatSessionState()
-    private fun edit(key: String, block: (ChatSessionState) -> ChatSessionState) = update { it.copy(workflow = it.workflow.copy(chats = it.workflow.chats + (key to block(it.workflow.chats[key] ?: ChatSessionState())))) }
+    private fun edit(key: String, block: (ChatSessionState) -> ChatSessionState) {
+        if (key in retiredSessions) return
+        work { it.copy(chats = it.chats + (key to block(it.chats[key] ?: ChatSessionState()))) }
+    }
     private fun work(block: (WorkflowState) -> WorkflowState) = update { it.copy(workflow = block(it.workflow)) }
     fun unsupported(error: HappyClawApiError.UnsupportedEndpoint) {
         work { it.copy(unsupported = it.unsupported + error.capability) }
     }
     private fun reducer(key: String) = reducers.getOrPut(key) { StreamTurnReducer() }
     private fun publish(key: String, clearRunId: Boolean = false) { val r = reducer(key); edit(key) { it.copy(partial = r.partialText, steps = r.steps, streaming = r.isStreaming, phase = r.phaseLabel, runId = if (clearRunId) null else it.runId) } }
-    private fun command(id: String, block: suspend () -> Unit): Job? {
-        if (id in state().workflow.busy) return null
+    private fun command(id: String, session: String? = null, block: suspend () -> Unit): Job? {
+        if (id in state().workflow.busy || session in retiredSessions) return null
         val identity = state().identity
         val requestGeneration = generation
         return scope().launch(start = CoroutineStart.UNDISPATCHED) {
+            if (session != null) sessionCommands.getOrPut(session) { mutableMapOf() }[id] = coroutineContext.job
             work { it.copy(busy = it.busy + id, error = null) }
             try { block(); ensureActive(); onMutation() }
             catch (e: CancellationException) { throw e }
             catch (e: HappyClawApiError.UnsupportedEndpoint) { ensureActive(); unsupported(e) }
             catch (e: Exception) { e.rethrowIfCancellation(); ensureActive(); if (e is HappyClawApiError.Unauthorized) unauthorized() else work { it.copy(error = e.message ?: "") } }
-            finally { if (state().identity == identity && generation == requestGeneration) work { it.copy(busy = it.busy - id) } }
+            finally {
+                val owned = session == null || sessionCommands[session]?.remove(id, coroutineContext.job) == true
+                if (session != null && sessionCommands[session]?.isEmpty() == true) sessionCommands.remove(session)
+                if (owned && state().identity == identity && generation == requestGeneration) work { it.copy(busy = it.busy - id) }
+            }
         }
     }
     private suspend fun <T> guarded(block: suspend () -> T): T { val result = block(); currentCoroutineContext().ensureActive(); return result }
@@ -253,6 +328,37 @@ class WorkflowStore(
     }
 
     fun handle(event: HappyClawSocketEvent) {
+        if (event is HappyClawSocketEvent.SessionUpdated && event.removed) {
+            val key = SessionAddress.runtimeJid(event.workspaceJid, event.sessionId)
+            val selected = state().activeKey() == key
+            retireSession(key)
+            update { current ->
+                val data = current.data
+                val remaining = SessionOrdering.sort(data.sessionsByWorkspace[event.workspaceJid].orEmpty().filterNot { it.id == event.sessionId })
+                current.copy(data = data.copy(
+                    sessionsByWorkspace = data.sessionsByWorkspace + (event.workspaceJid to remaining),
+                    selectedSessionId = if (selected) remaining.firstOrNull()?.id else data.selectedSessionId,
+                ))
+            }
+            onMutation()
+            if (selected) loadSession()
+            return
+        }
+        // Ignore late frames without discarding events that arrive before the first workspace list.
+        val target = when (event) {
+            is HappyClawSocketEvent.StreamEvent -> event.chatJid
+            is HappyClawSocketEvent.RunStarted -> event.chatJid
+            is HappyClawSocketEvent.RunFinished -> event.chatJid
+            is HappyClawSocketEvent.StreamSnapshot -> event.chatJid
+            is HappyClawSocketEvent.AgentReply -> event.chatJid
+            is HappyClawSocketEvent.AgentError -> event.chatJid
+            is HappyClawSocketEvent.NewMessage -> event.chatJid
+            is HappyClawSocketEvent.MessageDeleted -> event.chatJid
+            is HappyClawSocketEvent.RunnerState -> event.chatJid
+            is HappyClawSocketEvent.FollowUpUpdate -> event.chatJid
+            else -> null
+        }
+        if (target in retiredSessions) return
         // The deployed server fences each stream frame with its exact runner attempt.
         if (event is HappyClawSocketEvent.StreamEvent && event.runId != null &&
             chat(event.chatJid).runId?.let { it != event.runId } == true) return
