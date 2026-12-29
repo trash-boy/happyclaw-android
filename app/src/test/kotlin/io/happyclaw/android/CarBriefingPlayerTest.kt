@@ -24,7 +24,8 @@ class CarBriefingPlayerTest {
         var stops = 0
         var releases = 0
         var rejectRate = false
-        override suspend fun awaitReady() = true
+        var ready = CompletableDeferred(true)
+        override suspend fun awaitReady() = ready.await()
         override fun setRate(rate: Float): Boolean { rates += rate; return !rejectRate }
         override suspend fun speak(text: String): Boolean {
             spoken += text
@@ -118,13 +119,56 @@ class CarBriefingPlayerTest {
         gate.onWindowFocusChanged(false) // Multi-resume keeps the lifecycle RESUMED.
         gate.onWindowFocusChanged(true)
         val player = CarBriefingPlayer(cards, this, audio) { Voice() }
-        if (gate.consume(true, true, audio.recordingActive)) player.toggle()
+        if (gate.consume(true, true, audio.recordingActive)) player.startAutomatically()
         runCurrent()
         assertEquals(0, focus.requests)
         assertFalse(player.state.value.playing)
         player.toggle()
         runCurrent()
         assertTrue(player.state.value.playing)
+        player.dispose()
+    }
+
+    @Test fun splitScreenLossDuringEngineStartupReleasesFocusAndRequiresManualRetry() = runTest {
+        val focus = FakeSpeechFocus()
+        val routes = FakeRoutes()
+        val gate = BriefingAutoPlay()
+        val voices = mutableListOf<Voice>()
+        val player = CarBriefingPlayer(cards, this, CarAudioCoordinator(focus, routes)) {
+            Voice().also { it.ready = CompletableDeferred(); voices += it }
+        }
+        if (gate.consume(true, true, false)) player.startAutomatically()
+        runCurrent()
+        val warming = voices.single()
+        assertTrue(player.state.value.playing)
+        gate.onWindowFocusChanged(false)
+        player.onWindowFocusLost()
+        assertEquals(BriefingPlayback(), player.state.value)
+        assertEquals(1, warming.releases)
+        assertEquals(1, routes.removed)
+        assertEquals(1, focus.releases)
+        gate.onWindowFocusChanged(true)
+        warming.ready.complete(true); runCurrent()
+        assertFalse(gate.consume(true, true, false))
+        assertTrue(warming.spoken.isEmpty())
+        assertEquals(1, focus.requests)
+        player.toggle(); runCurrent()
+        voices.last().ready.complete(true); runCurrent()
+        assertEquals(listOf("晨报"), voices.last().spoken)
+        player.dispose()
+    }
+
+    @Test fun windowFocusLossOnlyCancelsPendingAutoplayAndAudioLossStillPausesSpeech() = runTest {
+        val focus = FakeSpeechFocus()
+        val voice = Voice()
+        val player = CarBriefingPlayer(cards, this, CarAudioCoordinator(focus)) { voice }
+        player.startAutomatically(); runCurrent()
+        assertEquals(listOf("晨报"), voice.spoken)
+        player.onWindowFocusLost()
+        assertTrue(player.state.value.playing)
+        focus.lost()
+        assertFalse(player.state.value.playing)
+        assertEquals(1, focus.releases)
         player.dispose()
     }
 

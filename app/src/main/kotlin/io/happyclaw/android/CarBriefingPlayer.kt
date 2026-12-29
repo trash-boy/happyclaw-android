@@ -32,12 +32,24 @@ internal class CarBriefingPlayer(
     )
     private var disposed = false
     private var background = false
+    private var awaitingAutoStart = false
 
     fun toggle() {
+        if (state.value.playing) pause() else start(automatic = false)
+    }
+
+    fun startAutomatically() = start(automatic = true)
+
+    private fun start(automatic: Boolean) {
         val current = state.value
-        if (current.playing) return pause()
-        if (items.isEmpty() || disposed || background || !scope.isActive) return
+        if (current.playing || items.isEmpty() || disposed || background || !scope.isActive) return
+        awaitingAutoStart = automatic
         play(if (current.completed) 0 else current.index)
+    }
+
+    fun onWindowFocusLost() {
+        // Focus can move to navigation during the asynchronous TTS warm-up too.
+        if (awaitingAutoStart) pause()
     }
 
     fun previous() = select(state.value.index - 1)
@@ -61,7 +73,7 @@ internal class CarBriefingPlayer(
         val rate = state.value.rate
         playback.value = BriefingPlayback(index, playing = true, rate = rate)
         if (items[index].speech.isBlank()) return pause(R.string.reply_speech_unavailable)
-        speech.play(index.toString(), items[index].speech, rate) {
+        speech.play(index.toString(), items[index].speech, rate, onFirstChunk = { awaitingAutoStart = false }) {
             if (index < items.lastIndex) play(index + 1)
             else pause(completed = true)
         }
@@ -69,6 +81,7 @@ internal class CarBriefingPlayer(
 
     private fun pause(error: Int? = null, completed: Boolean = false) {
         if (!state.value.playing) return
+        awaitingAutoStart = false
         playback.value = state.value.copy(playing = false, completed = completed, error = error)
         speech.stop()
     }

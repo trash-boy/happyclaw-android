@@ -48,17 +48,6 @@ internal fun CarBriefingScreen(store: PlatformStore, identity: Long, back: () ->
     val scope = rememberCoroutineScope()
     val view = LocalView.current
     val autoPlay = rememberSaveable(saver = BriefingAutoPlay.saver) { BriefingAutoPlay() }
-    DisposableEffect(view, lifecycle) {
-        val listener = ViewTreeObserver.OnWindowFocusChangeListener(autoPlay::onWindowFocusChanged)
-        view.viewTreeObserver.addOnWindowFocusChangeListener(listener)
-        autoPlay.onWindowFocusChanged(view.hasWindowFocus())
-        val observer = LifecycleEventObserver { _, event -> if (event == Lifecycle.Event.ON_PAUSE) autoPlay.cancel() }
-        lifecycle.addObserver(observer)
-        onDispose {
-            lifecycle.removeObserver(observer)
-            view.viewTreeObserver.takeIf { it.isAlive }?.removeOnWindowFocusChangeListener(listener)
-        }
-    }
     var queue by remember { mutableStateOf<List<CarBriefingItem>?>(null) }
     LaunchedEffect(Unit) { queue = store.commuteBriefing() }
     val player = remember(queue, lifecycle) {
@@ -68,6 +57,21 @@ internal fun CarBriefingScreen(store: PlatformStore, identity: Long, back: () ->
             }
         }
     }
+    val currentPlayer by rememberUpdatedState(player)
+    DisposableEffect(view, lifecycle) {
+        val listener = ViewTreeObserver.OnWindowFocusChangeListener { focused ->
+            autoPlay.onWindowFocusChanged(focused)
+            if (!focused) currentPlayer?.onWindowFocusLost()
+        }
+        view.viewTreeObserver.addOnWindowFocusChangeListener(listener)
+        listener.onWindowFocusChanged(view.hasWindowFocus())
+        val observer = LifecycleEventObserver { _, event -> if (event == Lifecycle.Event.ON_PAUSE) autoPlay.cancel() }
+        lifecycle.addObserver(observer)
+        onDispose {
+            lifecycle.removeObserver(observer)
+            view.viewTreeObserver.takeIf { it.isAlive }?.removeOnWindowFocusChangeListener(listener)
+        }
+    }
     DisposableEffect(lifecycle, player) {
         player?.let { lifecycle.addObserver(it) }
         onDispose { player?.let { lifecycle.removeObserver(it); it.dispose() } }
@@ -75,7 +79,7 @@ internal fun CarBriefingScreen(store: PlatformStore, identity: Long, back: () ->
     LaunchedEffect(player, view) {
         if (player != null) lifecycle.withResumed {
             if (autoPlay.consume(lifecycle.currentState == Lifecycle.State.RESUMED,
-                    view.hasWindowFocus(), store.audio.recordingActive)) player.toggle()
+                    view.hasWindowFocus(), store.audio.recordingActive)) player.startAutomatically()
         }
     }
     val exit = { autoPlay.cancel(); player?.dispose(); back() }

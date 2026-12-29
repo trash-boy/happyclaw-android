@@ -1,6 +1,7 @@
 package io.happyclaw.android
 
 import io.happyclaw.domain.CarBriefingItem
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -185,6 +186,58 @@ class CarAudioCoordinatorTest {
         assertFalse(disconnected.startPlayback(Any()) { fail() })
         assertTrue(removed)
         assertEquals(1, focus.releases)
+    }
+
+    @Test fun cancelledRouteRegistrationPropagatesAndRestoresBriefingBeforeRetry() = runTest {
+        val cancelled = CancellationException("registration cancelled")
+        var first = true
+        val coordinator = CarAudioCoordinator(focus) { listener ->
+            if (first) {
+                first = false
+                throw IllegalStateException(cancelled)
+            }
+            routes.listen(listener)
+        }
+        val voice = PendingSpeech()
+        val player = CarBriefingPlayer(listOf(CarBriefingItem("今日", "晨报")), this, coordinator) { voice }
+        assertSame(cancelled, assertThrows(CancellationException::class.java) { player.startAutomatically() })
+        assertEquals(BriefingPlayback(), player.state.value)
+        assertFalse(voice.started)
+        assertEquals(1, focus.releases)
+        player.toggle(); runCurrent()
+        assertTrue(voice.started)
+        player.dispose()
+        assertEquals(2, focus.releases)
+        assertEquals(1, routes.removed)
+    }
+
+    @Test fun cancelledUnregisterStillAbandonsFocusAndAllowsNewRecording() {
+        val cancelled = CancellationException("unregister cancelled")
+        val coordinator = CarAudioCoordinator(focus) { { throw cancelled } }
+        assertTrue(coordinator.startPlayback(Any()) {})
+        assertSame(cancelled, assertThrows(CancellationException::class.java) { coordinator.cancelAll() })
+        assertEquals(1, focus.releases)
+        assertTrue(coordinator.startRecording(Any()) {})
+        coordinator.cancelAll()
+        assertFalse(coordinator.recordingActive)
+    }
+
+    @Test fun cancelledEngineStopStillShutsDownAndReleasesTheRouteAndFocus() = runTest {
+        val cancelled = CancellationException("stop cancelled")
+        val voice = PendingSpeech()
+        val broken = object : ReplySpeechEngine by voice {
+            override fun stop() { throw cancelled }
+        }
+        val reply = ReplySpeechController(this, { broken }, audio) { fail() }
+        reply.toggle("id", "回复"); runCurrent()
+        assertTrue(voice.started)
+        assertSame(cancelled, assertThrows(CancellationException::class.java) { focus.lost() })
+        assertNull(reply.activeId.value)
+        assertEquals(1, voice.shutdowns)
+        assertEquals(1, routes.removed)
+        assertEquals(1, focus.releases)
+        assertTrue(audio.startRecording(Any()) {})
+        audio.cancelAll()
     }
 
     @Test fun failedReceiverRegistrationReleasesGrantedFocusAndNeverStartsSpeech() = runTest {

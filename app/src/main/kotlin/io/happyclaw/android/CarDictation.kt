@@ -135,6 +135,11 @@ internal class CarDictationSessionController(
     private var timerJob: Job? = null
     private var transcribeJob: Job? = null
 
+    init {
+        // The screen scope can end before a queued timer or finalizer enters its body.
+        scope.coroutineContext[Job]?.invokeOnCompletion { cancel() }
+    }
+
     fun onVoiceInputTriggered(
         hasSystemSpeechRecognizer: Boolean,
         preferBuiltInRecording: Boolean,
@@ -142,7 +147,7 @@ internal class CarDictationSessionController(
         requestBuiltInRecording: (target: String, generation: Long) -> Unit,
     ) {
         val activeTarget = currentTarget() ?: return
-        if (_uiState.value.phase != CarDictationPhase.Idle) return
+        if (!scope.isActive || _uiState.value.phase != CarDictationPhase.Idle) return
         val generation = store.generation
         when (resolveCarDictationEngine(hasSystemSpeechRecognizer, preferBuiltInRecording, isDemo = store.isDemo)) {
             CarDictationEngine.DemoFallback -> {
@@ -150,7 +155,13 @@ internal class CarDictationSessionController(
                 onNotifyMessage(R.string.car_voice_demo_unsupported)
             }
             CarDictationEngine.SystemSpeech -> {
-                if (store.audio.startRecording(this, ::cancel)) launchSystemSpeech(activeTarget, generation)
+                if (!store.audio.startRecording(this, ::cancel)) return
+                try {
+                    launchSystemSpeech(activeTarget, generation)
+                } catch (e: Exception) {
+                    onSystemSpeechFinished()
+                    throw e
+                }
             }
             CarDictationEngine.ServerRecording -> requestBuiltInRecording(activeTarget, generation)
         }
@@ -234,8 +245,9 @@ internal class CarDictationSessionController(
                     scope.launch { if (current === capture) interruptRecording(error) }
                 },
             )
-        } catch (_: Exception) {
+        } catch (e: Exception) {
             cancel()
+            e.rethrowIfCancellation()
             onFallbackToKeyboard()
             onNotifyMessage(R.string.car_voice_record_failed)
             return
@@ -315,10 +327,10 @@ internal class CarDictationSessionController(
                         onNotifyMessage(R.string.car_voice_changed)
                 }
             } catch (e: CancellationException) {
-                if (!currentCoroutineContext().isActive) throw e
-                if (current === capture) {
+                if (currentCoroutineContext().isActive && current === capture) {
                     onNotifyMessage(R.string.car_voice_changed)
                 }
+                throw e
             } catch (_: HappyClawApiError.UnsupportedEndpoint) {
                 if (current === capture) {
                     onFallbackToKeyboard()
@@ -343,11 +355,8 @@ internal class CarDictationSessionController(
             } finally {
                 deleteTempAudioFileQuietly(tempFile)
                 if (current === capture) {
-                    current = null
-                    capture.session?.cancelAndDelete()
-                    store.audio.release(capture)
                     transcribeJob = null
-                    _uiState.value = CarDictationUiState(CarDictationPhase.Idle, 0, maxDurationSeconds)
+                    releaseCapture()
                 }
             }
         }
@@ -371,15 +380,22 @@ internal class CarDictationSessionController(
     }
 
     fun cancel() {
+        val upload = transcribeJob
+        transcribeJob = null
+        try { releaseCapture() } finally { upload?.cancel() }
+    }
+
+    private fun releaseCapture() {
         val capture = current
         current = null
         timerJob?.cancel()
         timerJob = null
-        capture?.session?.cancelAndDelete()
-        store.audio.release(capture ?: this)
-        transcribeJob?.cancel()
-        transcribeJob = null
-        _uiState.value = CarDictationUiState(CarDictationPhase.Idle, 0, maxDurationSeconds)
+        try {
+            capture?.session?.cancelAndDelete()
+        } finally {
+            store.audio.release(capture ?: this)
+            _uiState.value = CarDictationUiState(CarDictationPhase.Idle, 0, maxDurationSeconds)
+        }
     }
 }
 

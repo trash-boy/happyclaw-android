@@ -196,6 +196,62 @@ class CarDictationTest {
         assertEquals(1, voice.shutdowns)
     }
 
+    @Test fun screenScopeCancellationReleasesAudioEvenBeforeRecordingJobsAreDispatched() = runTest {
+        val audio = CarAudioCoordinator()
+        val store = signedInStore(audio)
+        val messages = mutableListOf<Int>()
+        for (phase in listOf(CarDictationPhase.AwaitingFocus, CarDictationPhase.Recording, CarDictationPhase.Transcribing)) {
+            val scope = newControllerScope()
+            val recorder = FakeCarAudioRecorder()
+            val controller = interruptionController(store, recorder, messages, scope = scope)
+            controller.requestRecording(key, store.workflows.generation)
+            if (phase != CarDictationPhase.AwaitingFocus) {
+                recorder.nextFile = createTempAudioFile()
+                controller.onDialogFocusChanged(true)
+            }
+            if (phase == CarDictationPhase.Transcribing) controller.stopAndTranscribe()
+            assertEquals(phase, controller.uiState.value.phase)
+            assertTrue(audio.recordingActive)
+            scope.cancel(); runCurrent()
+            assertEquals(CarDictationUiState(), controller.uiState.value)
+            assertFalse(audio.recordingActive)
+            if (phase != CarDictationPhase.AwaitingFocus) {
+                assertEquals(1, recorder.lastSession!!.cancelCalls)
+                assertFalse(recorder.nextFile!!.exists())
+            }
+            controller.onVoiceInputTriggered(true, false, { _, _ -> fail() }, { _, _ -> fail() })
+            assertTrue(audio.startPlayback(this) { fail() })
+            audio.release(this)
+        }
+        assertTrue(messages.isEmpty())
+        assertNull(api.lastAudioBytes)
+    }
+
+    @Test fun cancelledSystemAndBuiltInLaunchReleaseReservationWithoutKeyboardFallback() = runTest {
+        val audio = CarAudioCoordinator()
+        val store = signedInStore(audio)
+        val cancelled = CancellationException("launch cancelled")
+        val recorder = FakeCarAudioRecorder(startError = cancelled)
+        val messages = mutableListOf<Int>()
+        val controller = interruptionController(store, recorder, messages)
+        assertSame(cancelled, assertThrows(CancellationException::class.java) {
+            controller.onVoiceInputTriggered(true, false, { _, _ -> throw cancelled }, { _, _ -> fail() })
+        })
+        assertFalse(audio.recordingActive)
+        assertSame(cancelled, assertThrows(CancellationException::class.java) {
+            controller.startRecording(key, store.workflows.generation)
+        })
+        assertFalse(audio.recordingActive)
+        assertEquals(CarDictationUiState(), controller.uiState.value)
+        assertTrue(messages.isEmpty())
+        recorder.startError = null
+        recorder.nextFile = createTempAudioFile()
+        controller.startRecording(key, store.workflows.generation)
+        assertTrue(audio.recordingActive)
+        controller.cancel()
+        assertFalse(audio.recordingActive)
+    }
+
     @Test
     fun successfulRecordingTranscribesAppendsToDraftWithoutSendingAndDeletesTempFile() = runTest {
         val store = signedInStore()
@@ -898,10 +954,11 @@ class CarDictationTest {
         recorder: CarAudioRecorder,
         messages: MutableList<Int>,
         io: CoroutineDispatcher = StandardTestDispatcher(testScheduler),
+        scope: CoroutineScope = newControllerScope(),
     ) = CarDictationSessionController(
         store = store.workflows,
         recorder = recorder,
-        scope = newControllerScope(),
+        scope = scope,
         currentTarget = { store.state.value.composerKey() },
         localeLanguage = { "zh" },
         onFallbackToKeyboard = { fail("An interruption must not take focus back") },

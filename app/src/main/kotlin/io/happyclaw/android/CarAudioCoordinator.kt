@@ -8,6 +8,15 @@ import android.media.AudioAttributes
 import android.media.AudioFocusRequest
 import android.media.AudioManager
 import androidx.core.content.ContextCompat
+import io.happyclaw.kit.rethrowIfCancellation
+
+/** OEM audio services may fail even during cleanup. Cancellation still belongs to the caller. */
+internal inline fun <T> audioCallOrNull(block: () -> T): T? = try {
+    block()
+} catch (e: Exception) {
+    e.rethrowIfCancellation()
+    null
+}
 
 internal interface SpeechAudioFocus {
     fun request(onLoss: () -> Unit): Boolean
@@ -81,17 +90,18 @@ class CarAudioCoordinator internal constructor(
             lost = true
             if (active === session) cancelAll()
         }
-        focus?.let { manager ->
-            if (!runCatching { manager.request(interrupt) }.getOrDefault(false)) return false
-        }
+        if (focus != null && audioCallOrNull { focus.request(interrupt) } != true) return false
         try {
-            session.unregister = routes?.listen(interrupt)
-        } catch (_: Exception) {
-            lost = true // Fail closed if we cannot monitor output changes.
+            if (routes != null) {
+                session.unregister = audioCallOrNull { routes.listen(interrupt) } ?: return false
+            }
+            if (lost) return false
+            active = session
+            return true
+        } finally {
+            // A synchronous disconnect or a cancelled registration must unwind the grant too.
+            if (active !== session) releasePlayback(session)
         }
-        active = session
-        if (lost) release(owner)
-        return !lost
     }
 
     internal fun startRecording(owner: Any, stop: () -> Unit): Boolean {
@@ -105,9 +115,14 @@ class CarAudioCoordinator internal constructor(
         val session = active ?: return
         if (session.owner !== owner) return
         active = null
-        if (!session.recording) {
-            runCatching { session.unregister?.invoke() }
-            runCatching { focus?.abandon() }
+        if (!session.recording) releasePlayback(session)
+    }
+
+    private fun releasePlayback(session: Session) {
+        try {
+            audioCallOrNull { session.unregister?.invoke() }
+        } finally {
+            audioCallOrNull { focus?.abandon() }
         }
     }
 
@@ -116,9 +131,12 @@ class CarAudioCoordinator internal constructor(
         if (stopping) return
         stopping = true
         try {
-            session.stop()
+            try {
+                session.stop()
+            } finally {
+                release(session.owner)
+            }
         } finally {
-            release(session.owner)
             stopping = false
         }
     }

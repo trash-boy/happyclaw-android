@@ -9,6 +9,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.lifecycle.DefaultLifecycleObserver
 import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import io.happyclaw.kit.rethrowIfCancellation
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -91,10 +92,19 @@ internal class ReplySpeechController(
 
     fun stop() = stopPlayback(release = true)
 
-    fun play(id: String, text: String, rate: Float? = null, onDone: () -> Unit = {}) {
+    fun play(
+        id: String, text: String, rate: Float? = null,
+        onFirstChunk: () -> Unit = {}, onDone: () -> Unit = {},
+    ) {
         if (disposed || paused || !scope.isActive || text.isBlank()) return
-        if (playback != null) stopPlayback(keepFocus = true)
-        if (!audio.startPlayback(this) { stop(); interrupted() }) {
+        val granted = try {
+            if (playback != null) stopPlayback(keepFocus = true)
+            audio.startPlayback(this, ::interrupt)
+        } catch (e: CancellationException) {
+            interrupt()
+            throw e
+        }
+        if (!granted) {
             (focusDenied ?: unavailable)()
             return
         }
@@ -118,15 +128,16 @@ internal class ReplySpeechController(
                         if (text[end - 1].isHighSurrogate()) end--
                     }
                     val timeout = speechTimeoutMillis(end - start, rate ?: 1f)
+                    if (start == 0) onFirstChunk()
                     check(withTimeoutOrNull(timeout) { voice.speak(text.substring(start, end)) } == true)
                     start = end
                 }
             } catch (cancelled: CancellationException) {
                 throw cancelled
-            } catch (_: Exception) {
+            } catch (e: Exception) {
+                e.rethrowIfCancellation()
                 ensureActive()
-                stop()
-                unavailable()
+                try { stop() } finally { unavailable() }
                 return@launch
             }
             ensureActive()
@@ -140,12 +151,13 @@ internal class ReplySpeechController(
         playback = job
         // Scope cancellation can happen before the first dispatch, skipping the job body entirely.
         job.invokeOnCompletion {
-            if (playback === job) {
-                stop()
-                interrupted()
-            }
+            if (playback === job) interrupt()
         }
         job.start()
+    }
+
+    private fun interrupt() {
+        try { stop() } finally { interrupted() }
     }
 
     private fun stopPlayback(release: Boolean = false, keepFocus: Boolean = false) {
@@ -153,16 +165,23 @@ internal class ReplySpeechController(
         playback = null
         mutableActiveId.value = null
         old?.cancel()
-        stopEngine(release)
-        if (!keepFocus) audio.release(this)
+        try {
+            stopEngine(release)
+        } finally {
+            if (!keepFocus) audio.release(this)
+        }
     }
 
     private fun stopEngine(release: Boolean) {
         val voice = engine ?: return
-        val stopped = runCatching { voice.stop() }.isSuccess
-        if (release || !stopped) {
-            engine = null
-            runCatching { voice.shutdown() }
+        var stopped = false
+        try {
+            stopped = audioCallOrNull { voice.stop() } != null
+        } finally {
+            if (release || !stopped) {
+                engine = null
+                audioCallOrNull { voice.shutdown() }
+            }
         }
     }
 
