@@ -458,6 +458,9 @@
     <string name="reply_speech_unavailable">暂时无法朗读，请检查系统语音合成引擎和语音包。</string>
     <string name="reply_copy">复制</string>
     <string name="reply_copy_failed">复制失败，请重试。</string>
+    <string name="car_navigate_here">去这里 · %1$s</string>
+    <string name="car_navigation_copied">无法打开地图，已复制目的地。</string>
+    <string name="car_navigation_copy_failed">无法打开地图，复制目的地失败。</string>
     <string name="car_quick_briefing">今日晨报</string>
     <string name="car_quick_briefing_prompt">请用简短的晨报概括今天的日程和重点事项。</string>
     <string name="car_quick_todos">查待办</string>

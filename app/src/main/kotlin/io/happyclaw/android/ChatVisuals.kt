@@ -1,5 +1,9 @@
 package io.happyclaw.android
 
+import android.app.Activity
+import android.content.Intent
+import android.net.Uri
+import android.widget.Toast
 import androidx.compose.animation.animateContentSize
 import androidx.compose.foundation.*
 import androidx.compose.foundation.layout.*
@@ -30,7 +34,7 @@ import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.text.AnnotatedString
-import io.happyclaw.design.LocalCarMode
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalHapticFeedback
@@ -113,7 +117,32 @@ internal fun ReplyActions(message: ChatMessage, speech: ReplySpeechController) {
             copied = false
         }
     }
+    val destinations = if (car) remember(message.content) { CarNavigationExtractor.extract(message.content) } else emptyList()
     FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        destinations.forEach { destination ->
+            Button(
+                onClick = {
+                    launchCarNavigation(
+                        destination,
+                        launch = { uri ->
+                            val intent = Intent(Intent.ACTION_VIEW, Uri.parse(uri))
+                            if (context !is Activity) intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                            context.startActivity(intent)
+                        },
+                        copy = { clipboard.setText(AnnotatedString(it)) },
+                        showToast = { Toast.makeText(context, it, Toast.LENGTH_SHORT).show() },
+                    )
+                },
+                modifier = button,
+                shape = CircleShape,
+                contentPadding = padding,
+            ) {
+                Icon(Icons.Rounded.Navigation, null, icon)
+                Spacer(Modifier.width(8.dp))
+                Text(stringResource(R.string.car_navigate_here, destination.name), style = label,
+                    maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
+        }
         FilledTonalButton(
             onClick = { speech.toggle(message.id, message.content) },
             modifier = button.semantics { selected = reading },
