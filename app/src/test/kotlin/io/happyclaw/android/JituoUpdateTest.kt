@@ -11,6 +11,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.test.runTest
+import okhttp3.Call
 import okhttp3.OkHttpClient
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
@@ -332,6 +333,40 @@ class JituoUpdateTest {
         assertEquals(UpdateState.Notice(R.string.car_update_checksum_failed), result)
         assertTrue(updatesDir.listFiles()!!.isEmpty())
         assertEquals(2, server.requestCount)
+    }
+
+    @Test fun httpFailureCompletesWithoutCancellingTheFinishedCallAndAllowsRetry() = runTest {
+        val calls = mutableListOf<Call>()
+        val tracked = JituoUpdateClient(verifier, http.newBuilder().addInterceptor { chain ->
+            calls += chain.call()
+            chain.proceed(chain.request())
+        }.build())
+        server.enqueue(MockResponse().setResponseCode(503))
+        try {
+            tracked.check(manifestUrl, 2)
+            fail("expected HTTP error")
+        } catch (failure: IOException) {
+            assertEquals("HTTP 503", failure.message)
+            assertFalse(calls.single().isCanceled())
+        }
+        server.enqueue(MockResponse().setBody(json()))
+        assertEquals(3, tracked.check(manifestUrl, 2)?.versionCode)
+        assertEquals(2, calls.size)
+    }
+
+    @Test fun cancellationFromProgressPropagatesAndRemovesPartBeforeRetry() = runTest {
+        server.enqueue(MockResponse().setBody(payload))
+        try {
+            client.download(manifest, temp.root) { _, _ -> throw CancellationException("stop download") }
+            fail("expected cancellation")
+        } catch (cancelled: CancellationException) {
+            assertEquals("stop download", cancelled.message)
+            assertTrue(updatesDir.listFiles()!!.isEmpty())
+        }
+        server.enqueue(MockResponse().setBody(payload))
+        val apk = client.download(manifest, temp.root) { _, _ -> }
+        assertEquals(payload, apk.readText())
+        assertEquals(listOf(apk), updatesDir.listFiles()!!.toList())
     }
 
     @Test fun cancellingManualCheckSuppressesItsResultAndAllowsRetry() = runTest {

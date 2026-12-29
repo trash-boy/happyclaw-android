@@ -184,7 +184,9 @@ internal class JituoUpdateClient(
         } catch (failure: Exception) {
             // call.cancel() may surface as a socket error while execute/read is blocking.
             pending.context.ensureActive()
-            throw failure
+            // Complete the continuation and propagate the original exception, including cancellation.
+            pending.resumeWith(Result.failure(failure))
+            return@suspendCancellableCoroutine
         }
         pending.resumeWith(Result.success(result))
     }

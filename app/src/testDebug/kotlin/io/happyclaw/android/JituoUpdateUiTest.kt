@@ -5,14 +5,17 @@ import android.widget.FrameLayout
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.ComposeView
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.ViewRootForTest
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsNode
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.semantics.getOrNull
+import androidx.compose.ui.unit.Density as ComposeDensity
 import app.cash.paparazzi.DeviceConfig
 import app.cash.paparazzi.HtmlReportWriter
 import app.cash.paparazzi.Paparazzi
@@ -47,6 +50,12 @@ class JituoUpdateUiTest(private val width: Int, private val height: Int, private
     private fun descendants(node: SemanticsNode): List<SemanticsNode> = listOf(node) + node.children.flatMap(::descendants)
     private fun SemanticsNode.text() = config.getOrNull(SemanticsProperties.Text)?.singleOrNull()?.text
 
+    private fun assertAction(nodes: List<SemanticsNode>, tag: String, label: String) {
+        val button = nodes.single { it.config.getOrNull(SemanticsProperties.TestTag) == tag }
+        assertTrue(button.config.contains(SemanticsActions.OnClick))
+        assertTrue(descendants(button).any { it.text() == label })
+    }
+
     private fun render(content: @Composable () -> Unit, verify: (List<SemanticsNode>) -> Unit) {
         val mode = if (dark) HappyClawAppearanceMode.dark else HappyClawAppearanceMode.light
         val view = ComposeView(paparazzi.context).apply {
@@ -80,6 +89,8 @@ class JituoUpdateUiTest(private val width: Int, private val height: Int, private
             assertTrue(nodes.any { (it.config.getOrNull(SemanticsProperties.VerticalScrollAxisRange)?.maxValue() ?: 0f) > 0f })
             val buttons = nodes.filter { it.config.contains(SemanticsActions.OnClick) }
             assertEquals(2, buttons.size)
+            assertAction(nodes, "jituo_update_download", "立即更新")
+            assertAction(nodes, "jituo_update_later", "稍后再说")
             for (button in buttons) {
                 val bounds = button.boundsInRoot
                 assertTrue(bounds.height >= 64 && bounds.width >= 100)
@@ -96,20 +107,33 @@ class JituoUpdateUiTest(private val width: Int, private val height: Int, private
             val labels = nodes.mapNotNull { it.text() }
             assertTrue(labels.containsAll(listOf("正在下载更新", if (dark) "已下载 25%" else "已下载 1 KB", "取消")))
             assertTrue(nodes.single { it.config.contains(SemanticsActions.OnClick) }.boundsInRoot.height >= 64)
+            assertAction(nodes, "jituo_update_cancel", "取消")
         }
     }
 
-    @Test fun denialWaitsForExplicitChoiceWithThreeVisibleCarSizedActions() {
+    @Test fun denialWaitsForExplicitChoiceWithThreeVisibleCarSizedActions() = verifyDenialActions(1f)
+
+    @Test fun denialActionsRemainVisibleAndClickableAtDoubleFontScale() = verifyDenialActions(2f)
+
+    private fun verifyDenialActions(fontScale: Float) {
         val actions = mutableListOf<String>()
         val expected = listOf("重新授权", "浏览器下载", "稍后处理")
         render({
-            UpdateBlockedPrompt(InstallBlock.PermissionDenied, { actions += "重新授权" },
-                { actions += "浏览器下载" }, { actions += "稍后处理" })
+            val density = ComposeDensity(LocalDensity.current.density, fontScale)
+            CompositionLocalProvider(LocalDensity provides density) {
+                UpdateBlockedPrompt(InstallBlock.PermissionDenied, { actions += "重新授权" },
+                    { actions += "浏览器下载" }, { actions += "稍后处理" })
+            }
         }) { nodes ->
             assertTrue(nodes.any { it.text()?.contains("未获得安装权限") == true && it.boundsInRoot.height > 0 })
             val buttons = nodes.filter { it.config.contains(SemanticsActions.OnClick) }
             assertEquals(3, buttons.size)
+            assertAction(nodes, "jituo_update_retry_permission", "重新授权")
+            assertAction(nodes, "jituo_update_browser", "浏览器下载")
+            assertAction(nodes, "jituo_update_postpone", "稍后处理")
             for (button in buttons) {
+                val label = descendants(button).single { it.text() != null }
+                assertTrue(label.boundsInRoot.width > 0 && label.boundsInRoot.height > 0)
                 val bounds = button.boundsInRoot
                 assertTrue(bounds.height >= 64 && bounds.width >= 100)
                 assertTrue(bounds.left >= 0 && bounds.right <= width && bounds.top >= 0 && bounds.bottom <= height)
@@ -146,6 +170,8 @@ class JituoUpdateUiTest(private val width: Int, private val height: Int, private
         }) { nodes ->
             val checks = nodes.filter { it.text() == "检查更新" }
             assertEquals(if (enabled) 1 else 0, checks.size)
+            if (enabled) assertAction(nodes, "jituo_update_check", "检查更新")
+            else assertFalse(nodes.any { it.config.getOrNull(SemanticsProperties.TestTag) == "jituo_update_check" })
             if (enabled) assertTrue(nodes.any { node ->
                 node.config.contains(SemanticsActions.OnClick) && node.size.height >= 60 &&
                     descendants(node).any { it.text() == "检查更新" }

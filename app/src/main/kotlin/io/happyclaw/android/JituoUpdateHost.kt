@@ -17,6 +17,7 @@ import androidx.compose.runtime.key
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalUriHandler
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import androidx.core.content.FileProvider
@@ -103,17 +104,20 @@ internal fun UpdateBlockedPrompt(reason: InstallBlock, retry: () -> Unit, browse
             Text(stringResource(message), modifier = Modifier.weight(1f, fill = false).verticalScroll(rememberScrollState()),
                 style = MaterialTheme.typography.titleLarge)
             if (reason == InstallBlock.PermissionDenied || reason == InstallBlock.SettingsUnavailable) {
-                Button(onClick = retry, modifier = Modifier.fillMaxWidth().heightIn(min = 64.dp)) {
+                Button(
+                    onClick = retry,
+                    modifier = Modifier.fillMaxWidth().heightIn(min = 64.dp).testTag("jituo_update_retry_permission"),
+                ) {
                     Text(stringResource(R.string.car_update_retry_permission), style = MaterialTheme.typography.titleLarge)
                 }
             }
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                 val button = Modifier.weight(1f).heightIn(min = 64.dp)
                 val padding = PaddingValues(horizontal = 4.dp, vertical = 8.dp)
-                OutlinedButton(onClick = browse, modifier = button, contentPadding = padding) {
+                OutlinedButton(onClick = browse, modifier = button.testTag("jituo_update_browser"), contentPadding = padding) {
                     Text(stringResource(R.string.car_update_browser), style = MaterialTheme.typography.titleLarge)
                 }
-                OutlinedButton(onClick = later, modifier = button, contentPadding = padding) {
+                OutlinedButton(onClick = later, modifier = button.testTag("jituo_update_postpone"), contentPadding = padding) {
                     Text(stringResource(R.string.car_update_postpone), style = MaterialTheme.typography.titleLarge)
                 }
             }
@@ -135,10 +139,10 @@ internal fun UpdatePrompt(manifest: JituoManifest, download: () -> Unit, dismiss
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                 val button = Modifier.weight(1f).heightIn(min = 64.dp)
                 val padding = PaddingValues(horizontal = 4.dp, vertical = 8.dp)
-                OutlinedButton(onClick = dismiss, modifier = button, contentPadding = padding) {
+                OutlinedButton(onClick = dismiss, modifier = button.testTag("jituo_update_later"), contentPadding = padding) {
                     Text(stringResource(R.string.car_update_later), style = MaterialTheme.typography.titleLarge)
                 }
-                Button(onClick = download, modifier = button, contentPadding = padding) {
+                Button(onClick = download, modifier = button.testTag("jituo_update_download"), contentPadding = padding) {
                     Text(stringResource(R.string.car_update_now), style = MaterialTheme.typography.titleLarge)
                 }
             }
@@ -161,7 +165,10 @@ internal fun UpdateProgress(value: UpdateState.Downloading?, cancel: () -> Unit)
                 LinearProgressIndicator(Modifier.fillMaxWidth())
                 if (value != null) Text(stringResource(R.string.car_update_bytes, value.bytes / 1024))
             }
-            OutlinedButton(onClick = cancel, modifier = Modifier.fillMaxWidth().heightIn(min = 64.dp)) {
+            OutlinedButton(
+                onClick = cancel,
+                modifier = Modifier.fillMaxWidth().heightIn(min = 64.dp).testTag("jituo_update_cancel"),
+            ) {
                 Text(stringResource(R.string.cancel), style = MaterialTheme.typography.titleLarge)
             }
         }
