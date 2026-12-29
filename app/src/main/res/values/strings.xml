@@ -296,6 +296,17 @@
     <string name="platform_parity_android">Android：%1$s</string>
     <string name="platform_voice_skipped">Apple 专属，Android 隐藏</string>
     <string name="platform_inbox">待处理收件箱</string>
+    <string name="briefing_title">今日通勤播报</string>
+    <string name="briefing_loading">正在整理通勤播报…</string>
+    <string name="briefing_empty">暂无待播内容，祝您一路顺风！</string>
+    <string name="briefing_progress">%1$d / %2$d</string>
+    <string name="briefing_previous">上一条</string>
+    <string name="briefing_next">下一条</string>
+    <string name="briefing_play">播放</string>
+    <string name="briefing_pause">暂停</string>
+    <string name="briefing_replay">重播</string>
+    <string name="briefing_rate">语速 %1$sx</string>
+    <string name="briefing_focus_unavailable">音频正在使用中，请稍后再试。</string>
     <string name="platform_work_detail">工作项详情</string>
     <string name="platform_work_approve">批准</string>
     <string name="platform_work_stop">停止工作项</string>

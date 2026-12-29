@@ -42,6 +42,12 @@ class PlatformHubUiTest(private val wide: Boolean) {
     private val developer = "开发者与调试"
     private val registry = "官网能力映射表"
 
+    @Test fun commuteBriefingOpensOnlyInCarMode() {
+        renderHub(false, { assertFalse(hasText("今日通勤播报")) })
+        renderHub(true, { click(row("今日通勤播报")) })
+        assertEquals(listOf(BRIEFING_ROUTE), opened)
+    }
+
     @Test fun jituoFooterExpandsOpensRegistryAndCollapses() {
         renderHub(true,
             { scrollToBottom() },

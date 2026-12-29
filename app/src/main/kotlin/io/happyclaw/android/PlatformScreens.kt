@@ -96,6 +96,13 @@ internal fun PlatformHubContent(
         item(span = { GridItemSpan(maxLineSpan) }) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text(stringResource(R.string.platform_hub), Modifier.weight(1f), style = MaterialTheme.typography.titleLarge)
+                if (jituo) {
+                    FilledTonalButton(onClick = { open(BRIEFING_ROUTE) }, modifier = Modifier.heightIn(min = 48.dp),
+                        contentPadding = PaddingValues(horizontal = 12.dp)) {
+                        Icon(Icons.Rounded.PlayArrow, null)
+                        Text(stringResource(R.string.briefing_title), style = MaterialTheme.typography.titleMedium)
+                    }
+                }
                 ActionIcon(Icons.Rounded.Refresh, stringResource(R.string.platform_refresh), onClick = refresh)
             }
         }

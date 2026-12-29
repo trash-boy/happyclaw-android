@@ -33,7 +33,8 @@ class PlatformStoreTest {
         override suspend fun logout() {}
         override suspend fun workspaces() = HappyClawApiClient.WorkspacesWithSessions(listOf(WorkspaceGroup("ws", "workspace", "folder")), mapOf("ws" to listOf(SessionInfo("s", "session"))))
         override suspend fun agents() = emptyList<AgentProfile>()
-        override suspend fun automations() = emptyList<AutomationItem>()
+        var automationList = emptyList<AutomationItem>()
+        override suspend fun automations() = automationList
         override fun close() {}
         override suspend fun messages(ws: String, sid: String, before: String?, beforeSequence: Long?): HappyClawApiClient.MessagesPage { hit("messages:$ws"); return HappyClawApiClient.MessagesPage(messageLists[ws].orEmpty(), false) }
         override suspend fun trace(key: String, turn: String): TurnTraceData { hit("trace"); return TurnTraceData(turn, steps = listOf(StreamingStep("question", StepKind.tool, toolName = "AskUserQuestion", questions = listOf(StepQuestion("Choose?", options = listOf("A", "B")))))) }
@@ -67,6 +68,38 @@ class PlatformStoreTest {
         val scope = CoroutineScope(SupervisorJob() + StandardTestDispatcher(test.testScheduler))
         val store = PlatformStore({ api }, { scope }, { value }, { value = it(value) }, { expired = true }, { test.testScheduler.currentTime })
     }
+    @Test fun commuteBriefingUsesDemoFixturesWithoutNetworkAndDoesNotReadFailuresAloudTwice() = runTest {
+        val h = Harness(this, demo = true)
+        h.value = h.value.copy(data = StateSnapshot(automations = HappyClawFixtures.automations))
+        val queue = h.store.commuteBriefing()
+        assertTrue(h.api.calls.isEmpty())
+        assertTrue(queue.any { "检查完成" in it.speech })
+        assertEquals(1, queue.count { it.title == HappyClawFixtures.workItems.first().title })
+        assertEquals(1, queue.count { it.title == HappyClawFixtures.workItems[1].title })
+        assertFalse(queue.any { it.title == HappyClawFixtures.workItems.last().title })
+        assertEquals(HappyClawFixtures.automations.size, queue.count { "外部服务暂不可用" in it.speech })
+        h.scope.cancel()
+    }
+
+    @Test fun commuteBriefingJoinsHubRefreshDoesNotMarkReadAndIgnoresSettledOrRunningItems() = runTest {
+        val h = Harness(this)
+        h.api.automationList = listOf(AutomationItem("a", "晨报"))
+        h.api.runList = listOf(AutomationRunRecord("1", "success", summary = "**已签到**"),
+            AutomationRunRecord("2", "failed", failure = "未读"), AutomationRunRecord("3", "failed", failure = "已读", readAt = "today"))
+        h.value = h.value.copy(data = StateSnapshot(sessionsByWorkspace = mapOf("ws" to listOf(SessionInfo("s", "运行中", status = "running")))))
+        h.store.inbox()
+        val queue = h.store.commuteBriefing()
+        assertEquals(listOf("晨报", "Approval", "晨报"), queue.map { it.title })
+        assertTrue("已签到" in queue.first().speech)
+        assertTrue("未读" in queue.last().speech)
+        assertEquals(1, h.api.calls["runs"])
+        assertNull(h.api.calls["readRuns"])
+        h.store.handle(HappyClawSocketEvent.WorkItemUpdated(h.api.work.copy(status = "ended")))
+        assertEquals(2, h.store.commuteBriefing().size)
+        assertEquals(3, queue.size)
+        h.scope.cancel()
+    }
+
     @Test fun platformBusyAndRefreshResetAfterSuccessFailureAndCancellation() = runTest {
         for (outcome in listOf("success", "failure", "cancel", "cancel-before-dispatch")) {
             val h = Harness(this)
