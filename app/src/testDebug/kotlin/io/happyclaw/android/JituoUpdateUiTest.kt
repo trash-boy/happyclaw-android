@@ -24,10 +24,15 @@ import com.android.resources.ScreenOrientation
 import io.happyclaw.design.HappyClawTheme
 import io.happyclaw.domain.AppearancePreferences
 import io.happyclaw.domain.HappyClawAppearanceMode
+import java.io.IOException
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.test.runTest
 import okhttp3.HttpUrl
+import okhttp3.OkHttpClient
 import org.junit.Assert.*
 import org.junit.Rule
 import org.junit.Test
+import org.junit.rules.TemporaryFolder
 import org.junit.runner.RunWith
 import org.junit.runners.Parameterized
 
@@ -161,6 +166,44 @@ class JituoUpdateUiTest(private val width: Int, private val height: Int, private
             assertTrue(labels.containsAll(listOf("浏览器下载", "稍后处理")))
             assertEquals(reason == InstallBlock.SettingsUnavailable, "重新授权" in labels)
         }
+    }
+
+    @get:Rule val temp = TemporaryFolder()
+
+    @Test fun accountUsesTheBuiltVariantsUpdateConfiguration() = runTest {
+        // Use the same defaults as AppContainer. Intercept before DNS, even for a real release URL.
+        val url = updateHttpsUrl(BuildConfig.JITUO_UPDATE_URL)
+        val enabled = BuildConfig.JITUO && url != null
+        var requests = 0
+        val updates = JituoUpdates.create(temp.root, client = {
+            assertTrue(enabled)
+            val http = OkHttpClient.Builder().addInterceptor { chain ->
+                assertEquals(url, chain.request().url)
+                requests++
+                throw IOException("offline")
+            }.build()
+            JituoUpdateClient(ApkArchiveVerifier({ error("unexpected install") }, { error("unexpected APK") }), http)
+        }, scope = { this })
+        assertEquals(enabled, updates != null)
+        updates?.state?.first { it == UpdateState.Idle }
+        assertEquals(if (enabled) 1 else 0, requests)
+
+        var clicked = false
+        render({
+            AccountContent(AppState(), {}, null, {}, {}, false, {}, checkUpdates = updates?.let { it::checkManually })
+        }) { nodes ->
+            val checks = nodes.filter { it.config.getOrNull(SemanticsProperties.TestTag) == "jituo_update_check" }
+            assertEquals(if (enabled) 1 else 0, checks.size)
+            if (enabled && !clicked) {
+                assertTrue(checks.single().config[SemanticsActions.OnClick].action!!.invoke())
+                clicked = true
+            }
+        }
+        assertEquals(enabled, clicked)
+        if (updates != null) {
+            assertEquals(UpdateState.Notice(R.string.car_update_check_failed), updates.state.first { it is UpdateState.Notice })
+        }
+        assertEquals(if (enabled) 2 else 0, requests)
     }
 
     @Test fun settingsOnlyOffersManualCheckWhenConfigured() {

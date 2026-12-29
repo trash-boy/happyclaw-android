@@ -27,6 +27,16 @@ Run the release preflight with the same properties as the release build. It chec
 
 Sign the APK with the same signing certificates as the installed app. Publish the final signed APK (at most 200 MiB) over HTTPS before publishing the manifest. Set `versionCode` (integer) and `versionName` (string) to the APK values, `apkUrl` to its HTTPS URL, `sha256` to the 64 hexadecimal digits from `shasum -a 256` on the signed file, and `notes` to the release text. The client checks the file digest, package name, strictly newer version code and complete current signer set before requesting permission to install.
 
+#### Testing Jituo updates on a device
+
+The Android device runner defaults to `-Pjituo=true`, which exercises the unconfigured car build. To exercise downloads and permission denial, supply the runner with a device-reachable HTTPS test manifest and the version code of the **installed** test build. For example, for an installed build at version 3 and a candidate at version 4, set
+
+```sh
+export STUDIO_ANDROID_CAR_GRADLE_ARGS="-Pjituo=true -PjituoVersionCode=3 -PjituoUpdateUrl=${MANIFEST_URL:?Set the HTTPS test manifest URL}"
+```
+
+The manifest and candidate APK must both specify version 4. Sign the candidate with the same key as the runner's debug APK. With installation from this source disabled, accept the update, then return from Settings without granting permission. Check that the three recovery actions appear and no browser opens. Choose **重新授权**, grant permission and confirm the installer opens without another download.
+
 ### Optional live E2E regression
 
 `LiveE2ETest` ports the read coverage of Apple's `LiveE2ETests.swift`. JUnit skips the whole class when any of `HAPPYCLAW_E2E_URL`, `HAPPYCLAW_E2E_USERNAME`, or `HAPPYCLAW_E2E_PASSWORD` is missing/blank, keeping ordinary builds offline. Export the username/password securely in your shell, then run:
