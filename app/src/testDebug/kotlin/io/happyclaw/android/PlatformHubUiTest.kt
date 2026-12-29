@@ -2,6 +2,7 @@ package io.happyclaw.android
 
 import android.graphics.Canvas
 import android.widget.FrameLayout
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.platform.ComposeView
 import androidx.compose.ui.platform.ViewRootForTest
 import androidx.compose.ui.semantics.*
@@ -54,6 +55,34 @@ class PlatformHubUiTest(private val wide: Boolean) {
             click(entry)
         })
         assertEquals(listOf(REST_ROUTE), opened)
+    }
+
+    private val imeOpen = mutableStateOf(false)
+
+    @Test fun hidingRestShortcutForKeyboardPreservesSearchEditor() {
+        var editorId = -1
+        renderHub(true,
+            {
+                assertTrue(hasText("午休小憩 / 快充伴侣"))
+                editorId = search.id
+                imeOpen.value = true
+            },
+            {
+                assertFalse(hasText("午休小憩 / 快充伴侣"))
+                assertEquals(editorId, search.id)
+                assertTrue(search.config[SemanticsActions.SetText].action!!.invoke(androidx.compose.ui.text.AnnotatedString("记忆")))
+            },
+            {
+                assertEquals("记忆", search.config[SemanticsProperties.EditableText].text)
+                imeOpen.value = false
+            },
+            {
+                assertTrue(hasText("午休小憩 / 快充伴侣"))
+                assertEquals(editorId, search.id)
+                assertEquals("记忆", search.config[SemanticsProperties.EditableText].text)
+                assertTrue(opened.isEmpty())
+            },
+        )
     }
 
     @Test fun commuteBriefingOpensOnlyInCarMode() {
@@ -116,6 +145,7 @@ class PlatformHubUiTest(private val wide: Boolean) {
         private fun walk(node: SemanticsNode): List<SemanticsNode> = listOf(node) + node.children.flatMap(::walk)
         private val nodes = walk((view.getChildAt(0) as ViewRootForTest).semanticsOwner.rootSemanticsNode)
         private val grid = nodes.single { it.config.contains(SemanticsProperties.VerticalScrollAxisRange) }
+        val search get() = nodes.single { it.config.contains(SemanticsProperties.EditableText) }
 
         private fun SemanticsNode.matches(text: String) =
             config.getOrNull(SemanticsProperties.Text)?.any { it.text == text } == true
@@ -142,10 +172,12 @@ class PlatformHubUiTest(private val wide: Boolean) {
     private fun renderHub(jituo: Boolean, vararg steps: Hub.() -> Unit) {
         val mode = if (wide) HappyClawAppearanceMode.dark else HappyClawAppearanceMode.light
         val state = AppState(isDemo = true)
+        val query = mutableStateOf("")
         val view = ComposeView(paparazzi.context).apply {
             setContent {
                 HappyClawTheme(AppearancePreferences(appearanceMode = mode)) {
-                    PlatformHubContent(state, "", {}, {}, open = { opened += it }, jituo = jituo)
+                    PlatformHubContent(state, query.value, { query.value = it }, {}, open = { opened += it },
+                        jituo = jituo, imeOpen = imeOpen.value)
                 }
             }
         }

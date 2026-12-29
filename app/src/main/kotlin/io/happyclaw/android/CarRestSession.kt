@@ -134,6 +134,12 @@ internal class CarRestSession(
         if (ticker != null || timer.phase == RestPhase.Cancelled) return
         window.acquire(counting = timer.phase != RestPhase.Finished)
         adjustBrightness()
+        restartTicker()
+    }
+
+    // A preset or resume changes the sub-second alignment, even with only 1 ms left.
+    private fun restartTicker() {
+        ticker?.cancel()
         ticker = scope.launch {
             while (isActive) {
                 val now = elapsed()
@@ -149,10 +155,14 @@ internal class CarRestSession(
         current.value = start(minutes)
         window.setCounting(true)
         adjustBrightness()
+        restartTicker()
     }
 
     fun toggle() {
-        if (ticker != null) elapsed().let { update(timer.toggle(it), it) }
+        if (ticker == null) return
+        val now = elapsed()
+        update(timer.toggle(now), now)
+        if (timer.phase == RestPhase.Running) restartTicker()
     }
 
     fun extend() {

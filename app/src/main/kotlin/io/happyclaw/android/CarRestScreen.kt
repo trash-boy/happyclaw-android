@@ -158,7 +158,9 @@ internal fun CarRestContent(
                 error?.let { Text(stringResource(it), color = colors.warning, style = label, textAlign = TextAlign.Center) }
                 Spacer(Modifier.height(4.dp))
                 @Composable fun RowScope.pill(id: String, text: Int, click: () -> Unit) {
-                    Button(click, Modifier.weight(1f).heightIn(min = if (wide) 72.dp else 60.dp).testTag("rest.$id"),
+                    // Accessibility and keyboard clicks bypass the pointer handler above.
+                    Button(if (waking) mute else click,
+                        Modifier.weight(1f).heightIn(min = if (wide) 72.dp else 60.dp).testTag("rest.$id"),
                         contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp),
                         colors = ButtonDefaults.buttonColors(
                             containerColor = if (id == "exit") colors.border else colors.surface,

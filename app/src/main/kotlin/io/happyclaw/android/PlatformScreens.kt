@@ -116,7 +116,10 @@ internal fun PlatformHubContent(
                 Text(stringResource(R.string.rest_title), style = MaterialTheme.typography.titleMedium)
             }
         }
-        item(span = { GridItemSpan(maxLineSpan) }) { SearchField(query, search, stringResource(R.string.platform_search)) }
+        // The rest shortcut disappears above this row when the keyboard opens. Keep the active editor.
+        item(key = "platform:search", span = { GridItemSpan(maxLineSpan) }) {
+            SearchField(query, search, stringResource(R.string.platform_search))
+        }
         item(span = { GridItemSpan(maxLineSpan) }) {
             HubTile(Icons.Rounded.Inbox, stringResource(R.string.platform_inbox), state.currentUser?.displayName ?: stringResource(R.string.app_name), state.inboxItems().count { it.kind != InboxKind.running }.toString()) { open("inbox") }
         }

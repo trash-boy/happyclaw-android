@@ -67,6 +67,7 @@ class CarRestSnapshotTest(viewport: Viewport) {
             dark -> start.toggle(90_001)
             else -> start.tick(90_001)
         }
+        val actions = mutableListOf<String>()
         val view = ComposeView(paparazzi.context).apply {
             setContent {
                 val density = androidx.compose.ui.unit.Density(LocalDensity.current.density, if (dark) 2f else 1f)
@@ -74,7 +75,8 @@ class CarRestSnapshotTest(viewport: Viewport) {
                     HappyClawTheme(AppearancePreferences(appearanceMode = mode), carMode = true) {
                         CarRestContent("12:38", timer, !finished, finished && !dark,
                             if (finished && dark) R.string.reply_speech_unavailable else null,
-                            {}, {}, {}, {}, {}, {})
+                            { actions += it.toString() }, { actions += "extend" }, { actions += "pause" },
+                            { actions += "brightness" }, { actions += "mute" }, { actions += "exit" })
                     }
                 }
             }
@@ -107,6 +109,17 @@ class CarRestSnapshotTest(viewport: Viewport) {
                         assertTrue(bounds.width >= 56 && bounds.height >= 56)
                     }
                     assertFalse(checkedNodes.take(index).any { it.boundsInRoot.overlaps(bounds) })
+                }
+                if (!checked) {
+                    controls.forEach { id ->
+                        assertTrue(tags.getValue("rest.$id").config[SemanticsActions.OnClick].action!!.invoke())
+                    }
+                    val expected = when {
+                        finished && !dark -> List(controls.size) { "mute" }
+                        finished -> listOf("10", "20", "30", "exit")
+                        else -> listOf("10", "20", "30", "exit", "extend", "pause", "brightness")
+                    }
+                    assertEquals(expected, actions)
                 }
                 checked = true
             }

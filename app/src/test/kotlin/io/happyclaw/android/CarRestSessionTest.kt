@@ -137,6 +137,42 @@ class CarRestSessionTest {
         assertEquals(2, intervals.size)
     }
 
+    @Test fun presetAndResumeWakeAtTheirOwnDeadlineEvenWithOneMillisecondLeft() = runTest {
+        val window = Window()
+        val intervals = mutableListOf<Pair<Long, Long>>()
+        val rest = create(window) { start, end ->
+            assertEquals(-1f, window.brightness)
+            intervals += start to end
+            null
+        }
+        rest.onStart(Owner())
+        advanceTimeBy(375)
+        rest.preset(10)
+        advanceTimeBy(600_000)
+        runCurrent()
+        assertTrue(rest.waking)
+        advanceTimeBy(600)
+        assertEquals(listOf(417L to 600_417L), intervals)
+
+        rest.preset(10)
+        advanceTimeBy(599_999)
+        rest.toggle()
+        assertEquals(1L, rest.timer.remaining)
+        advanceTimeBy(2_123)
+        assertEquals(RestPhase.Paused, rest.timer.phase)
+        assertEquals(1, intervals.size)
+        rest.toggle()
+        runCurrent()
+        assertFalse(rest.waking)
+        advanceTimeBy(1)
+        runCurrent()
+        assertTrue(rest.waking)
+        val cutoff = testScheduler.currentTime + 42
+        advanceTimeBy(2_000)
+        assertEquals(listOf(417L to 600_417L, 601_017L to cutoff), intervals)
+        rest.cancel()
+    }
+
     @Test fun overdueResumeKeepsTheOriginalCutoffAndIgnoresBackgroundCommands() = runTest {
         val window = Window()
         val owner = Owner()
