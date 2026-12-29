@@ -1506,6 +1506,57 @@ class WorkflowStoreTest {
         assertEquals("s2", snapshots.values.getValue(credentials.value!!).selectedSessionId)
     }
 
+    @Test fun staleWorkspaceListKeepsNewlyAnnouncedReplacementAndItsPendingHistory() = runTest {
+        api.sessionList = listOf(SessionInfo("s1", "one"))
+        val s = live()
+        val replacement = "$ws#agent:s2"
+        val listing = CompletableDeferred<Unit>()
+        val history = CompletableDeferred<Unit>()
+        api.beforeWorkspaces = { listing.await() }
+        api.beforeMessages = { history.await() }
+        api.page = HappyClawApiClient.MessagesPage(listOf(msg("replacement", 2)), false)
+        val refresh = s.refresh(AppTab.workspaces)!!
+        runCurrent()
+        s.event(HappyClawSocketEvent.SessionUpdated(ws, "s2", "two", "idle", "conversation", false))
+        s.event(HappyClawSocketEvent.SessionUpdated(ws, "s1", "one", "idle", "conversation", true))
+        assertTrue(s.chat(replacement).loading)
+        listing.complete(Unit); refresh.join(); runCurrent()
+        assertEquals(replacement, s.state.value.activeKey())
+        assertEquals(listOf("s2"), s.state.value.data.sessionsByWorkspace.getValue(ws).map { it.id })
+        assertEquals("s2", snapshots.values.getValue(credentials.value!!).selectedSessionId)
+        assertTrue(s.chat(replacement).loading)
+        history.complete(Unit); advanceUntilIdle()
+        assertEquals("replacement", s.chat(replacement).messages.single().id)
+        assertEquals(1, api.hydrationRequests.count { it == "s2" })
+        assertFalse(s.chat(replacement).loading)
+        // A subsequent authoritative list can remove the replacement normally.
+        api.sessionList = emptyList()
+        s.refresh(AppTab.workspaces)!!.join(); advanceUntilIdle()
+        assertNull(s.state.value.activeKey())
+        assertTrue(s.state.value.workflow.chats.isEmpty())
+        assertNull(snapshots.values.getValue(credentials.value!!).selectedSessionId)
+    }
+
+    @Test fun deniedSessionListAlsoRetiresSessionsAnnouncedWhileWaiting() = runTest {
+        val s = live()
+        api.bundled = false
+        api.sessionError = ws
+        api.sessionFailure = HappyClawApiError.ServerError(404, "gone")
+        val gate = CompletableDeferred<Unit>()
+        api.beforeSessions = { gate.await() }
+        val refresh = s.refresh(AppTab.workspaces)!!
+        runCurrent()
+        val added = "$ws#agent:new"
+        s.event(HappyClawSocketEvent.SessionUpdated(ws, "new", "new", "idle", "conversation", false))
+        s.event(HappyClawSocketEvent.NewMessage(added, msg("private", 1, assistant = true, source = "scheduled_task_result")))
+        assertEquals("private", s.chat(added).messages.single().id)
+        gate.complete(Unit); refresh.join(); advanceUntilIdle()
+        assertTrue(s.state.value.data.sessionsByWorkspace.getValue(ws).isEmpty())
+        assertTrue(s.state.value.workflow.chats.isEmpty())
+        assertTrue(s.state.value.briefingItems().isEmpty())
+        assertNull(s.state.value.activeKey())
+    }
+
     @Test fun transientSessionListFailureKeepsCacheButForbiddenWorkspaceRetiresIt() = runTest {
         val s = live()
         s.event(HappyClawSocketEvent.NewMessage(key, msg("private", 1)))
@@ -1971,7 +2022,14 @@ class WorkflowStoreTest {
             beforeWorkspaces()
             return result
         }
-        override suspend fun sessions(ws: String): List<SessionInfo> { sessionFetches++; fetchedWorkspaces += ws; if (ws == sessionError) throw sessionFailure; return sessionList }
+        var beforeSessions: suspend () -> Unit = {}
+        override suspend fun sessions(ws: String): List<SessionInfo> {
+            sessionFetches++
+            fetchedWorkspaces += ws
+            beforeSessions()
+            if (ws == sessionError) throw sessionFailure
+            return sessionList
+        }
         override suspend fun messages(ws: String, sid: String, before: String?, beforeSequence: Long?): HappyClawApiClient.MessagesPage { messageCalls++; this.before = before; this.beforeSequence = beforeSequence; beforeMessages(); return if (before == null) page else older }
         override suspend fun send(ws: String, sid: String, text: String, images: List<OutgoingImageAttachment>, mode: FollowUpMode, clientId: String): MessageCreateResponse {
             clientIds += clientId

@@ -176,16 +176,24 @@ class WorkflowStore(
     private val retiredSessions = mutableMapOf<String, Long>()
     private var originalSession: String? = null
 
-    // A workspace request started before a socket removal cannot restore that session.
     internal fun reconcileSessions(
-        sessions: Map<String, List<SessionInfo>>, revision: Long,
+        sessions: Map<String, List<SessionInfo>>, revision: Long, atRequest: Map<String, List<SessionInfo>>,
     ): Map<String, List<SessionInfo>> {
+        val current = state()
         val fresh = sessions.mapValues { (ws, list) ->
-            list.filterNot { (retiredSessions[SessionAddress.runtimeJid(ws, it.id)] ?: 0L) > revision }
+            val remaining = list.filterNot { (retiredSessions[SessionAddress.runtimeJid(ws, it.id)] ?: 0L) > revision }
+            // A stale list cannot retire a replacement announced while the request was in flight.
+            // Explicit access denial has no baseline and always clears the workspace.
+            val before = atRequest[ws] ?: return@mapValues remaining
+            val now = current.data.sessionsByWorkspace[ws].orEmpty()
+            if (before === now) return@mapValues remaining
+            val knownIds = before.mapTo(mutableSetOf()) { it.id }
+            remaining.mapTo(knownIds) { it.id }
+            val added = now.filterNot { it.id in knownIds }
+            if (added.isEmpty()) remaining else SessionOrdering.sort(remaining + added)
         }
         val live = fresh.sessionKeys()
         retiredSessions.keys.removeAll(live)
-        val current = state()
         val known = current.data.sessionsByWorkspace.sessionKeys() + current.workflow.chats.keys +
             current.workflow.runnerStates.keys + current.workflow.autocompleteFiles.keys +
             pendingDeltas.keys + reducers.keys + sessionCommands.keys + sessionLoads.keys + finishRefreshes.keys

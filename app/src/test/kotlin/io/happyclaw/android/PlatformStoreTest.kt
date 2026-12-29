@@ -150,6 +150,40 @@ class PlatformStoreTest {
             h.scope.cancel()
         }
     }
+    @Test fun chatAndInboxReadsShareDeletionUntilBothOldPagesFinishInEitherOrder() = runTest {
+        for (chatFirst in listOf(true, false)) {
+            val h = Harness(this)
+            val chatGate = CompletableDeferred<Unit>()
+            val inboxGate = CompletableDeferred<Unit>()
+            val removed = report("ws", "已删除摘要").copy(turnId = "old", hasTrace = true)
+            val kept = report("ws", "保留摘要", "keep")
+            h.value = h.value.copy(data = StateSnapshot(sessionsByWorkspace = mapOf("ws" to listOf(SessionInfo("s", "Live")))))
+            h.api.workList = emptyList()
+            h.api.messageLists = mapOf("ws" to listOf(removed, kept))
+            h.api.gate = { request ->
+                if (request == "messages:ws") {
+                    if (h.api.calls[request] == 1) chatGate.await() else inboxGate.await()
+                }
+            }
+            val chat = h.workflows.loadSession(removed.chatJid)!!
+            val inbox = h.store.inbox()!!
+            runCurrent()
+            assertEquals(2, h.api.calls["messages:ws"])
+            h.workflows.handle(HappyClawSocketEvent.MessageDeleted(removed.chatJid, removed.id))
+            val reads = listOf(chatGate to chat, inboxGate to inbox)
+            for ((gate, job) in if (chatFirst) reads else reads.reversed()) {
+                gate.complete(Unit); job.join()
+                assertEquals(listOf(kept), h.value.workflow.chats.getValue(removed.chatJid).messages)
+            }
+            assertNull(h.api.calls["trace"])
+            assertTrue(h.value.inboxItems().isEmpty())
+            assertTrue("保留摘要" in h.store.commuteBriefing().single().speech)
+            assertFalse(h.value.workflow.chats.getValue(removed.chatJid).loading)
+            assertTrue(h.value.platform.busy.isEmpty())
+            h.scope.cancel()
+        }
+    }
+
     @Test fun commuteBriefingUsesDemoFixturesWithoutNetworkAndDoesNotReadFailuresAloudTwice() = runTest {
         val h = Harness(this, demo = true)
         h.value = h.value.copy(data = StateSnapshot(automations = HappyClawFixtures.automations))
