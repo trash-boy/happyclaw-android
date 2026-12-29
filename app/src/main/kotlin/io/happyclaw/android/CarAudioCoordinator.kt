@@ -7,6 +7,8 @@ import android.content.IntentFilter
 import android.media.AudioAttributes
 import android.media.AudioFocusRequest
 import android.media.AudioManager
+import android.os.Handler
+import android.os.Looper
 import androidx.core.content.ContextCompat
 import io.happyclaw.kit.rethrowIfCancellation
 
@@ -30,13 +32,17 @@ internal fun speechAttributes(): AudioAttributes = AudioAttributes.Builder()
 
 internal class AndroidSpeechAudioFocus(private val context: Context) : SpeechAudioFocus {
     private val manager get() = checkNotNull(context.getSystemService(AudioManager::class.java))
+    private val mainHandler by lazy { Handler(Looper.getMainLooper()) }
     private var held: AudioFocusRequest? = null
 
     override fun request(onLoss: () -> Unit): Boolean {
-        val request = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT)
+        lateinit var request: AudioFocusRequest
+        request = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT)
             .setAudioAttributes(speechAttributes())
             .setWillPauseWhenDucked(true)
-            .setOnAudioFocusChangeListener { change -> if (change < 0) onLoss() }
+            .setOnAudioFocusChangeListener({ change ->
+                if (held === request && change < 0) onLoss()
+            }, mainHandler)
             .build()
         if (manager.requestAudioFocus(request) != AudioManager.AUDIOFOCUS_REQUEST_GRANTED) return false
         held = request
