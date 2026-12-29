@@ -71,6 +71,7 @@ internal fun LoginContent(state: AppState, scan: () -> Unit, openAppearance: () 
     var showPastePair by remember { mutableStateOf(false) }
     var pairLinkDraft by remember { mutableStateOf("") }
     LaunchedEffect(state.connection) { if (state.connection == ConnectionState.connected) password = "" }
+    LaunchedEffect(state.mfaChallenge) { if (state.mfaChallenge == null) code = "" }
     val busy = state.restoring || state.connection == ConnectionState.authenticating
     val usernameFocus = remember { FocusRequester() }
     val passwordFocus = remember { FocusRequester() }

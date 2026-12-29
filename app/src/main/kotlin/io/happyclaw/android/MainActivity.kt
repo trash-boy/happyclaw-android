@@ -156,11 +156,12 @@ class MainActivity : ComponentActivity() {
                                 }
                             }
                             Box(Modifier.weight(1f)) {
-                                val connected = state.connection == ConnectionState.connected
-                                key(state.identity, connected) {
-                                    if (connected) MainShell(model, state, appearance, ::scanPairing, canScanQr, updates?.let { it::checkManually })
-                                    else LoginNavigation(model, state, appearance, ::scanPairing, canScanQr)
-                                }
+                                AppSessionHost(
+                                    connected = state.connection == ConnectionState.connected,
+                                    identity = state.identity,
+                                    connectedContent = { MainShell(model, state, appearance, ::scanPairing, canScanQr, updates?.let { it::checkManually }) },
+                                    disconnectedContent = { LoginNavigation(model, state, appearance, ::scanPairing, canScanQr) },
+                                )
                             }
                         }
                         if (updates != null) JituoUpdateHost(updates)
@@ -210,6 +211,22 @@ class MainActivity : ComponentActivity() {
                 .addOnFailureListener { store.showScannerError() }
             // Cancellation deliberately leaves the current login/session untouched.
         } catch (_: Exception) { store.showScannerError() }
+    }
+}
+
+@Composable
+internal fun AppSessionHost(
+    connected: Boolean,
+    identity: Long,
+    connectedContent: @Composable () -> Unit,
+    disconnectedContent: @Composable () -> Unit,
+) {
+    // Only key the authenticated shell by identity; keeping LoginNavigation across signIn/retire
+    // preserves entered credentials when a cleartext prompt is cancelled or an attempt fails.
+    if (connected) {
+        key(identity) { connectedContent() }
+    } else {
+        disconnectedContent()
     }
 }
 

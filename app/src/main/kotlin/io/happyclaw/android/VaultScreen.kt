@@ -69,9 +69,13 @@ internal fun VaultScreen(model: AppViewModel, identity: Long, back: () -> Unit) 
     val appState by model.state.collectAsState()
     if (appState.identity != identity) return
     if (appState.vaultConfirmationRequired) {
+        var dismissed by remember(identity) { mutableStateOf(false) }
         val origin = checkNotNull(appState.cleartextOrigin)
-        CleartextWarning(origin, CleartextAction.OpenVault,
-            onDismiss = back, onConfirm = { model.confirmVaultAccess(identity, origin) })
+        if (!dismissed) {
+            CleartextWarning(origin, CleartextAction.OpenVault,
+                onDismiss = { dismissed = true; back() },
+                onConfirm = { model.confirmVaultAccess(identity, origin) })
+        }
         return
     }
     val store = remember(identity) { model.vaultStore() }
