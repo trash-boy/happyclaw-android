@@ -46,6 +46,27 @@ class ApiVaultService(private val api: HappyClawApiClient) : VaultService {
     override suspend fun serverVersion() = api.fetchServerVersion()
 }
 
+/** A replacement is reviewed against the same app and keys that will be submitted. */
+internal class VaultBulkUpdate private constructor(val app: CredentialApp, val values: Map<String, String>) {
+    // The server only returns metadata. Each submitted existing key is an overwrite.
+    val modified = app.entries.count { it.key in values }
+    val added = values.size - modified
+    val deleted = app.entries.size - modified
+    val requiresConfirmation get() = deleted > 0
+
+    companion object {
+        fun parse(app: CredentialApp, text: String): VaultBulkUpdate? {
+            val values = try {
+                CredentialInput.parseBulk(text)
+            } catch (e: IllegalArgumentException) {
+                e.rethrowIfCancellation()
+                return null
+            }
+            return if (values.isEmpty()) null else VaultBulkUpdate(app, values)
+        }
+    }
+}
+
 /** Account-owned memory only. Never included in AppState, disk snapshots or saved instance state. */
 data class VaultState(
     val apps: List<CredentialApp> = emptyList(), val selected: CredentialApp? = null,
@@ -234,10 +255,17 @@ class VaultStore(private val api: VaultService, parent: CoroutineScope, private 
         if (!demo) api.deleteCredentialEntry(app, entry.id)
         refresh(app) { it.filterNot { e -> e.id == entry.id } }
     }
-    fun bulk(text: String) = command {
-        val values = CredentialInput.parseBulk(text); val app = checkNotNull(state.value.selected).id; hideAll()
-        if (!demo) api.bulkCredentials(app, values)
-        refresh(app) { entries -> values.keys.map { key -> entries.find { it.key == key } ?: CredentialEntry(java.util.UUID.randomUUID().toString(), key) } }
+    fun bulk(text: String) = bulk(state.value.selected?.let { VaultBulkUpdate.parse(it, text) })
+
+    internal fun bulk(update: VaultBulkUpdate?, confirmed: Boolean = false) = command {
+        requireNotNull(update)
+        require(update.app == state.value.selected && update.values.isNotEmpty())
+        require(!update.requiresConfirmation || confirmed)
+        val app = update.app.id
+        hideAll()
+        if (!demo) api.bulkCredentials(app, update.values)
+        currentCoroutineContext().ensureActive()
+        refresh(app) { entries -> update.values.keys.map { key -> entries.find { it.key == key } ?: CredentialEntry(java.util.UUID.randomUUID().toString(), key) } }
     }
     fun audit(more: Boolean = false) = command {
         hideAll(); val cursor = if (more) state.value.audit.nextCursor ?: return@command else null

@@ -202,6 +202,93 @@ class VaultStoreTest {
         store.save(entry, "KEY", null, false, "9INVALID"); runCurrent()
         assertNotNull(store.state.value.error); store.close()
     }
+    @Test fun bulkRejectsEmptyCommentOnlyOrMalformedDraftsEvenWhenConfirmed() = runTest {
+        var calls = 0
+        val store = VaultStore(object : VaultService {
+            override suspend fun credentialApp(id: String) = app
+            override suspend fun bulkCredentials(id: String, values: Map<String, String>) { calls++ }
+        }, backgroundScope)
+        store.select(app); runCurrent()
+        for (draft in listOf("", " \n\t", " # nothing\n# here", "KEY", "KEY=x\nKEY=y")) {
+            val update = VaultBulkUpdate.parse(app, draft)
+            assertNull(update)
+            store.bulk(draft); runCurrent()
+            store.bulk(update, confirmed = true); runCurrent()
+            assertEquals(0, calls)
+            assertFalse(store.state.value.busy)
+            assertEquals(app, store.state.value.selected)
+        }
+        // An explicitly supplied empty value still represents a real key.
+        val valid = checkNotNull(VaultBulkUpdate.parse(app, "KEY=\nNEW=123"))
+        assertEquals(listOf(1, 1, 0), listOf(valid.added, valid.modified, valid.deleted))
+        assertFalse(valid.requiresConfirmation)
+        store.bulk(valid); runCurrent()
+        assertEquals(1, calls)
+        assertNull(store.state.value.error)
+        store.close()
+    }
+
+    @Test fun bulkDeletionRequiresConfirmationOfTheCurrentAppAndKeySet() = runTest {
+        var current = app.copy(entries = listOf(entry, CredentialEntry("b", "DROP"), CredentialEntry("c", "OLD")))
+        val submitted = mutableListOf<Map<String, String>>()
+        val store = VaultStore(object : VaultService {
+            override suspend fun credentialApp(id: String) = current
+            override suspend fun bulkCredentials(id: String, values: Map<String, String>) { submitted += values }
+        }, backgroundScope)
+        store.select(current); runCurrent()
+        val text = "KEY='updated#value'\nADD=new"
+        val update = checkNotNull(VaultBulkUpdate.parse(current, text))
+        assertEquals(listOf(1, 1, 2), listOf(update.added, update.modified, update.deleted))
+        assertTrue(update.requiresConfirmation)
+        store.bulk(text); runCurrent()
+        store.bulk(update, confirmed = false); runCurrent()
+        assertTrue(submitted.isEmpty())
+        current = current.copy(entries = current.entries + CredentialEntry("d", "ANOTHER"))
+        store.select(current); runCurrent()
+        store.bulk(update, confirmed = true); runCurrent()
+        assertTrue(submitted.isEmpty())
+        val fresh = checkNotNull(VaultBulkUpdate.parse(current, text))
+        assertEquals(3, fresh.deleted)
+        store.onWindowFocusChanged(false) // The confirmation dialog owns focus.
+        store.bulk(fresh, confirmed = true); runCurrent()
+        assertEquals(mapOf("KEY" to "updated#value", "ADD" to "new"), submitted.single())
+        assertFalse(store.state.value.toString().contains("updated#value"))
+        current = current.copy(id = "other")
+        store.select(current); runCurrent()
+        store.bulk(fresh, confirmed = true); runCurrent()
+        assertEquals(1, submitted.size)
+        store.close()
+    }
+
+    @Test fun bulkIgnoresReentryAndNeverRefreshesAfterCancellation() = runTest {
+        var calls = 0
+        var reads = 0
+        val release = CompletableDeferred<Unit>()
+        val store = VaultStore(object : VaultService {
+            override suspend fun credentialApp(id: String): CredentialApp { reads++; return app }
+            override suspend fun bulkCredentials(id: String, values: Map<String, String>) {
+                calls++
+                if (calls == 1) withContext(NonCancellable) { release.await() } else error("write failed")
+            }
+        }, backgroundScope)
+        store.select(app); runCurrent()
+        val request = store.bulk("KEY=one"); runCurrent()
+        store.bulk("KEY=two"); runCurrent()
+        assertTrue(store.state.value.busy)
+        assertEquals(1, calls)
+        request.cancel(); release.complete(Unit); runCurrent()
+        assertTrue(request.isCancelled)
+        assertEquals(1, reads)
+        assertFalse(store.state.value.busy)
+        assertNull(store.state.value.error)
+        store.bulk("KEY=three"); runCurrent()
+        assertEquals(2, calls)
+        assertEquals(1, reads)
+        assertFalse(store.state.value.busy)
+        assertEquals(R.string.request_failed, store.state.value.error)
+        store.close()
+    }
+
     @Test fun unsupportedVaultHidesAndUnauthorizedClearsSecrets() = runTest {
         var expired = false; var unsupported: ServerCapability? = null
         val api = object : VaultService {

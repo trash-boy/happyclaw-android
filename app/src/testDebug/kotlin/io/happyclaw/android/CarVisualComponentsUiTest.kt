@@ -295,6 +295,150 @@ class CarVisualComponentsUiTest(private val car: Boolean, private val wide: Bool
         dispatch.invoke(view.viewTreeObserver, focused)
     }
 
+    @Test fun vaultExpiryUsesThemeTextAndPrioritizesExpiredOverExpiringSoon() {
+        val view = ComposeView(paparazzi.context).apply { setContent {
+            HappyClawTheme(preferences.copy(textSize = HCTextSizeScale.extraLarge), carMode = car) {
+                Column {
+                    VaultExpiry(expired = false, soon = false, date = null)
+                    VaultExpiry(expired = false, soon = true, date = null)
+                    VaultExpiry(expired = true, soon = true, date = null)
+                }
+            }
+        } }
+        val colors = io.happyclaw.design.HappyClawColorTokens.resolve(preferences.resolvedScheme(wide), wide).colorScheme()
+        var checked = false
+        frames(view) { frame ->
+            if (frame != 4) return@frames
+            val labels = nodes(view).filter { it.config.contains(SemanticsProperties.Text) }
+            assertEquals(2, labels.size)
+            val expected = listOf(R.string.vault_expiring to colors.onSurface, R.string.vault_expired to colors.onErrorContainer)
+            labels.zip(expected).forEach { (node, badge) ->
+                val layouts = mutableListOf<TextLayoutResult>()
+                assertTrue(node.config[SemanticsActions.GetTextLayoutResult].action!!.invoke(layouts))
+                val layout = layouts.single()
+                assertEquals(view.context.getString(badge.first, ""), layout.layoutInput.text.text)
+                assertEquals(badge.second, layout.layoutInput.style.color)
+                // Semantics can report the entire available paragraph width for wrap-content text.
+                // Check the rendered lines against the badge's actual visible bounds.
+                val bounds = node.boundsInRoot
+                assertFalse(layout.multiParagraph.didExceedMaxLines)
+                assertEquals(layout.layoutInput.text.length, layout.getLineEnd(layout.lineCount - 1))
+                for (line in 0 until layout.lineCount) {
+                    assertFalse(layout.isLineEllipsized(line))
+                    assertTrue(layout.getLineLeft(line) >= 0f)
+                    assertTrue(layout.getLineRight(line) <= bounds.width + 1f)
+                    assertTrue(layout.getLineBottom(line) <= bounds.height + 1f)
+                }
+            }
+            checked = true
+        }
+        assertTrue(checked)
+    }
+
+    @Test fun vaultAndPairFieldsUseTheirOwnWindowAndPreserveDraftsAcrossFocusChanges() {
+        val activity = View(paparazzi.context)
+        val dialog = View(paparazzi.context)
+        val view = ComposeView(paparazzi.context).apply { setContent {
+            HappyClawTheme(preferences.copy(textSize = HCTextSizeScale.extraLarge), carMode = car) {
+                CompositionLocalProvider(LocalView provides activity) {
+                    CompositionLocalProvider(LocalView provides dialog) {
+                        Column {
+                            VaultBulkField("KEY=test", false) {}
+                            PairLinkField("pair-test") {}
+                        }
+                    }
+                }
+            }
+        } }
+        var checks = 0
+        frames(view) { frame ->
+            when (frame) {
+                2 -> { dispatchFocus(activity, false); dispatchFocus(dialog, true) }
+                5, 8, 11 -> {
+                    val fields = nodes(view).filter { it.config.contains(SemanticsProperties.EditableText) }
+                    assertEquals(2, fields.size)
+                    fields.forEach { assertEquals(frame == 8, it.config.contains(SemanticsProperties.Password)) }
+                    if (frame != 8) assertEquals(listOf("KEY=test", "pair-test"), fields.map { it.config[SemanticsProperties.EditableText].text })
+                    if (frame == 5) { dispatchFocus(dialog, false); dispatchFocus(activity, true) }
+                    if (frame == 8) dispatchFocus(dialog, true)
+                    checks++
+                }
+            }
+        }
+        assertEquals(3, checks)
+    }
+
+    @Test fun loginPasswordResetsEvenIfFocusReturnsInTheSameFrame() {
+        val activity = View(paparazzi.context)
+        val view = ComposeView(paparazzi.context).apply { setContent {
+            HappyClawTheme(preferences, carMode = car) {
+                CompositionLocalProvider(LocalView provides activity) {
+                    LoginContent(AppState(), {}, {}, { _, _, _ -> }, {}, {}, {})
+                }
+            }
+        } }
+        var checks = 0
+        frames(view) { frame ->
+            if (frame == 2) dispatchFocus(activity, true)
+            if (frame !in listOf(5, 8, 11)) return@frames
+            val all = nodes(view)
+            val field = all.filter { it.config.contains(SemanticsProperties.EditableText) }.last()
+            assertEquals(frame != 8, field.config.contains(SemanticsProperties.Password))
+            if (frame == 5) {
+                assertTrue(field.config[SemanticsActions.SetText].action!!.invoke(AnnotatedString("test-pass")))
+                val icon = all.single { it.config.getOrNull(SemanticsProperties.ContentDescription)?.contains("显示密码") == true }
+                val button = generateSequence(icon) { it.parent }.first { it.config.contains(SemanticsActions.OnClick) }
+                assertTrue(button.config[SemanticsActions.OnClick].action!!.invoke())
+            }
+            if (frame == 8) {
+                assertEquals("test-pass", field.config[SemanticsProperties.EditableText].text)
+                dispatchFocus(activity, false)
+                dispatchFocus(activity, true)
+            }
+            checks++
+        }
+        assertEquals(3, checks)
+    }
+
+    @Test fun vaultLoginMasksCodeOnBlurAndNeverRevealsCookieOrReusesASessionDraft() {
+        val prompt = io.happyclaw.kit.CredentialLoginEvent("prompt", 1, id = "sms_code", label = "验证码", kind = "code")
+        var login by mutableStateOf(VaultLoginState("a", "first", prompts = listOf(prompt)))
+        var active by mutableStateOf(true)
+        val view = ComposeView(paparazzi.context).apply { setContent {
+            HappyClawTheme(preferences.copy(textSize = HCTextSizeScale.extraLarge), carMode = car) {
+                VaultContent(VaultState(login = login), windowFocused = active)
+            }
+        } }
+        var checks = 0
+        frames(view) { frame ->
+            if (frame !in listOf(2, 4, 6, 8, 10, 12, 14)) return@frames
+            val field = nodes(view).single { it.config.contains(SemanticsProperties.EditableText) }.config
+            assertEquals(frame == 6 || frame >= 10, field.contains(SemanticsProperties.Password))
+            when (frame) {
+                2 -> assertTrue(field[SemanticsActions.SetText].action!!.invoke(AnnotatedString("234567")))
+                4 -> { assertEquals("234567", field[SemanticsProperties.EditableText].text); active = false }
+                6 -> active = true
+                8 -> {
+                    assertEquals("234567", field[SemanticsProperties.EditableText].text)
+                    login = login.copy(sessionId = "second", prompts = listOf(prompt.copy(id = "cookie", kind = "password")))
+                }
+                10 -> {
+                    assertEquals("", field[SemanticsProperties.EditableText].text)
+                    assertTrue(field[SemanticsActions.SetText].action!!.invoke(AnnotatedString("key=test")))
+                }
+                12 -> active = false
+            }
+            checks++
+        }
+        assertEquals(7, checks)
+    }
+
+    @Test fun vaultClipUsesTheBackwardCompatibleSensitivityFlag() {
+        val extras = vaultClipExtras()
+        assertTrue(extras.getBoolean("android.content.extra.IS_SENSITIVE"))
+        assertEquals(1, extras.size())
+    }
+
     @Test fun activityAndDialogFocusRetryTheSharedClipboardAndDetachOnDismiss() {
         val owner = object : androidx.lifecycle.LifecycleOwner {
             override val lifecycle = LifecycleRegistry.createUnsafe(this).apply { currentState = Lifecycle.State.RESUMED }

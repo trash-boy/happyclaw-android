@@ -17,6 +17,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.input.*
 import androidx.compose.ui.unit.dp
@@ -43,7 +44,6 @@ internal fun LoginContent(state: AppState, scan: () -> Unit, openAppearance: () 
     var password by remember { mutableStateOf("") }
     var code by remember { mutableStateOf("") }
     var showPastePair by remember { mutableStateOf(false) }
-    var pairLinkDraft by remember { mutableStateOf("") }
     LaunchedEffect(state.connection) { if (state.connection == ConnectionState.connected) password = "" }
     val busy = state.restoring || state.connection == ConnectionState.authenticating
     val usernameFocus = remember { FocusRequester() }
@@ -54,7 +54,8 @@ internal fun LoginContent(state: AppState, scan: () -> Unit, openAppearance: () 
         if (canSignIn) { keyboard?.hide(); signIn(server, username, password) }
     }
     LaunchedEffect(state.serverURL) { if (server.isBlank()) server = state.serverURL }
-    var passwordVisible by remember { mutableStateOf(false) }
+    var passwordVisible by remember(state.mfaChallenge) { mutableStateOf(false) }
+    val focused = sensitiveWindowFocused { passwordVisible = false }
     val carMode = LocalCarMode.current
     val pairingAvailable = state.mfaChallenge == null && (ServerCapability.pairing !in state.workflow.unsupported ||
         runCatching { ServerUrl.normalize(server) }.getOrNull() != state.serverURL)
@@ -73,8 +74,8 @@ internal fun LoginContent(state: AppState, scan: () -> Unit, openAppearance: () 
                 val showPairTitle = split && !canScanQr
                 val height = if (carMode) 52.dp else 44.dp
                 OutlinedButton(
-                    onClick = { pairLinkDraft = ""; showPastePair = true },
-                    modifier = Modifier.fillMaxWidth().then(if (showPairTitle) Modifier.heightIn(min = height) else Modifier.height(height)),
+                    onClick = { showPastePair = true },
+                    modifier = Modifier.testTag("login_pair_open").fillMaxWidth().then(if (showPairTitle) Modifier.heightIn(min = height) else Modifier.height(height)),
                     enabled = !busy,
                 ) {
                     Icon(Icons.Rounded.ContentPaste, null, Modifier.size(18.dp))
@@ -108,10 +109,10 @@ internal fun LoginContent(state: AppState, scan: () -> Unit, openAppearance: () 
                     label = { Text(stringResource(R.string.username)) }, leadingIcon = { Icon(Icons.Rounded.PersonOutline, null) }, shape = RoundedCornerShape(12.dp), singleLine = true,
                     keyboardOptions = KeyboardOptions(autoCorrectEnabled = false, imeAction = ImeAction.Next),
                     keyboardActions = KeyboardActions(onNext = { passwordFocus.requestFocus() }))
-                OutlinedTextField(password, { password = it }, Modifier.fillMaxWidth().focusRequester(passwordFocus), enabled = !busy,
+                OutlinedTextField(password, { password = it }, Modifier.testTag("login_password").fillMaxWidth().focusRequester(passwordFocus), enabled = !busy,
                     label = { Text(stringResource(R.string.password)) }, leadingIcon = { Icon(Icons.Rounded.Lock, null) }, shape = RoundedCornerShape(12.dp), singleLine = true,
-                    trailingIcon = { ActionIcon(if (passwordVisible) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility, stringResource(if (passwordVisible) R.string.hide_password else R.string.show_password)) { passwordVisible = !passwordVisible } },
-                    visualTransformation = if (passwordVisible) VisualTransformation.None else PasswordVisualTransformation(), keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, imeAction = ImeAction.Done),
+                    trailingIcon = { ActionIcon(if (passwordVisible) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility, stringResource(if (passwordVisible) R.string.hide_password else R.string.show_password)) { if (focused) passwordVisible = !passwordVisible } },
+                    visualTransformation = sensitiveTransformation(focused, passwordVisible), keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, imeAction = ImeAction.Done),
                     keyboardActions = KeyboardActions(onDone = { submit() }))
                 Button(onClick = submit, Modifier.fillMaxWidth().height(if (carMode) 54.dp else 48.dp), enabled = canSignIn) { Text(stringResource(R.string.login)) }
             } else {
@@ -125,29 +126,35 @@ internal fun LoginContent(state: AppState, scan: () -> Unit, openAppearance: () 
             }
         },
     )
-    if (showPastePair) {
-        AppAlertDialog(
-            onDismissRequest = { showPastePair = false },
-            title = { Text(stringResource(R.string.paste_pair_link)) },
-            text = {
-                OutlinedTextField(
-                    value = pairLinkDraft,
-                    onValueChange = { pairLinkDraft = it },
-                    modifier = Modifier.fillMaxWidth(),
-                    label = { Text(stringResource(R.string.paste_pair_hint)) },
-                    singleLine = true,
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri, autoCorrectEnabled = false),
-                )
-            },
-            confirmButton = {
-                TextButton(
-                    onClick = { showPastePair = false; pastePairing(pairLinkDraft.trim()) },
-                    enabled = pairLinkDraft.isNotBlank(),
-                ) { Text(stringResource(R.string.paste_pair_confirm)) }
-            },
-            dismissButton = { TextButton(onClick = { showPastePair = false }) { Text(stringResource(R.string.cancel)) } },
-        )
-    }
+    if (showPastePair) PairLinkDialog({ showPastePair = false }, pastePairing)
+}
+
+@Composable
+internal fun PairLinkDialog(dismiss: () -> Unit, pastePairing: (String) -> Unit) {
+    var draft by remember { mutableStateOf("") }
+    AppAlertDialog(
+        secure = true,
+        onDismissRequest = dismiss,
+        title = { VaultClipboardFocus(); Text(stringResource(R.string.paste_pair_link)) },
+        text = { PairLinkField(draft) { draft = it } },
+        confirmButton = {
+            TextButton(onClick = { dismiss(); pastePairing(draft.trim()) }, modifier = Modifier.testTag("pair_link_confirm"),
+                enabled = draft.isNotBlank()) { Text(stringResource(R.string.paste_pair_confirm)) }
+        },
+        dismissButton = {
+            TextButton(onClick = dismiss, modifier = Modifier.testTag("pair_link_cancel")) { Text(stringResource(R.string.cancel)) }
+        },
+    )
+}
+
+@Composable
+internal fun PairLinkField(draft: String, change: (String) -> Unit) {
+    OutlinedTextField(
+        value = draft, onValueChange = change, modifier = Modifier.testTag("pair_link_input").fillMaxWidth(),
+        label = { Text(stringResource(R.string.paste_pair_hint)) }, singleLine = true,
+        visualTransformation = sensitiveTransformation(sensitiveWindowFocused()),
+        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri, autoCorrectEnabled = false),
+    )
 }
 
 @Composable
