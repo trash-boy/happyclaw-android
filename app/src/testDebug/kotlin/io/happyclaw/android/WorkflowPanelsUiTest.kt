@@ -7,6 +7,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.runtime.*
+import androidx.compose.runtime.snapshots.Snapshot
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.ComposeView
 import androidx.compose.ui.platform.ViewRootForTest
@@ -538,6 +539,7 @@ class WorkflowPanelsUiTest {
             override fun dispatchDraw(canvas: Canvas) {
                 super.dispatchDraw(canvas)
                 onFrame(frame++)
+                Snapshot.sendApplyNotifications()
                 invalidate()
             }
         }
