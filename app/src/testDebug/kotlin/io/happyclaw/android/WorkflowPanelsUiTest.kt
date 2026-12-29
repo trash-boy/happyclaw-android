@@ -7,6 +7,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.runtime.*
+import androidx.compose.runtime.snapshots.Snapshot
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.ComposeView
 import androidx.compose.ui.platform.ViewRootForTest
@@ -22,6 +23,11 @@ import io.happyclaw.domain.HappyClawFixtures
 import io.happyclaw.kit.FollowUpMode
 import io.happyclaw.kit.ModelOptionItem
 import io.happyclaw.kit.WorkspaceFileEntry
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.test.advanceTimeBy
+import kotlinx.coroutines.test.runCurrent
+import kotlinx.coroutines.test.runTest
 import org.junit.Assert.*
 import org.junit.Rule
 import org.junit.Test
@@ -41,6 +47,48 @@ class WorkflowPanelsUiTest {
         theme = "android:style/Theme.Material.Light.NoActionBar",
         snapshotHandler = HtmlReportWriter(),
     )
+
+    @Test fun compactDemoNoteShowsUpdatedCountdownAndImmediateSaveDismissesThePanel() {
+        var seconds by mutableIntStateOf(5)
+        var saved by mutableStateOf(false)
+        val view = ComposeView(paparazzi.context).apply {
+            setContent {
+                HappyClawTheme(AppearancePreferences(), carMode = true) {
+                    Box(Modifier.fillMaxWidth().height(260.dp)) {
+                        if (!saved) VoiceNoteConfirmation("到达后整理会议记录", seconds, demo = true,
+                            undo = { fail("Save must not invoke undo") }, save = { saved = true })
+                    }
+                }
+            }
+        }
+        var checks = 0
+        frames(view) { frame ->
+            when (frame) {
+                5 -> {
+                    assertTrue(nodes(view).any { hasText(it, "Demo · 5 秒后保存到演示记忆") })
+                    assertTrue(nodes(view).any { hasText(it, "到达后整理会议记录") && it.boundsInRoot.height > 0f })
+                    seconds = 1
+                    checks++
+                }
+                12 -> {
+                    val all = nodes(view)
+                    assertTrue(all.any { hasText(it, "Demo · 1 秒后保存到演示记忆") })
+                    for (label in listOf("撤销", "立即保存")) {
+                        val button = all.single { it.config.contains(SemanticsActions.OnClick) && containsText(it, label) }
+                        assertTrue(button.boundsInRoot.height >= 64f && button.boundsInRoot.bottom <= 260f)
+                    }
+                    clickText(view, "立即保存")
+                    checks++
+                }
+                18 -> {
+                    assertTrue(saved)
+                    assertFalse(nodes(view).any { hasText(it, "立即保存") || hasText(it, "撤销") })
+                    checks++
+                }
+            }
+        }
+        assertEquals(3, checks)
+    }
 
     @Test fun modelPickerShowsStructuredRowsStarButtonAndEffortChips() {
         val selectedEvents = mutableListOf<Triple<String?, String?, String?>>()
@@ -474,16 +522,35 @@ class WorkflowPanelsUiTest {
         assertTrue(action.action!!.invoke())
     }
 
-    private fun frames(view: ComposeView, end: Long = 800, onFrame: (Int) -> Unit) {
+    @OptIn(ExperimentalCoroutinesApi::class)
+    private fun frames(view: ComposeView, end: Long = 800, onFrame: (Int) -> Unit) = runTest {
+        // Layoutlib can draw another GIF frame while the window recomposer still has
+        // pending work. Drive clicks, scrolling and countdown changes on the same clock.
+        val fps = 30
+        val clock = BroadcastFrameClock()
+        val recomposer = Recomposer(coroutineContext + clock)
+        launch(clock) { recomposer.runRecomposeAndApplyChanges() }
+        runCurrent()
+        view.setParentCompositionContext(recomposer)
         val root = object : android.widget.FrameLayout(paparazzi.context) {
             var frame = 0
             override fun dispatchDraw(canvas: Canvas) {
                 super.dispatchDraw(canvas)
                 onFrame(frame++)
+                advanceTimeBy(frame * 1_000L / fps - testScheduler.currentTime)
+                Snapshot.sendApplyNotifications()
+                runCurrent()
+                clock.sendFrame(frame * 1_000_000_000L / fps)
+                runCurrent()
                 invalidate()
             }
         }
         root.addView(view)
-        paparazzi.gif(root, end = end, fps = 30)
+        try {
+            paparazzi.gif(root, end = end, fps = fps)
+        } finally {
+            view.disposeComposition()
+            recomposer.cancel()
+        }
     }
 }

@@ -75,7 +75,7 @@ internal fun WorkflowContent(tab: io.happyclaw.domain.AppTab, state: AppState, m
         }
         if (empty && tab in state.loadingTabs) LoadingSkeleton()
         when (tab) {
-            io.happyclaw.domain.AppTab.chat -> AdaptiveChat(state, workflows, select)
+            io.happyclaw.domain.AppTab.chat -> AdaptiveChat(state, workflows, model.platforms, select)
             io.happyclaw.domain.AppTab.workspaces -> WorkspacesScreen(state, workflows, select)
             io.happyclaw.domain.AppTab.agents -> if (ServerCapability.agentProfiles in state.workflow.unsupported) Text(stringResource(R.string.server_unsupported)) else AgentsScreen(state)
             io.happyclaw.domain.AppTab.automations -> AutomationsScreen(state, workflows)
@@ -85,11 +85,12 @@ internal fun WorkflowContent(tab: io.happyclaw.domain.AppTab, state: AppState, m
 }
 
 @Composable
-internal fun AdaptiveChat(state: AppState, store: WorkflowStore, select: (String, String) -> Unit) {
+internal fun AdaptiveChat(state: AppState, store: WorkflowStore, platforms: PlatformStore? = null, select: (String, String) -> Unit) {
+    val startNote = if (LocalCarMode.current && platforms != null) rememberVoiceNote(state, store, platforms) else ({})
     // Dialog windows don't focus the sidebar. Keep their composition above both the
     // collapsible pane and the lazy rows that can scroll out when the IME resizes it.
     SessionEditorHost(state, store) { editSession ->
-        AdaptiveChatContent(state, store, select, editSession)
+        AdaptiveChatContent(state, store, select, editSession, startNote)
     }
 }
 
@@ -100,6 +101,7 @@ internal fun AdaptiveChatContent(
     store: WorkflowStore,
     select: (String, String) -> Unit,
     editSession: (String, SessionInfo?) -> Unit,
+    startNote: () -> Unit = {},
 ) {
     var sidebarPutAway by rememberSaveable { mutableStateOf(false) }
     val sidebarContent = rememberSaveableStateHolder()
@@ -128,6 +130,7 @@ internal fun AdaptiveChatContent(
                         if (sidebarState != null) {
                             Row(Modifier.fillMaxWidth().padding(horizontal = 4.dp, vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
                                 Text(stringResource(R.string.chat), Modifier.weight(1f).padding(horizontal = 8.dp), style = MaterialTheme.typography.titleLarge)
+                                if (carMode) VoiceNoteButton(!state.data.selectedWorkspaceJid.isNullOrBlank(), startNote)
                                 ActionIcon(Icons.Rounded.ChevronLeft, stringResource(R.string.sidebar_hide), onClick = sidebarState.toggle)
                             }
                         } else {
@@ -144,8 +147,8 @@ internal fun AdaptiveChatContent(
                 Box(Modifier.weight(1f).fillMaxHeight(), contentAlignment = Alignment.TopCenter) {
                     // Cap reading width on ultra-wide car/tablet screens while keeping compact/medium screens edge-to-edge.
                     Column(Modifier.widthIn(max = 920.dp).fillMaxWidth().fillMaxHeight().padding(horizontal = 16.dp)) {
-                        if (LocalInspectionMode.current) ChatConversation(state, store, select, compactHeight = compactHeight)
-                        else ChatScreen(state, store, select, compactHeight = compactHeight)
+                        if (LocalInspectionMode.current) ChatConversation(state, store, select, compactHeight = compactHeight, startNote = startNote)
+                        else ChatScreen(state, store, select, compactHeight = compactHeight, startNote = startNote)
                     }
                 }
             }
@@ -155,7 +158,8 @@ internal fun AdaptiveChatContent(
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-internal fun ColumnScope.ChatScreen(state: AppState, store: WorkflowStore, select: (String, String) -> Unit, compactHeight: Boolean = false) {
+internal fun ColumnScope.ChatScreen(state: AppState, store: WorkflowStore, select: (String, String) -> Unit,
+    compactHeight: Boolean = false, startNote: () -> Unit = {}) {
     val key = state.composerKey()
     val context = LocalContext.current
     val resolver = context.contentResolver
@@ -177,7 +181,7 @@ internal fun ColumnScope.ChatScreen(state: AppState, store: WorkflowStore, selec
             if (target.first == key && target.second === store && target.third == store.generation) pickError = warning
         }
     }
-    ChatConversation(state, store, select, pickError, compactHeight = compactHeight, clearPickError = { pickError = null }) {
+    ChatConversation(state, store, select, pickError, compactHeight = compactHeight, startNote = startNote, clearPickError = { pickError = null }) {
         if (key == null) return@ChatConversation
         pickError = null
         imageTarget.launchPickerSafely(Triple(key, store, store.generation), onUnavailable = {
@@ -197,6 +201,7 @@ internal fun ColumnScope.ChatConversation(
     pickError: Int? = null,
     compactHeight: Boolean = false,
     clearPickError: () -> Unit = {},
+    startNote: () -> Unit = {},
     attach: () -> Unit = {},
 ) {
     val chat = state.activeChat()
@@ -246,6 +251,10 @@ internal fun ColumnScope.ChatConversation(
                 } else {
                     Text(listOfNotNull(ws?.name, chat.model?.activeOption?.displayName ?: ws?.agentProfileName).joinToString(" · "), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
+            }
+            // Keep the shortcut reachable from an empty chat even with the sidebar collapsed.
+            if (LocalCarMode.current && splitSidebar?.hidden != false && !compactIme) {
+                VoiceNoteButton(!state.data.selectedWorkspaceJid.isNullOrBlank(), startNote)
             }
             if (ServerCapability.contextUsage !in state.workflow.unsupported) chat.context?.let { ContextRing(it) { inspector = true } }
             ActionIcon(Icons.Rounded.Tune, stringResource(R.string.inspector)) { inspector = true }
@@ -302,6 +311,7 @@ internal fun ColumnScope.ChatConversation(
                     }
                 } else if (ServerCapability.modelSelection in state.workflow.unsupported) Text(stringResource(R.string.server_unsupported))
             }
+            if (LocalCarMode.current) VoiceNoteDraftList(state)
         }
     }
     if (models && ServerCapability.modelSelection !in state.workflow.unsupported) ModelPicker(chat, state.data.favoriteModelKeys, state.workflow.busy.any { it.startsWith("model:") }, store, { models = false })

@@ -84,6 +84,14 @@ class JituoViewportSnapshotTest(viewport: Viewport) {
         if (ime == 0) nodes.text("设置").action().visible("settings shortcut", area)
         val attach = nodes.icon("图片").action().visible("attach", area)
         val voice = nodes.text("语音输入").action().visible("voice input", area)
+        val notes = nodes.filter { it.hasText("语音速记") }
+        assertEquals("One shortcut outside the compact IME layout", if (ime == 0) 1 else 0, notes.size)
+        if (ime == 0) {
+            val note = notes.single().action().visible("voice note", area)
+            assertTrue(note.width >= 96f && note.height >= 56f)
+            assertTrue(note.bottom <= timeline.top || note.right <= timeline.left)
+            assertTrue(note.bottom <= voice.top)
+        }
         val stop = nodes.text("停止").action().visible("stop", area)
         assertTrue(attach.right <= voice.left && voice.right <= stop.left)
         if (wide) assertTrue(attach.right <= input.left && input.right <= voice.left)

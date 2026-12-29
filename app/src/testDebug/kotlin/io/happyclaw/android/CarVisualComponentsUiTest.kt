@@ -64,6 +64,45 @@ class CarVisualComponentsUiTest(private val car: Boolean, private val wide: Bool
         textSize = if (wide) HCTextSizeScale.compact else HCTextSizeScale.standard,
     )
 
+    @Test fun quickNoteIsCarOnlyAndAvailableOnceFromSidebarOrEmptyChat() {
+        val initial = designPreviewState().copy(workflow = WorkflowState())
+        var state by mutableStateOf(initial)
+        var starts = 0
+        val view = ComposeView(paparazzi.context).apply { setContent {
+            val scope = rememberCoroutineScope()
+            val store = remember { WorkflowStore({ null }, { scope }, { state }, {}, {}) }
+            HappyClawTheme(preferences, carMode = car) {
+                CompositionLocalProvider(androidx.compose.ui.platform.LocalInspectionMode provides true) {
+                    AdaptiveChatContent(state, store, { _, _ -> }, { _, _ -> }, startNote = { starts++ })
+                }
+            }
+        } }
+        var checks = 0
+        frames(view) { frame ->
+            if (frame != 4 && frame != 10) return@frames
+            val all = nodes(view)
+            fun labels(text: String) = all.filter { node ->
+                node.config.getOrNull(SemanticsProperties.Text)?.any { it.text == text } == true
+            }
+            assertEquals(if (car) 1 else 0, labels("语音速记").size)
+            if (car) {
+                assertEquals(1, labels("语音输入").size)
+                val button = generateSequence(labels("语音速记").single()) { it.parent }
+                    .first { it.config.contains(SemanticsActions.OnClick) }
+                val bounds = button.boundsInRoot
+                assertTrue(bounds.height >= 56f && bounds.width >= 80f)
+                assertTrue(bounds.left >= 0f && bounds.right <= view.width && bounds.bottom <= view.height)
+                if (wide) assertTrue(bounds.right <= 320f)
+                assertEquals(frame == 10, button.config.contains(SemanticsProperties.Disabled))
+                if (frame == 4) button.config[SemanticsActions.OnClick].action!!.invoke()
+            }
+            if (frame == 4) state = initial.copy(data = StateSnapshot())
+            checks++
+        }
+        assertEquals(2, checks)
+        assertEquals(if (car) 1 else 0, starts)
+    }
+
     @Test fun sizeWarningsAreVisibleInChatAndWorkspaceAcrossLayouts() {
         val base = designPreviewState()
         val chat = ChatSessionState(draft = "保留草稿", images = listOf(io.happyclaw.kit.OutgoingImageAttachment(data = "YQ==")))

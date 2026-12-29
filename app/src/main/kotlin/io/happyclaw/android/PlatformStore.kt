@@ -52,8 +52,9 @@ class PlatformStore(
     private val workRevisions = mutableMapOf<String, Int>()
     private val runRevisions = mutableMapOf<String, Int>()
     private var memoryRequest: String? = null
-    private var demoMemories = HappyClawFixtures.memories
-    fun reset() { jobs.values.forEach { it.cancel() }; jobs.clear(); freshness.clear(); workRevisions.clear(); runRevisions.clear(); memoryRequest = null; demoMemories = HappyClawFixtures.memories }
+    private val demoByWorkspace = mutableMapOf<String, List<WorkspaceMemoryItem>>()
+    private fun demoMemories(ws: String) = demoByWorkspace[ws] ?: HappyClawFixtures.memories
+    fun reset() { jobs.values.forEach { it.cancel() }; jobs.clear(); freshness.clear(); workRevisions.clear(); runRevisions.clear(); memoryRequest = null; demoByWorkspace.clear() }
     private fun edit(block: (PlatformState) -> PlatformState) = update { it.copy(platform = block(it.platform)) }
     private fun command(key: String, block: suspend () -> Unit): Job? {
         if (jobs[key]?.isActive == true) return jobs[key]
@@ -139,31 +140,91 @@ class PlatformStore(
         }
         edit { if (it.memoryWorkspace != ws) it.copy(memories = emptyList(), memoryWorkspace = ws, readyMemories = emptySet(), versions = emptyMap(), loaded = it.loaded - ServerCapability.memory) else it }
         return command("memory") {
-            val values = if (state().isDemo) demoMemories.filter { query.isNullOrBlank() || it.title.contains(query, true) || it.content.contains(query, true) } else fetch { it.memories(ws, query) }
+            val values = if (state().isDemo) demoMemories(ws).filter { query.isNullOrBlank() || it.title.contains(query, true) || it.content.contains(query, true) } else fetch { it.memories(ws, query) }
             if (state().data.selectedWorkspaceJid == ws) { edit { it.copy(memories = values, memoryWorkspace = ws, loaded = it.loaded + ServerCapability.memory) }; freshness.keys.removeAll { it.startsWith("memory:") }; freshness[key] = clock() }
         }
     }
     fun memoryDetails(item: WorkspaceMemoryItem, ws: String) = command("memoryDetail:${item.id}") {
-        val value = if (state().isDemo) demoMemories.first { it.id == item.id } else fetch { it.memory(ws, item.id) }
+        val value = if (state().isDemo) demoMemories(ws).first { it.id == item.id } else fetch { it.memory(ws, item.id) }
         if (state().data.selectedWorkspaceJid == ws) edit { it.copy(memories = if (it.memories.any { old -> old.id == item.id }) it.memories.map { old -> if (old.id == item.id) value else old } else it.memories + value, readyMemories = it.readyMemories + item.id) }
     }
     fun versions(item: WorkspaceMemoryItem, ws: String, cursor: String? = null) = command("versions:${item.id}") {
-        val page = if (state().isDemo) HappyClawFixtures.memoryVersionPage(demoMemories.firstOrNull { it.id == item.id } ?: item) else fetch { it.versions(ws, item.id, cursor) }
+        val page = if (state().isDemo) HappyClawFixtures.memoryVersionPage(demoMemories(ws).firstOrNull { it.id == item.id } ?: item) else fetch { it.versions(ws, item.id, cursor) }
         if (state().data.selectedWorkspaceJid == ws) edit { current -> current.copy(versions = current.versions + (item.id to page.copy(versions = ((if (cursor == null) emptyList() else current.versions[item.id]?.versions.orEmpty()) + page.versions).distinctBy { it.revision }))) }
     }
     fun saveMemory(ws: String, item: WorkspaceMemoryItem?, kind: MemoryKind, title: String, content: String) = command("memoryAction") {
         require(title.isNotBlank() && content.isNotBlank())
         val value = if (state().isDemo) (item ?: WorkspaceMemoryItem(UUID.randomUUID().toString(), kind, title.trim(), content.trim(), revision = 0)).copy(title = title.trim(), content = content.trim(), revision = (item?.revision ?: 0) + 1)
         else fetch { if (item == null) it.createMemory(ws, kind, title.trim(), content.trim()) else it.saveMemory(ws, item, title.trim(), content.trim()) }
+        mergeMemory(ws, value)
+    }
+
+    // Each confirmed note owns a create request. Never coalesce with an editor save, retry an
+    // ambiguous POST, or let the dialog's disposal cancel an already confirmed operation.
+    internal fun saveVoiceNote(ws: String, identity: Long, transcript: String, saveDraft: suspend (String) -> Unit): Job? {
+        val content = transcript.trim()
+        if (content.isEmpty() || ws.isBlank() || state().identity != identity || state().data.selectedWorkspaceJid != ws) return null
+        val firstLine = content.lineSequence().first()
+        val title = firstLine.take(48).dropLastWhile { it.isHighSurrogate() }
+        val demo = state().isDemo
+        return scope().launch(start = CoroutineStart.UNDISPATCHED) {
+            ensureActive()
+            val created = try {
+                when {
+                    demo -> WorkspaceMemoryItem(UUID.randomUUID().toString(), MemoryKind.fact, title, content)
+                    state().offline || ServerCapability.memory in state().workflow.unsupported ||
+                        ServerCapability.memoryActions in state().workflow.unsupported -> null
+                    else -> fetch { it.createMemory(ws, MemoryKind.fact, title, content) }.takeIf { item ->
+                        // A conflicting create response must not replace an existing memory in the cache.
+                        val cached = state().platform
+                        item.id.isNotBlank() && item.content.trim() == content &&
+                            (cached.memoryWorkspace != ws || cached.memories.none { it.id == item.id && it != item })
+                    }
+                }
+            } catch (e: HappyClawApiError.Unauthorized) {
+                ensureActive()
+                if (state().identity == identity) unauthorized()
+                return@launch
+            } catch (e: HappyClawApiError.UnsupportedEndpoint) {
+                ensureActive()
+                if (state().identity != identity) return@launch
+                update { it.copy(workflow = it.workflow.copy(unsupported = it.workflow.unsupported + e.capability)) }
+                null
+            } catch (e: Exception) {
+                e.rethrowIfCancellation()
+                null
+            }
+            ensureActive()
+            if (state().identity != identity) return@launch
+            val message = if (created != null) {
+                mergeMemory(ws, created)
+                if (demo) R.string.car_note_demo_saved else R.string.car_note_saved
+            } else try {
+                saveDraft(content)
+                R.string.car_note_local
+            } catch (e: Exception) {
+                e.rethrowIfCancellation()
+                R.string.car_note_failed
+            }
+            ensureActive()
+            update { if (it.identity == identity) it.copy(banner = AppMessage(message)) else it }
+        }
+    }
+
+    private fun mergeMemory(ws: String, value: WorkspaceMemoryItem) {
         if (memoryRequest?.startsWith("memory:$ws:") == true) { jobs["memory"]?.cancel(); edit { it.copy(busy = it.busy - "memory") } }
-        demoMemories = listOf(value) + demoMemories.filterNot { it.id == value.id }
-        if (state().data.selectedWorkspaceJid == ws) edit { it.copy(memories = listOf(value) + it.memories.filterNot { m -> m.id == value.id }) }
+        if (state().isDemo) demoByWorkspace[ws] = listOf(value) + demoMemories(ws).filterNot { it.id == value.id }
+        if (state().data.selectedWorkspaceJid == ws) edit {
+            val current = if (it.memoryWorkspace == ws) it else it.copy(memoryWorkspace = ws, memories = emptyList(),
+                readyMemories = emptySet(), versions = emptyMap(), loaded = it.loaded - ServerCapability.memory)
+            current.copy(memories = listOf(value) + current.memories.filterNot { m -> m.id == value.id })
+        }
         freshness.keys.removeAll { it.startsWith("memory:$ws:") }
     }
     fun forget(item: WorkspaceMemoryItem, ws: String) = command("memoryAction") {
         if (!state().isDemo) fetch { it.forgetMemory(ws, item) }
         if (memoryRequest?.startsWith("memory:$ws:") == true) { jobs["memory"]?.cancel(); edit { it.copy(busy = it.busy - "memory") } }
-        demoMemories = demoMemories.filterNot { it.id == item.id }
+        if (state().isDemo) demoByWorkspace[ws] = demoMemories(ws).filterNot { it.id == item.id }
         if (state().data.selectedWorkspaceJid == ws) edit { it.copy(memories = it.memories.filterNot { m -> m.id == item.id }) }
         freshness.keys.removeAll { it.startsWith("memory:$ws:") }
     }

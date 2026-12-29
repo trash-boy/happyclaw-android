@@ -28,6 +28,7 @@ import com.android.resources.ScreenOrientation
 import io.happyclaw.design.HappyClawTheme
 import io.happyclaw.domain.AppearancePreferences
 import io.happyclaw.domain.HappyClawAppearanceMode
+import io.happyclaw.kit.Pcm16WavCodec
 import java.io.File
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.cancel
@@ -66,6 +67,82 @@ class CarDictationViewportTest(private val viewportWidth: Int, private val dark:
             windowFocused = value
             ViewTreeObserver::class.java.getDeclaredMethod("dispatchOnWindowFocusChange", Boolean::class.javaPrimitiveType)
                 .apply { isAccessible = true }.invoke(viewTreeObserver, value)
+        }
+    }
+
+    @Test fun noteFinishAndUndoRemainVisibleWithALongTranscript() {
+        val scope = TestScope()
+        val service = CarDictationTest.DictationFakeService().apply {
+            transcribeResponse = io.happyclaw.kit.AudioTranscribeResponse(text = "明天整理会议记录。".repeat(100))
+        }
+        val appState = AppState(data = StateSnapshot(selectedWorkspaceJid = "ws"))
+        val store = WorkflowStore({ service }, { scope }, { appState }, {}, {})
+        val file = File.createTempFile(CAR_DICTATION_TEMP_PREFIX, CAR_DICTATION_TEMP_SUFFIX).apply {
+            writeBytes(Pcm16WavCodec.encodeWav(ByteArray(3_200) { 1 }))
+        }
+        val controller = CarDictationSessionController(store, CarDictationTest.FakeCarAudioRecorder(file), scope,
+            { appState.composerKey() }, { "zh" }, { fail() }, { fail() }, { fail(it) },
+            ioDispatcher = kotlinx.coroutines.test.StandardTestDispatcher(scope.testScheduler), saveNote = { fail() })
+        val mode = if (dark) HappyClawAppearanceMode.dark else HappyClawAppearanceMode.light
+        val dialog = WindowView(paparazzi.context, true)
+        controller.requestRecording(requireNotNull(appState.composerKey()), store.generation)
+        val view = ComposeView(paparazzi.context).apply { setContent {
+            HappyClawTheme(AppearancePreferences(appearanceMode = mode), carMode = true) {
+                val state by controller.uiState.collectAsState()
+                CarDictationDialog(state, controller) { _, content ->
+                    Box(Modifier.fillMaxSize().padding(24.dp), contentAlignment = Alignment.Center) {
+                        CompositionLocalProvider(LocalView provides dialog) { content() }
+                    }
+                }
+            }
+        } }
+        var checks = 0
+        val root = object : FrameLayout(paparazzi.context) {
+            private var frame = 0
+            override fun dispatchDraw(canvas: Canvas) {
+                super.dispatchDraw(canvas)
+                invalidate()
+                val all = descendants((view.getChildAt(0) as ViewRootForTest).semanticsOwner.unmergedRootSemanticsNode)
+                fun label(value: String) = all.single { node ->
+                    node.config.getOrNull(SemanticsProperties.Text)?.any { it.text == value } == true
+                }
+                fun action(value: String) = generateSequence(label(value)) { it.parent }.first { it.config.contains(SemanticsActions.OnClick) }
+                when (frame++) {
+                    4 -> {
+                        action("完成速记").config[SemanticsActions.OnClick].action!!.invoke()
+                        scope.advanceTimeBy(1)
+                        checks++
+                    }
+                    10 -> {
+                        assertFalse(file.exists())
+                        label("5 秒后保存到工作区记忆")
+                        assertTrue(label(service.transcribeResponse.text).boundsInRoot.height > 0f)
+                        val undo = action("撤销").boundsInRoot
+                        val save = action("立即保存").boundsInRoot
+                        assertTrue(undo.height >= 80f && undo.width > save.width)
+                        assertTrue(undo.left >= 0 && undo.right <= save.left && save.right <= width)
+                        assertTrue(undo.bottom <= height && save.bottom <= height)
+                        scope.advanceTimeBy(4_999)
+                        checks++
+                    }
+                    16 -> {
+                        label("1 秒后保存到工作区记忆")
+                        action("撤销").config[SemanticsActions.OnClick].action!!.invoke()
+                        scope.advanceUntilIdle()
+                        assertEquals(CarDictationUiState(), controller.uiState.value)
+                        checks++
+                    }
+                }
+            }
+        }
+        root.addView(view)
+        try {
+            paparazzi.gif(root, end = 800, fps = 30)
+            assertEquals(3, checks)
+        } finally {
+            controller.cancel()
+            scope.cancel()
+            file.delete()
         }
     }
 
