@@ -157,7 +157,9 @@ internal fun CarRestContent(
             val clockSize = with(density) { minOf(maxWidth * 0.28f, maxHeight * 0.27f).toSp() }
             val statusSize = with(density) { minOf(maxWidth / 8, MaterialTheme.typography.displayMedium.fontSize.toDp()).toSp() }
             val label = if (wide) MaterialTheme.typography.titleLarge else MaterialTheme.typography.titleMedium
-            val gap = Arrangement.spacedBy(12.dp)
+            // Four rows with wrapped labels need the extra space when split-screen bars are visible.
+            val compact = !wide && maxHeight < 640.dp
+            val gap = Arrangement.spacedBy(if (compact) 8.dp else 12.dp)
             Column(Modifier.widthIn(max = 1040.dp).fillMaxWidth().verticalScroll(rememberScrollState()),
                 horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = gap) {
                 Text(clock, Modifier.testTag("rest.clock"), color = colors.textMuted,
@@ -169,7 +171,7 @@ internal fun CarRestContent(
                     Text(stringResource(R.string.rest_mute), style = label, color = colors.textSecondary)
                 }
                 error?.let { Text(stringResource(it), color = colors.warning, style = label, textAlign = TextAlign.Center) }
-                Spacer(Modifier.height(4.dp))
+                if (!compact) Spacer(Modifier.height(4.dp))
                 @Composable fun RowScope.pill(id: String, text: Int, click: () -> Unit) {
                     // Accessibility and keyboard clicks bypass the pointer handler above.
                     Button(if (waking) mute else click,
