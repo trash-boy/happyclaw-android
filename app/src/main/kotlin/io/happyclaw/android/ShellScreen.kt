@@ -46,7 +46,7 @@ private fun NavDestination.isPlatform() = hierarchy.any { it.route == AppTab.pla
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-internal fun MainShell(model: AppViewModel, state: AppState, appearance: AppearancePreferences, scan: () -> Unit, canScanQr: Boolean = true) {
+internal fun MainShell(model: AppViewModel, state: AppState, appearance: AppearancePreferences, scan: () -> Unit, canScanQr: Boolean = true, checkUpdates: (() -> Unit)? = null) {
     val nav = rememberNavController()
     val entry by nav.currentBackStackEntryAsState()
     val initialTab = remember { state.selectedTab }
@@ -119,7 +119,10 @@ internal fun MainShell(model: AppViewModel, state: AppState, appearance: Appeara
                                     }
                                 }
                                 composable("appearance") { AppearanceScreen(appearance, model::updateAppearance, { nav.popBackStack() }) }
-                                composable("settings") { LaunchedEffect(Unit) { model.platforms.version() }; AccountScreen(state, model::signOut, scan, { nav.popBackStack() }, canScanQr, model::incomingURL) }
+                                composable("settings") {
+                                    LaunchedEffect(Unit) { model.platforms.version() }
+                                    AccountScreen(state, model::signOut, scan, { nav.popBackStack() }, canScanQr, model::incomingURL, checkUpdates)
+                                }
                             }
                         }
                     }

@@ -87,6 +87,7 @@ class MainActivity : ComponentActivity() {
         val reduceMotion = runCatching {
             Settings.Global.getFloat(contentResolver, Settings.Global.ANIMATOR_DURATION_SCALE, 1f) == 0f
         }.getOrDefault(false)
+        val updates = if (BuildConfig.JITUO) (application as HappyClawApplication).container.updates else null
         setContent {
             // Clipboard access may return after the user has navigated away from the vault.
             VaultClipboardFocus()
@@ -157,11 +158,12 @@ class MainActivity : ComponentActivity() {
                             Box(Modifier.weight(1f)) {
                                 val connected = state.connection == ConnectionState.connected
                                 key(state.identity, connected) {
-                                    if (connected) MainShell(model, state, appearance, ::scanPairing, canScanQr)
+                                    if (connected) MainShell(model, state, appearance, ::scanPairing, canScanQr, updates?.let { it::checkManually })
                                     else LoginNavigation(model, state, appearance, ::scanPairing, canScanQr)
                                 }
                             }
                         }
+                        if (updates != null) JituoUpdateHost(updates)
                         state.pendingPairing?.let { link ->
                             AppAlertDialog(onDismissRequest = model::dismissPairing,
                                 title = { Text(androidx.compose.ui.res.stringResource(R.string.pair_title)) },

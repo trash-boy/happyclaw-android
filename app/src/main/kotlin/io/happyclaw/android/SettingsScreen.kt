@@ -365,7 +365,7 @@ private fun SettingSwitch(title: String, selected: Boolean, change: (Boolean) ->
 }
 
 @Composable
-internal fun AccountScreen(state: AppState, logout: () -> Unit, scan: () -> Unit, back: () -> Unit, canScanQr: Boolean = true, pastePairing: (String) -> Unit = {}) {
+internal fun AccountScreen(state: AppState, logout: () -> Unit, scan: () -> Unit, back: () -> Unit, canScanQr: Boolean = true, pastePairing: (String) -> Unit = {}, checkUpdates: (() -> Unit)? = null) {
     var confirmLogout by remember { mutableStateOf(false) }
     var showPastePair by remember { mutableStateOf(false) }
     var pairLinkDraft by remember { mutableStateOf("") }
@@ -380,6 +380,7 @@ internal fun AccountScreen(state: AppState, logout: () -> Unit, scan: () -> Unit
         openPaste = { pairLinkDraft = ""; showPastePair = true },
         requestLogout = { confirmLogout = true },
         carPreferBuiltIn = preferBuiltIn,
+        checkUpdates = checkUpdates,
         onPreferBuiltInChange = { enabled ->
             preferBuiltIn = enabled
             CarDictationPreferences.setPreferBuiltInRecording(context, enabled)
@@ -408,6 +409,7 @@ internal fun AccountContent(
     requestLogout: () -> Unit,
     carPreferBuiltIn: Boolean?,
     onPreferBuiltInChange: (Boolean) -> Unit,
+    checkUpdates: (() -> Unit)? = null,
 ) {
     val tokens = LocalHappyClawTokens.current
     Box(Modifier.fillMaxSize().padding(horizontal = 16.dp), contentAlignment = Alignment.TopCenter) {
@@ -441,6 +443,11 @@ internal fun AccountContent(
                 }
                 state.platform.serverVersion?.display?.takeIf { it.isNotBlank() }?.let { AccountRow(R.string.server_version, it) }
                 AccountRow(R.string.version, BuildConfig.VERSION_NAME)
+                if (checkUpdates != null) {
+                    OutlinedButton(onClick = checkUpdates, modifier = Modifier.fillMaxWidth().heightIn(min = 60.dp)) {
+                        Text(stringResource(R.string.car_update_check), style = MaterialTheme.typography.titleMedium)
+                    }
+                }
             }
             AccountSection(R.string.account_actions, Icons.Rounded.Link) {
                 if (scan != null) {
