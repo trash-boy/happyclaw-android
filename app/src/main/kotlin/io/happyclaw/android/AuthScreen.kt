@@ -38,7 +38,6 @@ internal enum class CleartextAction(val message: Int, val confirm: Int, val tag:
 @Composable
 internal fun CleartextWarning(origin: String, action: CleartextAction, onDismiss: () -> Unit, onConfirm: () -> Unit) {
     AppAlertDialog(
-        secure = true,
         onDismissRequest = onDismiss,
         title = { Text(stringResource(R.string.cleartext_title), color = MaterialTheme.colorScheme.error) },
         text = { Text(stringResource(action.message, origin), Modifier.verticalScroll(rememberScrollState())) },
@@ -80,7 +79,7 @@ internal fun LoginContent(state: AppState, scan: () -> Unit, openAppearance: () 
     val submit = {
         if (canSignIn) { keyboard?.hide(); signIn(server, username, password) }
     }
-    LaunchedEffect(state.serverURL) { if (server.isBlank()) server = state.serverURL }
+    LaunchedEffect(state.serverURL) { if (state.serverURL.isNotBlank()) server = state.serverURL }
     var passwordVisible by remember { mutableStateOf(false) }
     val carMode = LocalCarMode.current
     val pairingAvailable = state.mfaChallenge == null && (ServerCapability.pairing !in state.workflow.unsupported ||
