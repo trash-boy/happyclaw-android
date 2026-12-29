@@ -29,6 +29,9 @@ import io.happyclaw.kit.ServerUrl
 @Composable
 internal fun AppMessage.text(): String = if (detail == null) stringResource(resource) else stringResource(resource, detail)
 
+private fun canonicalServer(raw: String): String? =
+    ServerUrl.connectionOrNull(raw)?.toString()?.trimEnd('/')
+
 internal enum class CleartextAction(val message: Int, val confirm: Int, val tag: String) {
     Connect(R.string.cleartext_connection, R.string.cleartext_trust, "cleartext_connection"),
     OpenVault(R.string.cleartext_vault, R.string.cleartext_open_vault, "cleartext_vault"),
@@ -80,11 +83,17 @@ internal fun LoginContent(state: AppState, scan: () -> Unit, openAppearance: () 
     val submit = {
         if (canSignIn) { keyboard?.hide(); signIn(server, username, password) }
     }
-    LaunchedEffect(state.serverURL) { if (state.serverURL.isNotBlank()) server = state.serverURL }
+    LaunchedEffect(state.serverURL) {
+        val incoming = state.serverURL
+        if (incoming.isBlank()) return@LaunchedEffect
+        val target = canonicalServer(incoming)
+        if (target == null || canonicalServer(server) != target) password = ""
+        server = incoming
+    }
     var passwordVisible by remember { mutableStateOf(false) }
     val carMode = LocalCarMode.current
     val pairingAvailable = state.mfaChallenge == null && (ServerCapability.pairing !in state.workflow.unsupported ||
-        ServerUrl.connectionOrNull(server)?.toString()?.trimEnd('/') != state.serverURL)
+        canonicalServer(server) != (state.failedPairingServer ?: state.serverURL))
     LoginLayout(
         openAppearance = openAppearance,
         enterDemo = enterDemo,

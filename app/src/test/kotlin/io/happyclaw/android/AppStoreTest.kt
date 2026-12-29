@@ -401,6 +401,37 @@ class AppStoreTest {
         assertEquals(1, service.vaultReads)
     }
 
+    @Test fun unsuccessfulSignedOutPairingPreservesOriginalServerUrlUntilSuccess() = runTest {
+        val store = store()
+        service.loginError = HappyClawApiError.Unauthorized()
+        store.signIn("https://a.example", "alice", "wrong"); advanceUntilIdle()
+        assertEquals("https://a.example", store.state.value.serverURL)
+
+        service.pairError = HappyClawApiError.Unauthorized()
+        store.handleIncomingURL("https://b.example/pair?code=0123456789abcdef")
+        store.confirmPairing(); advanceUntilIdle()
+        assertEquals(ConnectionState.signedOut, store.state.value.connection)
+        assertEquals(AppMessage(R.string.auth_rejected), store.state.value.authError)
+        assertEquals("https://a.example", store.state.value.serverURL)
+
+        store.handleIncomingURL("http://c.local:3000/pair?code=0123456789abcdef")
+        store.confirmPairing(); runCurrent()
+        val prompt = checkNotNull(store.state.value.cleartextPrompt)
+        assertEquals("http://c.local:3000", prompt.origin)
+        assertEquals("https://a.example", store.state.value.serverURL)
+        store.answerCleartext(prompt, false); advanceUntilIdle()
+        assertEquals(ConnectionState.signedOut, store.state.value.connection)
+        assertEquals("https://a.example", store.state.value.serverURL)
+        assertNull(store.state.value.cleartextOrigin)
+
+        service.pairError = null
+        store.handleIncomingURL("https://b.example/pair?code=0123456789abcdef")
+        store.confirmPairing(); advanceUntilIdle()
+        assertEquals(ConnectionState.connected, store.state.value.connection)
+        assertEquals("https://b.example", store.state.value.serverURL)
+        assertEquals("https://b.example", credentials.value?.serverURL)
+    }
+
     @Test fun cancelledTrustReadNeverConnectsOrLeavesAnAuthenticationInProgress() = runTest {
         val store = store(trust = object : CleartextTrust {
             override suspend fun contains(origin: String): Boolean = throw IOException("wrapped", CancellationException())

@@ -23,6 +23,7 @@ data class AppState(
     val currentUser: UserPublic? = null,
     val mfaChallenge: String? = null,
     val pendingPairing: HCPairingLink? = null,
+    val failedPairingServer: String? = null,
     val cleartextPrompt: CleartextPrompt? = null,
     val cleartextOrigin: String? = null,
     val vaultConfirmed: Boolean = false,
@@ -104,13 +105,13 @@ class AppStore(
         if (state.value.cleartextPrompt === prompt) prompt.answer.complete(allow)
     }
 
-    private suspend fun approvedServer(raw: String): String? {
+    private suspend fun approvedServer(raw: String, pairing: Boolean = false): String? {
         val url = ServerUrl.connection(raw)
         val origin = ServerUrl.cleartextOrigin(url)
         val server = url.toString().trimEnd('/')
-        // Keep the sanitized address editable after declining. A pairing switch must leave
-        // the existing session and its sensitive-operation policy intact until handoff.
-        if (state.value.connection != ConnectionState.connected) {
+        // Keep the sanitized address editable after declining a login/restore. Pairing must leave
+        // the existing session or login form target intact until handoff succeeds.
+        if (!pairing) {
             mutableState.update { it.copy(serverURL = server) }
         }
         if (origin != null && !cleartextTrust.contains(origin)) {
@@ -118,7 +119,7 @@ class AppStore(
             cleartextTrust.remember(origin)
         }
         currentCoroutineContext().ensureActive()
-        if (state.value.connection != ConnectionState.connected) {
+        if (!pairing) {
             mutableState.update { it.copy(cleartextOrigin = origin) }
         }
         return server
@@ -329,23 +330,31 @@ class AppStore(
     fun signIn(serverURL: String, username: String, password: String): Job =
         authenticateAt(serverURL) { it.login(username.trim(), password) }
 
-    private fun authenticateAt(serverURL: String, request: suspend (AppService) -> LoginOutcome): Job {
+    private fun authenticateAt(
+        serverURL: String,
+        pairing: Boolean = false,
+        request: suspend (AppService) -> LoginOutcome,
+    ): Job {
         retire()?.close()
         val loginIdentity = state.value.identity
         return sessionScope.launch {
             try {
                 mutableState.update { it.copy(connection = ConnectionState.authenticating) }
-                val server = approvedServer(serverURL) ?: return@launch
+                val server = approvedServer(serverURL, pairing) ?: return@launch
                 val client = serviceFactory(server, null)
                 service = client
                 val outcome = request(client)
                 ensureActive()
                 when (outcome) {
                     is LoginOutcome.MfaRequired -> mutableState.update { it.copy(mfaChallenge = outcome.challenge) }
-                    is LoginOutcome.Authenticated -> authenticated(outcome)
+                    is LoginOutcome.Authenticated -> authenticated(outcome, server)
                 }
             } catch (e: CancellationException) { throw e }
-            catch (e: Exception) { e.rethrowIfCancellation(); ensureActive(); authFailed(e) }
+            catch (e: Exception) {
+                e.rethrowIfCancellation()
+                ensureActive()
+                authFailed(e, serverURL.takeIf { pairing })
+            }
             finally { finishAuthentication(loginIdentity) }
         }
     }
@@ -384,7 +393,7 @@ class AppStore(
         // A second deep link can arrive between displaying the dialog and dispatching a tap.
         val link = state.value.pendingPairing?.takeIf { it === displayed } ?: return null
         if (state.value.connection == ConnectionState.connected) return switchByPairing(link)
-        return authenticateAt(link.serverURL) { it.pair(link.code) }
+        return authenticateAt(link.serverURL, pairing = true) { it.pair(link.code) }
     }
 
     private fun switchByPairing(link: HCPairingLink): Job {
@@ -400,7 +409,7 @@ class AppStore(
         return scope.launch(start = CoroutineStart.LAZY) {
             var candidate: AppService? = null
             try {
-                val server = approvedServer(link.serverURL) ?: return@launch
+                val server = approvedServer(link.serverURL, pairing = true) ?: return@launch
                 candidate = serviceFactory(server, null)
                 val outcome = candidate.pair(link.code)
                 val saved = ServerCredentials(server, outcome.user.username, outcome.sessionToken)
@@ -445,9 +454,9 @@ class AppStore(
         }
     }
 
-    private suspend fun authenticated(outcome: LoginOutcome.Authenticated) {
+    private suspend fun authenticated(outcome: LoginOutcome.Authenticated, serverURL: String = state.value.serverURL) {
         currentCoroutineContext().ensureActive()
-        val saved = ServerCredentials(state.value.serverURL, outcome.user.username, outcome.sessionToken)
+        val saved = ServerCredentials(serverURL, outcome.user.username, outcome.sessionToken)
         persistence.withLock { credentials.save(saved) }
         currentCoroutineContext().ensureActive()
         connect(saved, outcome.user)
@@ -644,8 +653,9 @@ class AppStore(
 
     fun showScannerError() { mutableState.update { it.copy(banner = AppMessage(R.string.scanner_failed)) } }
     fun dismissBanner() { mutableState.update { it.copy(banner = null) } }
-    private fun authFailed(e: Exception) {
+    private fun authFailed(e: Exception, pairingServer: String? = null) {
         mutableState.update { current -> current.copy(connection = ConnectionState.signedOut, authError = errorMessage(e),
+            failedPairingServer = pairingServer,
             workflow = if (e is HappyClawApiError.UnsupportedEndpoint) current.workflow.copy(unsupported = current.workflow.unsupported + e.capability) else current.workflow) }
     }
     private fun errorMessage(e: Exception) = when (e) {

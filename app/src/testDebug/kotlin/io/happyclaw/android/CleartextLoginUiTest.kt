@@ -20,6 +20,10 @@ import com.android.resources.Density
 import com.android.resources.ScreenOrientation
 import io.happyclaw.design.HappyClawTheme
 import io.happyclaw.domain.AppearancePreferences
+import io.happyclaw.kit.*
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import org.junit.Assert.*
 import org.junit.Rule
 import org.junit.Test
@@ -166,6 +170,186 @@ class CleartextLoginUiTest {
                     assertEquals("https://a.example", fields[0].config[SemanticsProperties.EditableText].text)
                     assertEquals("", fields[1].config[SemanticsProperties.EditableText].text)
                     assertTrue(button("连接并登录").config.contains(SemanticsProperties.Disabled))
+                },
+            ),
+        )
+    }
+
+    @Test fun failedAndCancelledCrossServerPairingPreservesLoginFormForOriginalServer() {
+        val loginCalls = mutableListOf<Triple<String, String, String>>()
+        val pairCalls = mutableListOf<Pair<String, String>>()
+        val store = AppStore(
+            credentials = MemoryCredentials(),
+            appearanceRepository = MemoryAppearance(),
+            serviceFactory = { server, _ ->
+                object : AppService {
+                    override suspend fun login(username: String, password: String): LoginOutcome {
+                        loginCalls += Triple(server, username, password)
+                        return LoginOutcome.Authenticated(UserPublic("u1", username), "token")
+                    }
+                    override suspend fun verifyTwoFactor(challenge: String, code: String) =
+                        LoginOutcome.Authenticated(UserPublic("u1", "alice"), "token")
+                    override suspend fun pair(code: String): LoginOutcome.Authenticated {
+                        pairCalls += server to code
+                        if (server == "https://legacy.example") throw HappyClawApiError.UnsupportedEndpoint(ServerCapability.pairing)
+                        throw HappyClawApiError.Unauthorized()
+                    }
+                    override suspend fun me() = UserPublic("u1", "alice")
+                    override suspend fun logout() {}
+                    override suspend fun workspaces() = HappyClawApiClient.WorkspacesWithSessions(emptyList(), emptyMap())
+                    override suspend fun agents() = emptyList<AgentProfile>()
+                    override suspend fun automations() = emptyList<AutomationItem>()
+                    override fun close() {}
+                }
+            },
+            snapshots = MemorySnapshots(),
+            scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined),
+            autoRestore = false,
+        )
+        try {
+            render(
+                content = {
+                    val current by store.state.collectAsState()
+                    AppSessionHost(
+                        connected = current.connection == ConnectionState.connected,
+                        identity = current.identity,
+                        connectedContent = { Text("connected:${current.serverURL}") },
+                        disconnectedContent = {
+                            LoginContent(
+                                state = current,
+                                scan = {},
+                                openAppearance = {},
+                                signIn = { server, user, pass -> store.signIn(server, user, pass) },
+                                verify = {},
+                                cancelTwoFactor = {},
+                                enterDemo = {},
+                            )
+                        },
+                    )
+                },
+                steps = arrayOf(
+                    {
+                        val fields = fields()
+                        setText(fields[0], "https://a.example")
+                        setText(fields[1], "alice")
+                        setText(fields[2], "secretA")
+                    },
+                    {
+                        // Cross-server HTTPS pairing link whose code is rejected/expired.
+                        store.handleIncomingURL("https://b.example/pair?code=0123456789abcdef")
+                        store.confirmPairing()
+                    },
+                    {
+                        assertEquals(listOf("https://b.example" to "0123456789abcdef"), pairCalls)
+                        assertEquals("", store.state.value.serverURL)
+                        val fields = fields()
+                        assertEquals("https://a.example", fields[0].config[SemanticsProperties.EditableText].text)
+                        assertEquals("alice", fields[1].config[SemanticsProperties.EditableText].text)
+                        assertFalse(button("连接并登录").config.contains(SemanticsProperties.Disabled))
+                        // Cross-server HTTP pairing link whose cleartext warning is declined.
+                        store.handleIncomingURL("http://c.local:3000/pair?code=abcdef0123456789")
+                        store.confirmPairing()
+                    },
+                    {
+                        assertEquals("https://a.example", fields()[0].config[SemanticsProperties.EditableText].text)
+                        assertTrue(button("连接并登录").config.contains(SemanticsProperties.Disabled))
+                        val prompt = checkNotNull(store.state.value.cleartextPrompt)
+                        assertEquals("http://c.local:3000", prompt.origin)
+                        store.answerCleartext(prompt, false)
+                    },
+                    {
+                        assertEquals(1, pairCalls.size)
+                        assertEquals("", store.state.value.serverURL)
+                        val fields = fields()
+                        assertEquals("https://a.example", fields[0].config[SemanticsProperties.EditableText].text)
+                        assertEquals("alice", fields[1].config[SemanticsProperties.EditableText].text)
+                        val login = button("连接并登录")
+                        assertFalse(login.config.contains(SemanticsProperties.Disabled))
+                        click(login)
+                    },
+                    {
+                        assertEquals(listOf(Triple("https://a.example", "alice", "secretA")), loginCalls)
+                        assertTrue("connected:https://a.example" in texts())
+                        store.signOut()
+                    },
+                    {
+                        store.handleIncomingURL("https://legacy.example/pair?code=0123456789abcdef")
+                        store.confirmPairing()
+                    },
+                    {
+                        assertEquals("https://a.example", fields()[0].config[SemanticsProperties.EditableText].text)
+                        assertTrue("Pairing must remain available on A", "扫码配对或切换服务器" in texts())
+                        setText(fields()[0], "legacy.example:443")
+                    },
+                    {
+                        assertFalse("Only the legacy server lacks pairing", "扫码配对或切换服务器" in texts())
+                    },
+                ),
+            )
+        } finally {
+            store.close()
+        }
+    }
+
+    @Test fun switchingServerUrlToDifferentTargetClearsPasswordAndDisablesSubmit() {
+        val state = mutableStateOf(AppState())
+        val submissions = mutableListOf<Triple<String, String, String>>()
+        render(
+            content = {
+                val current = state.value
+                AppSessionHost(
+                    connected = current.connection == ConnectionState.connected,
+                    identity = current.identity,
+                    connectedContent = { Text("connected") },
+                    disconnectedContent = {
+                        LoginContent(
+                            state = current,
+                            scan = {},
+                            openAppearance = {},
+                            signIn = { server, user, pass -> submissions += Triple(server, user, pass) },
+                            verify = {},
+                            cancelTwoFactor = {},
+                            enterDemo = {},
+                        )
+                    },
+                )
+            },
+            steps = arrayOf(
+                {
+                    val fields = fields()
+                    setText(fields[0], "https://a.example")
+                    setText(fields[1], "alice")
+                    setText(fields[2], "secretA")
+                },
+                {
+                    assertFalse(button("连接并登录").config.contains(SemanticsProperties.Disabled))
+                    // Automatic server switch to a different host must clear the password and disable submit.
+                    state.value = state.value.copy(identity = 1, serverURL = "https://b.example")
+                },
+                {
+                    val fields = fields()
+                    assertEquals("https://b.example", fields[0].config[SemanticsProperties.EditableText].text)
+                    assertTrue(
+                        "Submit must be disabled after switching to a different server",
+                        button("连接并登录").config.contains(SemanticsProperties.Disabled),
+                    )
+                    assertTrue(submissions.isEmpty())
+                    // Scheme mismatch on the same host/port is also a different target.
+                    setText(fields[0], "192.168.1.10:3000")
+                    setText(fields[2], "secretB")
+                },
+                {
+                    assertFalse(button("连接并登录").config.contains(SemanticsProperties.Disabled))
+                    state.value = state.value.copy(identity = 2, serverURL = "https://192.168.1.10:3000")
+                },
+                {
+                    val fields = fields()
+                    assertEquals("https://192.168.1.10:3000", fields[0].config[SemanticsProperties.EditableText].text)
+                    assertTrue(
+                        "Submit must be disabled when scheme changes",
+                        button("连接并登录").config.contains(SemanticsProperties.Disabled),
+                    )
+                    assertTrue(submissions.isEmpty())
                 },
             ),
         )
