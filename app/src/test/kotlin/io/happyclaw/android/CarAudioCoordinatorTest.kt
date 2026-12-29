@@ -177,6 +177,58 @@ class CarAudioCoordinatorTest {
         assertEquals(1, routes.removed)
     }
 
+    @Test fun cancellationDuringFocusRequestDiscardsTheGrantBeforeRouteRegistration() {
+        lateinit var coordinator: CarAudioCoordinator
+        val owner = Any()
+        var cancel = true
+        val reentrantFocus = object : SpeechAudioFocus by focus {
+            override fun request(onLoss: () -> Unit): Boolean {
+                val granted = focus.request(onLoss)
+                assertFalse(coordinator.startRecording(Any()) { fail() })
+                assertFalse(coordinator.startPlayback(owner) { fail() })
+                if (cancel) coordinator.cancelAll()
+                return granted
+            }
+        }
+        coordinator = CarAudioCoordinator(reentrantFocus, routes)
+        assertFalse(coordinator.startPlayback(owner) { fail() })
+        assertEquals(1, focus.releases)
+        assertTrue(routes.listeners.isEmpty())
+        val oldLoss = focus.lost
+        cancel = false
+        assertTrue(coordinator.startPlayback(owner) { fail() })
+        oldLoss()
+        assertEquals(1, focus.releases)
+        coordinator.release(owner)
+        assertEquals(2, focus.releases)
+        assertEquals(1, routes.removed)
+    }
+
+    @Test fun ownerReleaseDuringRegistrationUnwindsOnceAndPreventsReentryDuringCleanup() {
+        lateinit var coordinator: CarAudioCoordinator
+        val owner = Any()
+        var cancel = true
+        coordinator = CarAudioCoordinator(focus) { onNoisy ->
+            val unregister = routes.listen(onNoisy)
+            coordinator.release(if (cancel) owner else Any())
+            return@CarAudioCoordinator {
+                assertFalse(coordinator.startRecording(Any()) { fail() })
+                assertFalse(coordinator.startPlayback(Any()) { fail() })
+                unregister()
+            }
+        }
+        assertFalse(coordinator.startPlayback(owner) { fail() })
+        assertEquals(1, focus.releases)
+        assertEquals(1, routes.removed)
+        cancel = false
+        assertTrue(coordinator.startPlayback(owner) { fail() })
+        coordinator.release(owner)
+        assertEquals(2, focus.releases)
+        assertEquals(2, routes.removed)
+        assertTrue(coordinator.startRecording(owner) {})
+        coordinator.cancelAll()
+    }
+
     @Test fun disconnectDuringRegistrationUnregistersAndDeclinesPlayback() {
         var removed = false
         val disconnected = CarAudioCoordinator(focus) { onNoisy ->

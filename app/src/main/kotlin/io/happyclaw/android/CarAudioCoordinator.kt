@@ -74,48 +74,62 @@ class CarAudioCoordinator internal constructor(
 ) {
     private class Session(val owner: Any, val recording: Boolean, val stop: () -> Unit) {
         var unregister: (() -> Unit)? = null
+        var cancelled = false
     }
 
     private var active: Session? = null
+    private var acquiring: Session? = null
     private var stopping = false
     internal val recordingActive get() = active?.recording == true
+    private val canStart get() = !stopping && acquiring == null && !recordingActive
 
     internal fun startPlayback(owner: Any, stop: () -> Unit): Boolean {
-        if (stopping || recordingActive) return false
+        if (!canStart) return false
         if (active?.owner === owner) return true // Next card or speed change retains focus.
         cancelAll()
         val session = Session(owner, false, stop)
-        var lost = false
         val interrupt = {
-            lost = true
+            session.cancelled = true
             if (active === session) cancelAll()
         }
-        if (focus != null && audioCallOrNull { focus.request(interrupt) } != true) return false
+        // Platform calls can re-enter before returning the grant or unregister handle.
+        acquiring = session
+        var granted = false
         try {
+            granted = focus == null || audioCallOrNull { focus.request(interrupt) } == true
+            if (!granted || session.cancelled) return false
             if (routes != null) {
                 session.unregister = audioCallOrNull { routes.listen(interrupt) } ?: return false
             }
-            if (lost) return false
+            if (session.cancelled) return false
             active = session
             return true
         } finally {
-            // A synchronous disconnect or a cancelled registration must unwind the grant too.
-            if (active !== session) releasePlayback(session)
+            try {
+                if (granted && active !== session) releasePlayback(session)
+            } finally {
+                acquiring = null
+            }
         }
     }
 
     internal fun startRecording(owner: Any, stop: () -> Unit): Boolean {
-        if (stopping || recordingActive) return false
+        if (!canStart) return false
         cancelAll()
         active = Session(owner, true, stop)
         return true
     }
 
     internal fun release(owner: Any) {
+        acquiring?.takeIf { it.owner === owner }?.cancelled = true
         val session = active ?: return
         if (session.owner !== owner) return
         active = null
-        if (!session.recording) releasePlayback(session)
+        if (!session.recording) {
+            val wasStopping = stopping
+            stopping = true
+            try { releasePlayback(session) } finally { stopping = wasStopping }
+        }
     }
 
     private fun releasePlayback(session: Session) {
@@ -127,6 +141,7 @@ class CarAudioCoordinator internal constructor(
     }
 
     internal fun cancelAll() {
+        acquiring?.cancelled = true
         val session = active ?: return
         if (stopping) return
         stopping = true

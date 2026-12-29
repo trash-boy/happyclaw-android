@@ -111,6 +111,24 @@ class CarBriefingPlayerTest {
         player.dispose()
     }
 
+    @Test fun firstWindowFocusBeforeQueueArrivalAllowsOneStartButLateFocusCannotReviveIt() {
+        val loading = BriefingAutoPlay()
+        loading.onWindowFocusChanged(true)
+        assertTrue(loading.consume(true, true, false))
+        assertFalse(loading.consume(true, true, false))
+
+        val readyBeforeFocus = BriefingAutoPlay()
+        assertFalse(readyBeforeFocus.consume(true, false, false))
+        readyBeforeFocus.onWindowFocusChanged(true)
+        assertFalse(readyBeforeFocus.consume(true, true, false))
+
+        // When navigating inside an already focused host, the first event can be a loss.
+        val alreadyAttached = BriefingAutoPlay()
+        alreadyAttached.onWindowFocusChanged(false)
+        alreadyAttached.onWindowFocusChanged(true)
+        assertFalse(alreadyAttached.consume(true, true, false))
+    }
+
     @Test fun splitScreenLossBeforeTheQueueArrivesConsumesAutoplayEvenAfterRefocus() = runTest {
         val focus = FakeSpeechFocus()
         val audio = CarAudioCoordinator(focus)

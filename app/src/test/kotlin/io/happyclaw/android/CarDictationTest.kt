@@ -196,6 +196,27 @@ class CarDictationTest {
         assertEquals(1, voice.shutdowns)
     }
 
+    @Test fun signOutDuringRouteRegistrationPreventsPendingBriefingFromStarting() = runTest {
+        val focus = FakeSpeechFocus()
+        val routes = FakeRoutes()
+        lateinit var store: AppStore
+        val audio = CarAudioCoordinator(focus) { onNoisy ->
+            store.signOut()
+            routes.listen(onNoisy)
+        }
+        store = signedInStore(audio)
+        val voice = PendingSpeech()
+        val player = CarBriefingPlayer(listOf(io.happyclaw.domain.CarBriefingItem("今日", "晨报")), this,
+            store.platforms.audio) { voice }
+        player.startAutomatically()
+        runCurrent()
+        assertFalse(player.state.value.playing)
+        assertFalse(voice.started)
+        assertEquals(1, focus.releases)
+        assertEquals(1, routes.removed)
+        player.dispose()
+    }
+
     @Test fun screenScopeCancellationReleasesAudioEvenBeforeRecordingJobsAreDispatched() = runTest {
         val audio = CarAudioCoordinator()
         val store = signedInStore(audio)

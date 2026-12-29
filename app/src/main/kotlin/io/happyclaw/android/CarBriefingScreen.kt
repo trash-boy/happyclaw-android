@@ -63,8 +63,9 @@ internal fun CarBriefingScreen(store: PlatformStore, identity: Long, back: () ->
             autoPlay.onWindowFocusChanged(focused)
             if (!focused) currentPlayer?.onWindowFocusLost()
         }
+        // On first attach the window may still be waiting for its first focus grant.
+        // Observe actual losses here and sample the current focus when the queue is ready.
         view.viewTreeObserver.addOnWindowFocusChangeListener(listener)
-        listener.onWindowFocusChanged(view.hasWindowFocus())
         val observer = LifecycleEventObserver { _, event -> if (event == Lifecycle.Event.ON_PAUSE) autoPlay.cancel() }
         lifecycle.addObserver(observer)
         onDispose {
