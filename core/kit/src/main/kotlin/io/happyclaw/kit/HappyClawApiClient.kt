@@ -36,13 +36,20 @@ sealed class HappyClawApiError(message: String) : Exception(message) {
         )
 }
 
+// OkHttp can forward a manually set Cookie or replay a POST body on redirect.
+internal fun OkHttpClient.Builder.disableAuthRedirects() =
+    followRedirects(false).followSslRedirects(false)
+
+internal fun blockedRedirectMessage(status: Int) =
+    "已阻止服务器重定向（HTTP $status），请检查服务器地址。"
+
 /**
  * A pooled, cancellable HTTP client. The injected clock makes TTL behavior deterministic in tests.
  */
 class HappyClawApiClient(
     baseURL: String,
     sessionToken: String? = null,
-    private val client: OkHttpClient = defaultClient,
+    client: OkHttpClient = defaultClient,
     private val enableResponseCache: Boolean = client === defaultClient,
     private val clock: () -> Long = System::currentTimeMillis,
     private val scope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO),
@@ -57,10 +64,19 @@ class HappyClawApiClient(
                 ServerUrl.normalize(baseURL).toHttpUrl()
             }
             .getOrElse { throw HappyClawApiError.InvalidBaseUrl() }
+    private val client =
+        if (client.followRedirects || client.followSslRedirects)
+            client.newBuilder().disableAuthRedirects().build()
+        else client
     @Volatile private var token = sessionToken
     private val lock = Any()
 
-    private data class Wire(val bytes: ByteArray, val code: Int, val headers: Headers)
+    private class Wire(response: Response) {
+        val code = response.code
+        val headers = response.headers
+        val isRedirect = response.isRedirect
+        val bytes = if (isRedirect) ByteArray(0) else response.body?.bytes() ?: ByteArray(0)
+    }
 
     private data class Cached(val wire: Wire, val expires: Long)
 
@@ -316,8 +332,7 @@ class HappyClawApiClient(
                     override fun onResponse(call: Call, response: Response) {
                         response.use { r ->
                             try {
-                                val result =
-                                    Wire(r.body?.bytes() ?: ByteArray(0), r.code, r.headers)
+                                val result = Wire(r)
                                 if (continuation.isActive) continuation.resume(result)
                             } catch (e: IOException) {
                                 if (continuation.isActive) continuation.resumeWithException(e)
@@ -342,13 +357,16 @@ class HappyClawApiClient(
             val elapsed = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started).toInt()
             HCDiagnosticsLog.shared.record(
                 HCDiagnosticEvent.Category.http,
-                if (result.code >= 400) HCDiagnosticEvent.Level.error
+                if (result.isRedirect || result.code >= 400) HCDiagnosticEvent.Level.error
                 else if (elapsed >= 3000) HCDiagnosticEvent.Level.warning
                 else HCDiagnosticEvent.Level.info,
                 title,
                 durationMs = elapsed,
                 statusCode = result.code,
             )
+            if (result.isRedirect) {
+                throw HappyClawApiError.ServerError(result.code, blockedRedirectMessage(result.code))
+            }
             return result
         } catch (e: IOException) {
             e.rethrowIfCancellation()
@@ -751,6 +769,9 @@ class HappyClawApiClient(
                 override fun onResponse(call: Call, response: Response) {
                     try {
                         val bytes = response.use {
+                            if (asset is MarkdownAsset.Workspace && it.isRedirect) {
+                                throw IOException(blockedRedirectMessage(it.code))
+                            }
                             if (!it.isSuccessful) throw IOException("Image HTTP ${it.code}")
                             val body = it.body ?: throw IOException("Empty image")
                             require(body.contentLength() <= MarkdownAsset.MAX_BYTES) { "Image too large" }
@@ -802,6 +823,7 @@ class HappyClawApiClient(
     companion object {
         val defaultClient: OkHttpClient =
             OkHttpClient.Builder()
+                .disableAuthRedirects()
                 .connectTimeout(20, TimeUnit.SECONDS)
                 .readTimeout(20, TimeUnit.SECONDS)
                 .retryOnConnectionFailure(false)

@@ -22,7 +22,10 @@ class HappyClawWebSocketClient(
 ) : Closeable {
     private val baseUrl = HappyClawApiClient(baseURL).use { it.baseUrl }
     private val client =
-        client.newBuilder().pingInterval(pingIntervalMillis, TimeUnit.MILLISECONDS).build()
+        client.newBuilder()
+            .disableAuthRedirects()
+            .pingInterval(pingIntervalMillis, TimeUnit.MILLISECONDS)
+            .build()
     private val lock = Any()
     private var activeSocket: ActiveSocket? = null
     private var runner: Job? = null
@@ -113,7 +116,10 @@ class HappyClawWebSocketClient(
                                         t: Throwable,
                                         response: Response?,
                                     ) {
-                                        frames.trySend(Frame.End(t.message, response?.code))
+                                        val reason =
+                                            if (response?.isRedirect == true) blockedRedirectMessage(response.code)
+                                            else t.message
+                                        frames.trySend(Frame.End(reason, response?.code))
                                     }
 
                                     override fun onClosing(

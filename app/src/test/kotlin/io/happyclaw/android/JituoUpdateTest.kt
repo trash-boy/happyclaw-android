@@ -84,6 +84,29 @@ class JituoUpdateTest {
         assertEquals(invalid.size, server.requestCount)
     }
 
+    @Test fun downloadFollowsCdnRedirectsOnlyWithinTheSameScheme() = runTest {
+        val manifest = JituoManifest(3, "v3", apkUrl, sha, "")
+        MockWebServer().use { cdn ->
+            val location = cdn.url("/cdn.apk")
+            server.enqueue(MockResponse().setResponseCode(302).setHeader("Location", location))
+            cdn.enqueue(MockResponse().setBody(payload))
+            val file = client.download(manifest, temp.root) { _, _ -> }
+            assertEquals(payload, file.readText())
+            val request = requireNotNull(cdn.takeRequest(5, TimeUnit.SECONDS))
+            assertEquals("/cdn.apk", request.path)
+            assertNull(request.getHeader("Authorization"))
+            assertNull(request.getHeader("Cookie"))
+
+            // The loopback transport starts on HTTP, so exercise the scheme switch in reverse.
+            val switched = location.newBuilder().scheme("https").build()
+            server.enqueue(MockResponse().setResponseCode(302).setHeader("Location", switched))
+            val failure = runCatching { client.download(manifest, temp.root) { _, _ -> } }.exceptionOrNull()
+            assertTrue(failure is IOException)
+            assertEquals("HTTP 302", failure?.message)
+            assertEquals(1, cdn.requestCount)
+        }
+    }
+
     @Test fun invalidManifestCannotOfferAnUpdate() = runTest {
         for (bad in listOf("null", "{}", "{", json(0), json(hash = ""), json(hash = "g".repeat(64)),
             json().replace("\"3.0\"", "null"), json().replace("\"3.0\"", "\" \""))) {
