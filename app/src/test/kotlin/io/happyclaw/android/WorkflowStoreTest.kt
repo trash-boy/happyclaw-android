@@ -1411,6 +1411,142 @@ class WorkflowStoreTest {
         api.meError = null; network.value = true; advanceUntilIdle(); assertFalse(s.state.value.offline); assertEquals("alice", s.state.value.currentUser!!.username)
         api.meError = HappyClawApiError.Unauthorized(); s.restoreSavedSession(); advanceUntilIdle(); assertEquals(ConnectionState.signedOut, s.state.value.connection); assertNull(credentials.value)
     }
+    @Test fun removingSelectionLoadsAndPersistsReplacementBeforeItsHistoryReturns() = runTest {
+        val s = live()
+        val replacement = "$ws#agent:s2"
+        val gate = CompletableDeferred<Unit>()
+        api.beforeMessages = { gate.await() }
+        api.page = HappyClawApiClient.MessagesPage(listOf(msg("replacement", 2)), false)
+        s.event(HappyClawSocketEvent.SessionUpdated(ws, "s1", "one", "idle", "conversation", true))
+        runCurrent()
+        assertEquals(replacement, s.state.value.activeKey())
+        assertTrue(s.chat(replacement).loading)
+        assertFalse(s.chat(replacement).canUseQuickCommands())
+        assertEquals("s2", api.hydrationRequests.last())
+        assertEquals(s.state.value.data, snapshots.values.getValue(credentials.value!!))
+        gate.complete(Unit); advanceUntilIdle()
+        assertEquals("replacement", s.chat(replacement).messages.single().id)
+        assertEquals(replacement, s.chat(replacement).messages.single().chatJid)
+        assertFalse(s.chat(replacement).loading)
+        val calls = api.messageCalls
+        s.event(HappyClawSocketEvent.SessionUpdated(ws, "s1", "one", "idle", "conversation", true))
+        assertEquals(replacement, s.state.value.activeKey())
+        s.event(HappyClawSocketEvent.SessionUpdated(ws, "s2", "two", "idle", "conversation", true))
+        advanceUntilIdle()
+        assertNull(s.state.value.activeKey())
+        assertNull(snapshots.values.getValue(credentials.value!!).selectedSessionId)
+        assertEquals(calls, api.messageCalls)
+        assertTrue(s.state.value.workflow.chats.isEmpty())
+    }
+
+    @Test fun retirementClearsBufferedStreamCachesAndCommandsEvenWhenTransportIgnoresCancellation() = runTest {
+        val s = live()
+        val other = "$ws#agent:s2"
+        val message = msg("a", 1, assistant = true, turn = "t")
+        s.workflows.trace(message)!!.join()
+        s.workflows.trace(message.copy(chatJid = other))!!.join()
+        api.traceError = IOException("unavailable")
+        s.workflows.trace(message.copy(turnId = "failed"))!!.join()
+        api.traceError = null
+        val gate = CompletableDeferred<Unit>()
+        api.beforeTrace = { withContext(NonCancellable) { gate.await() } }
+        val trace = s.workflows.trace(message.copy(turnId = "late"))!!
+        s.workflows.original(message.copy(attachments = listOf(MessageAttachment(data = "YQ==", hasOriginal = true))), 0)!!.join()
+        s.event(HappyClawSocketEvent.RunnerState(key, "running"))
+        s.event(HappyClawSocketEvent.RunStarted(key, "r"))
+        s.delta("text_delta", "private")
+        s.delta("text_delta", "buffered")
+        assertEquals("private", s.chat().partial)
+        assertTrue(key in s.state.value.workflow.autocompleteFiles)
+        assertTrue("$key:late" in s.state.value.workflow.loadingTraces)
+        s.event(HappyClawSocketEvent.SessionUpdated(ws, "s1", "one", "idle", "conversation", true))
+        assertTrue(trace.isCancelled)
+        assertNull(s.workflows.loadSession(key))
+        assertNull(s.workflows.trace(message))
+        s.event(HappyClawSocketEvent.NewMessage(key, message))
+        s.event(HappyClawSocketEvent.RunnerState(key, "running"))
+        s.event(HappyClawSocketEvent.ActiveRunSnapshot(listOf(ActiveRunEntry(key, "late")), emptyList()))
+        s.delta("text_delta", "late")
+        advanceTimeBy(100); runCurrent()
+        with(s.state.value.workflow) {
+            assertFalse(key in chats || key in runnerStates || key in autocompleteFiles)
+            assertEquals(setOf("$other:t"), traces.keys)
+            assertTrue(traceErrors.isEmpty() && loadingTraces.isEmpty() && busy.isEmpty())
+            assertNull(original)
+        }
+        s.event(HappyClawSocketEvent.SessionUpdated(ws, "s1", "one", "idle", "conversation", false))
+        s.event(HappyClawSocketEvent.RunStarted(key, "r"))
+        s.delta("text_delta", "new")
+        gate.complete(Unit); advanceUntilIdle()
+        assertEquals("new", s.chat().partial)
+        assertTrue(s.chat().messages.isEmpty())
+        assertFalse("$key:late" in s.state.value.workflow.traces)
+    }
+
+    @Test fun workspaceRefreshCannotUndoSocketDeletionAndCanLaterRestoreAccess() = runTest {
+        val s = live()
+        val gate = CompletableDeferred<Unit>()
+        api.beforeWorkspaces = { gate.await() }
+        val pending = s.refresh(AppTab.workspaces)!!
+        runCurrent()
+        s.event(HappyClawSocketEvent.SessionUpdated(ws, "s1", "one", "idle", "conversation", true))
+        gate.complete(Unit); pending.join()
+        assertEquals(listOf("s2"), s.state.value.data.sessionsByWorkspace.getValue(ws).map { it.id })
+        assertFalse(key in s.state.value.workflow.chats)
+        s.refresh(AppTab.workspaces)!!.join()
+        s.selectSession(ws, "s1")
+        s.event(HappyClawSocketEvent.NewMessage(key, msg("visible", 1)))
+        assertEquals("visible", s.chat().messages.single().id)
+        api.sessionList = api.sessionList.filterNot { it.id == "s1" }
+        api.page = HappyClawApiClient.MessagesPage(listOf(msg("other", 2)), false)
+        s.refresh(AppTab.workspaces)!!.join(); advanceUntilIdle()
+        assertFalse(key in s.state.value.workflow.chats)
+        assertFalse(key in s.state.value.workflow.autocompleteFiles)
+        assertEquals("other", s.state.value.activeChat().messages.single().id)
+        assertEquals("s2", snapshots.values.getValue(credentials.value!!).selectedSessionId)
+    }
+
+    @Test fun transientSessionListFailureKeepsCacheButForbiddenWorkspaceRetiresIt() = runTest {
+        val s = live()
+        s.event(HappyClawSocketEvent.NewMessage(key, msg("private", 1)))
+        api.bundled = false
+        api.sessionError = ws
+        s.refresh(AppTab.workspaces)!!.join()
+        assertEquals("private", s.chat().messages.single().id)
+        api.sessionFailure = HappyClawApiError.ServerError(403, "forbidden")
+        s.refresh(AppTab.workspaces)!!.join()
+        assertNull(s.state.value.activeKey())
+        assertTrue(s.state.value.workflow.chats.isEmpty())
+        assertTrue(s.state.value.data.sessionsByWorkspace.getValue(ws).isEmpty())
+    }
+
+    @Test fun deletionDuringHydrationLatestAndOlderPagesSuppressesOnlyStaleRowsInThatSession() = runTest {
+        val s = live()
+        val other = "$ws#agent:s2"
+        val rows = listOf(msg("q1", 1), msg("keep", 2))
+        api.page = HappyClawApiClient.MessagesPage(rows, true)
+        api.older = api.page
+        for (mode in listOf("latest", "hydrate", "older")) {
+            val gate = CompletableDeferred<Unit>()
+            if (mode == "hydrate") {
+                api.hydration = SessionHydrationPayload(rows, true, null, api.queue, null)
+                api.beforeHydrate = { gate.await() }
+            } else api.beforeMessages = { gate.await() }
+            val pending = s.workflows.loadSession(key, older = mode == "older")!!
+            s.event(HappyClawSocketEvent.MessageDeleted(key, "q1"))
+            s.event(HappyClawSocketEvent.MessageDeleted(other, "keep"))
+            gate.complete(Unit); pending.join()
+            assertEquals(mode, listOf("keep"), s.chat().messages.map { it.id })
+            assertTrue(mode, s.chat().followUps.isEmpty())
+            assertFalse(s.chat().loading)
+            api.hydration = null
+        }
+        // A newer authoritative request is allowed to reuse the same ID.
+        s.workflows.loadSession(key)!!.join()
+        assertEquals(listOf("q1", "keep"), s.chat().messages.map { it.id })
+        assertEquals("q1", s.chat().followUps.single().id)
+    }
+
     @Test fun workspaceRefreshDroppingTheLastSessionInvalidatesQueuedAndDelayedHistory() = runTest {
         val s = live()
         val before = api.messageCalls
@@ -1437,7 +1573,12 @@ class WorkflowStoreTest {
             s.event(HappyClawSocketEvent.RunFinished(key, "run"))
             s.event(HappyClawSocketEvent.Resumed(1, true)); runCurrent()
             if (remove) {
+                // The replacement has a bundled page, so the standalone read count still isolates s1.
+                api.hydration = SessionHydrationPayload(emptyList(), false, null, emptyList(), null)
                 s.event(HappyClawSocketEvent.SessionUpdated(ws, "s1", "one", "idle", "conversation", true))
+                assertEquals("s2", api.hydrationRequests.last())
+                assertTrue(s.chat("$ws#agent:s2").latestPageLoaded)
+                api.hydration = null
                 s.event(HappyClawSocketEvent.SessionUpdated(ws, "s1", "one", "idle", "conversation", false))
             } else s.workflows.reset()
             assertTrue(job.isCancelled)
@@ -1784,8 +1925,13 @@ class WorkflowStoreTest {
     private inner class WorkflowFake : AppService {
         var hydration: SessionHydrationPayload? = null
         val hydrationRequests = mutableListOf<String>()
+        var beforeHydrate: suspend () -> Unit = {}
+        var beforeWorkspaces: suspend () -> Unit = {}
+        var beforeTrace: suspend () -> Unit = {}
+        var sessionFailure: Exception = IOException("session failed")
         override suspend fun hydrate(ws: String, sid: String): SessionHydrationPayload? {
             hydrationRequests += sid
+            beforeHydrate()
             return hydration
         }
         var beforeFiles: suspend () -> Unit = {}
@@ -1820,8 +1966,12 @@ class WorkflowStoreTest {
         override suspend fun me(): UserPublic { beforeMe(); meError?.let { throw it }; return UserPublic("u", "alice") }
         override suspend fun logout() {}
         override fun close() {}
-        override suspend fun workspaces() = HappyClawApiClient.WorkspacesWithSessions(workspaceList, if (bundled) workspaceList.associate { it.jid to sessionList } else null)
-        override suspend fun sessions(ws: String): List<SessionInfo> { sessionFetches++; fetchedWorkspaces += ws; if (ws == sessionError) throw IOException("session failed"); return sessionList }
+        override suspend fun workspaces(): HappyClawApiClient.WorkspacesWithSessions {
+            val result = HappyClawApiClient.WorkspacesWithSessions(workspaceList, if (bundled) workspaceList.associate { it.jid to sessionList } else null)
+            beforeWorkspaces()
+            return result
+        }
+        override suspend fun sessions(ws: String): List<SessionInfo> { sessionFetches++; fetchedWorkspaces += ws; if (ws == sessionError) throw sessionFailure; return sessionList }
         override suspend fun messages(ws: String, sid: String, before: String?, beforeSequence: Long?): HappyClawApiClient.MessagesPage { messageCalls++; this.before = before; this.beforeSequence = beforeSequence; beforeMessages(); return if (before == null) page else older }
         override suspend fun send(ws: String, sid: String, text: String, images: List<OutgoingImageAttachment>, mode: FollowUpMode, clientId: String): MessageCreateResponse {
             clientIds += clientId
@@ -1833,7 +1983,7 @@ class WorkflowStoreTest {
         }
         override suspend fun followUps(key: String): List<QueuedFollowUp> { queueError?.let { throw it }; return queue }
         override suspend fun followUp(key: String, id: String, action: FollowUpQueueAction, run: String?, content: String?): FollowUpActionResponse { expectedRun = run; followError?.let { throw it }; return followResponse }
-        override suspend fun trace(key: String, turn: String): TurnTraceData { traceCalls++; traceError?.let { throw it }; return TurnTraceData(turn, thinking = "thinking") }
+        override suspend fun trace(key: String, turn: String): TurnTraceData { traceCalls++; beforeTrace(); traceError?.let { throw it }; return TurnTraceData(turn, thinking = "thinking") }
         override suspend fun context(ws: String, sid: String): ContextUsage { contextError?.let { throw it }; return ContextUsage(1, 100, 1.0) }
         override suspend fun model(ws: String, sid: String): SessionModelSelectionState? { modelError?.let { throw it }; return modelValue }
         override suspend fun setModel(ws: String, sid: String, config: String?, model: String?, effort: String?) = (modelValue ?: SessionModelSelectionState(options = emptyList())).copy(selectedModelConfigId = config, selectedModel = model, selectedEffort = effort)

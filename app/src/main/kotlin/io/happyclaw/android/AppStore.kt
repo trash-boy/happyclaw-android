@@ -473,17 +473,26 @@ class AppStore(
                         try { overview?.join() } finally { if (!isActive) overview?.cancel() }
                     }
                     AppTab.workspaces -> {
+                        val revision = state.value.workflow.deletionRevision
                         val result = client.workspaces()
                         ensureActive()
                         var sessionError: Exception? = null
-                        val sessions = result.sessionsByWorkspace ?: result.workspaces.associate { ws ->
-                            val list = try { client.sessions(ws.jid) }
-                            catch (e: CancellationException) { throw e }
-                            catch (e: HappyClawApiError.Unauthorized) { throw e }
-                            catch (e: Exception) { e.rethrowIfCancellation(); sessionError = e; state.value.data.sessionsByWorkspace[ws.jid].orEmpty() }
+                        val fetched = result.workspaces.associate { ws ->
+                            val list = result.sessionsByWorkspace?.let { it[ws.jid].orEmpty() } ?: try {
+                                client.sessions(ws.jid)
+                            } catch (e: HappyClawApiError.Unauthorized) { throw e }
+                            catch (e: Exception) {
+                                e.rethrowIfCancellation()
+                                ensureActive()
+                                sessionError = e
+                                // Keep cached sessions on transient failures, never on explicit loss of access.
+                                if (e is HappyClawApiError.ServerError && e.status in setOf(403, 404)) emptyList()
+                                else state.value.data.sessionsByWorkspace[ws.jid].orEmpty()
+                            }
                             ws.jid to list
                         }
                         ensureActive()
+                        val sessions = workflows.reconcileSessions(fetched, revision)
                         mutableState.update { old ->
                             val ws = result.workspaces.firstOrNull { it.jid == old.data.selectedWorkspaceJid } ?: result.workspaces.firstOrNull()
                             val sid = sessions[ws?.jid]?.firstOrNull { it.id == old.data.selectedSessionId } ?: sessions[ws?.jid]?.firstOrNull()

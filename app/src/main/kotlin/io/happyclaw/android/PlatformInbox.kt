@@ -13,8 +13,8 @@ internal fun AppState.briefingItems() = briefingItems(data.sessionsByWorkspace.s
 private fun AppState.briefingItems(live: Set<String>) = CarCommuteBriefingBuilder.build(
     automations = data.automations,
     runs = platform.runs,
-    messages = workflow.chats.values.asSequence().flatMap { it.messages }.asIterable(),
-    inbox = inboxItems().mapNotNull { item ->
+    messages = live.asSequence().flatMap { key -> workflow.chats[key]?.messages.orEmpty() }.asIterable(),
+    inbox = inboxItems(live).mapNotNull { item ->
         val kind = when (item.kind) {
             InboxKind.question -> BriefingInboxItem.Kind.Question
             InboxKind.approval -> BriefingInboxItem.Kind.Approval
@@ -27,14 +27,17 @@ private fun AppState.briefingItems(live: Set<String>) = CarCommuteBriefingBuilde
 )
 
 /** Apple PendingInbox ordering, deduplication, settled questions and unread failures. */
-internal fun AppState.inboxItems(): List<PlatformInboxItem> {
+internal fun AppState.inboxItems(): List<PlatformInboxItem> = inboxItems(data.sessionsByWorkspace.sessionKeys())
+
+private fun AppState.inboxItems(live: Set<String>): List<PlatformInboxItem> {
     val result = mutableListOf<PlatformInboxItem>()
     val questions = mutableSetOf<String>()
     fun sessionName(key: String): String {
         val (ws, sid) = SessionAddress.split(key)
         return listOfNotNull(data.workspaces.firstOrNull { it.jid == ws }?.name ?: ws, data.sessionsByWorkspace[ws]?.firstOrNull { it.id == sid }?.name).joinToString(" · ")
     }
-    for ((key, chat) in workflow.chats) {
+    for (key in live) {
+        val chat = workflow.chats[key] ?: continue
         val active = if (chat.streaming) chat.steps.lastOrNull { it.toolName == "AskUserQuestion" && it.status == StepStatus.running }?.questions?.firstOrNull()?.question else null
         val settled = unansweredQuestion(chat.messages, workflow.traces, key)
         (active ?: settled)?.let { question -> questions += key; result += PlatformInboxItem("question:$key", InboxKind.question, question, sessionName(key), InboxTarget.session, key) }
@@ -48,8 +51,7 @@ internal fun AppState.inboxItems(): List<PlatformInboxItem> {
     for (automation in data.automations) for (run in platform.runs[automation.id].orEmpty().take(50).filter { it.isFailure && it.readAt == null }) {
         result += PlatformInboxItem("failure:${automation.id}:${run.id}", InboxKind.failure, automation.name, run.failure ?: run.summary.orEmpty(), InboxTarget.automation, automation.id)
     }
-    val running = workflow.chats.filter { it.value.streaming }.keys.toMutableSet()
-    running += workflow.runnerStates.filterValues { it == "running" }.keys
+    val running = live.filterTo(mutableSetOf()) { workflow.chats[it]?.streaming == true || workflow.runnerStates[it] == "running" }
     for ((ws, sessions) in data.sessionsByWorkspace) for (session in sessions.filter { it.status == "running" }) {
         val key = SessionAddress.runtimeJid(ws, session.id)
         if (workflow.runnerStates[key] != "idle") running += key
