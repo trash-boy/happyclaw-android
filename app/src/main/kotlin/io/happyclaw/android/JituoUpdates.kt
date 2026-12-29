@@ -32,6 +32,11 @@ internal sealed interface UpdateState {
 
 internal enum class InstallBlock { PermissionDenied, SettingsUnavailable, InstallerUnavailable, CacheEvicted }
 
+internal fun openUpdateInBrowser(apkUrl: String, browse: (String) -> Unit) {
+    val target = updateHttpsUrl(apkUrl) ?: return
+    browse(target.toString())
+}
+
 /** One instance per application. Commands run on main, progress comes from the IO worker. */
 internal class JituoUpdates private constructor(
     private val url: String,
@@ -167,9 +172,8 @@ internal class JituoUpdates private constructor(
 
     fun downloadInBrowser(blocked: UpdateState.Blocked, browse: (String) -> Unit) {
         if (!current.compareAndSet(blocked, UpdateState.Idle)) return
-        val target = updateHttpsUrl(blocked.ready.apkUrl) ?: return
         try {
-            browse(target.toString())
+            openUpdateInBrowser(blocked.ready.apkUrl, browse)
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (_: Exception) {

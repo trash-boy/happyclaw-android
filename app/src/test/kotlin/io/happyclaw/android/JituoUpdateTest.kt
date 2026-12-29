@@ -575,6 +575,18 @@ class JituoUpdateTest {
         }
     }
 
+    @Test fun browserOnlyOpensValidHttpsApkUrlsWithoutCredentials() {
+        val opened = mutableListOf<String>()
+        val httpUrl = server.url("/package.apk").toString()
+        for (invalid in listOf(httpUrl, "", "https:/package.apk", "file:///package.apk",
+            apkUrl.replace("https://", "https://user@"))) {
+            openUpdateInBrowser(invalid, opened::add)
+            assertTrue("Unexpected browser launch for $invalid", opened.isEmpty())
+        }
+        openUpdateInBrowser(apkUrl, opened::add)
+        assertEquals(listOf(apkUrl), opened)
+    }
+
     @Test fun installerUnavailableOrDeniedOffersOnlyExplicitHttpsDownloads() = runTest {
         val opened = mutableListOf<String>()
         for (failure in listOf(null, SecurityException(), IllegalStateException())) {
@@ -590,6 +602,9 @@ class JituoUpdateTest {
             val invalid = blocked.copy(ready = ready.copy(apkUrl = server.url("/").toString()))
             assertNull(updateHttpsUrl(invalid.ready.apkUrl))
             updates.downloadInBrowser(invalid) { fail("HTTP") }
+            val stale = blocked.copy(ready = blocked.ready.copy(attempt = blocked.ready.attempt + 1))
+            updates.downloadInBrowser(stale) { fail("stale HTTPS action") }
+            assertEquals(blocked, updates.state.value)
             updates.downloadInBrowser(blocked, opened::add)
         }
         assertEquals(listOf(apkUrl, apkUrl, apkUrl), opened)
@@ -625,6 +640,22 @@ class JituoUpdateTest {
         assertEquals(listOf(initial.file), installs)
         assertEquals(UpdateState.Idle, updates.state.value)
         assertEquals(2, server.requestCount)
+    }
+
+    @Test fun browserCancellationPropagatesAndConsumesTheChoiceOnce() = runTest {
+        val updates = verifiedUpdate()
+        val ready = updates.state.value as UpdateState.Ready
+        updates.installWhenResumed(ready, { false }, { throw SecurityException() }, { fail() })
+        val blocked = updates.state.value as UpdateState.Blocked
+        val cancellation = CancellationException("browser cancelled")
+        try {
+            updates.downloadInBrowser(blocked) { throw cancellation }
+            fail("expected browser cancellation")
+        } catch (cancelled: CancellationException) {
+            assertSame(cancellation, cancelled)
+        }
+        assertEquals(UpdateState.Idle, updates.state.value)
+        updates.downloadInBrowser(blocked) { fail("replayed browser choice") }
     }
 
     @Test fun postponeMissingBrowserAndCancellationLeaveNoPendingPermission() = runTest {
