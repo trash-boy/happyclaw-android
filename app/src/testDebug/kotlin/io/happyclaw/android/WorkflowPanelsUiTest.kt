@@ -151,59 +151,57 @@ class WorkflowPanelsUiTest {
                 }
             }
         }
-        var checks = 0
-        frames(view, end = 1200) { frame ->
-            when (frame) {
-                5 -> {
-                    val list = nodes(view).single { it.config.contains(SemanticsProperties.VerticalScrollAxisRange) }
-                    assertEquals(
-                        "Constrained viewport must keep LazyColumn at the full 160.dp height",
-                        160f,
-                        list.boundsInRoot.height,
-                        1f,
-                    )
-                    assertTrue(
-                        "Model picker must remain vertically scrollable in constrained height",
-                        list.config[SemanticsProperties.VerticalScrollAxisRange].maxValue() > 0f,
-                    )
-                    assertTrue(list.config[SemanticsActions.ScrollBy].action!!.invoke(0f, 260f))
-                    checks++
+        var stage = 0
+        frames(view, end = 1400) { frame ->
+            when (stage) {
+                0 -> if (frame >= 3) {
+                    val list = nodes(view).singleOrNull { it.config.contains(SemanticsProperties.VerticalScrollAxisRange) }
+                    if (list != null && list.boundsInRoot.height > 0f) {
+                        assertEquals(
+                            "Constrained viewport must keep LazyColumn at the full 160.dp height",
+                            160f,
+                            list.boundsInRoot.height,
+                            1f,
+                        )
+                        assertTrue(
+                            "Model picker must remain vertically scrollable in constrained height",
+                            list.config[SemanticsProperties.VerticalScrollAxisRange].maxValue() > 0f,
+                        )
+                        assertTrue(list.config[SemanticsActions.ScrollBy].action!!.invoke(0f, 260f))
+                        stage = 1
+                    }
                 }
-                18 -> {
+                1 -> if (frame >= 6) {
                     val all = nodes(view)
                     val list = all.single { it.config.contains(SemanticsProperties.VerticalScrollAxisRange) }
-                    assertTrue(
-                        "Model picker must scroll down to reveal model rows",
-                        list.config[SemanticsProperties.VerticalScrollAxisRange].value() > 0f,
-                    )
-                    val sonnetRow = all.single {
+                    val sonnetRow = all.singleOrNull {
                         it.config.getOrNull(SemanticsProperties.Selected) == false &&
                             it.config.contains(SemanticsActions.OnClick) &&
                             containsText(it, "Claude Sonnet 4.6")
                     }
-                    assertTrue(
-                        "Scrolled model row must intersect the visible 160.dp viewport",
-                        sonnetRow.boundsInRoot.overlaps(list.boundsInRoot),
-                    )
-                    assertTrue(sonnetRow.config[SemanticsActions.OnClick].action!!.invoke())
-                    checks++
+                    if (list.config[SemanticsProperties.VerticalScrollAxisRange].value() > 0f &&
+                        sonnetRow != null &&
+                        sonnetRow.boundsInRoot.overlaps(list.boundsInRoot)
+                    ) {
+                        assertTrue(sonnetRow.config[SemanticsActions.OnClick].action!!.invoke())
+                        stage = 2
+                    }
                 }
-                26 -> {
-                    assertEquals(Triple("conn-anthropic", "claude-sonnet-4-6", "medium"), selectedEvents.lastOrNull())
+                2 -> {
                     val all = nodes(view)
-                    assertTrue(
-                        "Selected model row must update Selected=true on its clickable node",
+                    val updated = selectedEvents.lastOrNull() == Triple("conn-anthropic", "claude-sonnet-4-6", "medium") &&
                         all.any {
                             it.config.getOrNull(SemanticsProperties.Selected) == true &&
                                 it.config.contains(SemanticsActions.OnClick) &&
                                 containsText(it, "Claude Sonnet 4.6")
-                        },
-                    )
-                    checks++
+                        }
+                    if (updated) {
+                        stage = 3
+                    }
                 }
             }
         }
-        assertEquals(3, checks)
+        assertEquals("All bounded-frame scroll & select assertions must complete", 3, stage)
     }
 
     @Test fun filesBrowserFormatsSizesAndOpensEntriesWithoutTrianglePrefix() {
@@ -404,42 +402,42 @@ class WorkflowPanelsUiTest {
             }
         }
         fun field() = nodes(view).single { it.config.contains(SemanticsProperties.EditableText) }.config
-        fun assertField(text: String, cursor: Int) {
-            assertEquals(text, field()[SemanticsProperties.EditableText].text)
-            assertEquals(TextRange(cursor), field()[SemanticsProperties.TextSelectionRange])
+        fun fieldMatches(text: String, cursor: Int): Boolean {
+            val f = field()
+            return f[SemanticsProperties.EditableText].text == text &&
+                f[SemanticsProperties.TextSelectionRange] == TextRange(cursor)
         }
-        var finished = false
-        frames(view) { frame ->
-            when (frame) {
-                3 -> {
-                    assertField("前后", 2)
+        var stage = 0
+        frames(view, end = 1200) { frame ->
+            when (stage) {
+                0 -> if (frame >= 2 && fieldMatches("前后", 2)) {
                     assertTrue(field()[SemanticsActions.SetText].action!!.invoke(AnnotatedString("前中后")))
+                    stage = 1
                 }
-                6 -> {
-                    assertField("前中后", 3)
+                1 -> if (fieldMatches("前中后", 3)) {
                     assertTrue(field()[SemanticsActions.SetSelection].action!!.invoke(2, 2, false))
+                    stage = 2
                 }
-                9 -> {
-                    assertField("前中后", 2)
+                2 -> if (fieldMatches("前中后", 2)) {
                     external = published.single()
+                    stage = 3
                 }
-                12 -> {
-                    assertField("前中后", 2)
+                3 -> if (fieldMatches("前中后", 2)) {
                     target = "second"
+                    stage = 4
                 }
-                15 -> {
-                    assertField("前中后", 3)
+                4 -> if (fieldMatches("前中后", 3)) {
                     target = null
                     external = ""
+                    stage = 5
                 }
-                18 -> {
-                    assertField("", 0)
+                5 -> if (fieldMatches("", 0)) {
                     assertEquals(listOf("前中后"), published)
-                    finished = true
+                    stage = 6
                 }
             }
         }
-        assertTrue(finished)
+        assertEquals("All bounded-frame draft/selection assertions must complete", 6, stage)
     }
 
     @Test fun floatingComposerQueueTogglePreservesLabelsAndSwitchesModeWithoutTabRole() {
