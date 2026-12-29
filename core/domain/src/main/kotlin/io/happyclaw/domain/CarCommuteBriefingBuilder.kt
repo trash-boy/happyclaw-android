@@ -24,6 +24,9 @@ data class BriefingInboxItem(
 object CarCommuteBriefingBuilder {
     private data class Report(val task: String, val title: String, val text: String, val time: Instant)
 
+    private val ChatMessage.resolvedRunId: String?
+        get() = automationRunId?.takeIf { it.isNotBlank() } ?: automation?.runId
+
     fun build(
         automations: List<AutomationItem> = emptyList(),
         runs: Map<String, List<AutomationRunRecord>> = emptyMap(),
@@ -60,7 +63,7 @@ object CarCommuteBriefingBuilder {
         // Older servers expose scheduled results only in the session timeline. Never read prompts.
         for (message in messages) {
             if (message.sourceKind != "scheduled_task_result" || message.isHiddenFollowUpInTimeline) continue
-            if ((message.automationRunId ?: message.automation?.runId) in knownRuns) continue
+            if (message.resolvedRunId in knownRuns) continue
             val origin = message.automation
             val task = origin?.id?.takeIf { it.isNotBlank() } ?: origin?.name?.takeIf { it.isNotBlank() } ?: message.chatJid
             val title = names[task] ?: origin?.name.orEmpty().ifBlank { "定时任务" }
@@ -126,7 +129,7 @@ object CarCommuteBriefingBuilder {
             }
         }
         val results = messages.filter { it.sourceKind == "scheduled_task_result" &&
-            (it.automationRunId ?: it.automation?.runId) !in outside && arrived(it.displayTimestamp) }
+            it.resolvedRunId !in outside && arrived(it.displayTimestamp) }
         return build(workItems = pending) + build(tasks, recent, results, failures)
     }
 

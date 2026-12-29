@@ -50,6 +50,19 @@ class CarCommuteBriefingBuilderTest {
         assertTrue(builder.duringRest(end, end + 1, emptyList(), listOf(morning), runs, messages).isEmpty())
     }
 
+    @Test fun restUsesNestedRunIdWhenTheTopLevelIdIsBlank() {
+        val end = java.time.Instant.parse(late).toEpochMilli()
+        val muted = AutomationRunRecord("muted", "success", finishedAt = late, silenced = true)
+        val old = AutomationRunRecord("old", "success", finishedAt = early)
+        fun wake(message: ChatMessage) = builder.duringRest(end - 1000, end, emptyList(), listOf(morning),
+            mapOf(morning.id to listOf(muted, old)), listOf(message))
+        assertTrue(wake(result("muted", "静默结果").copy(automationRunId = "")).isEmpty())
+        assertTrue(wake(result("old", "过期结果").copy(automationRunId = " ")).isEmpty())
+        val fresh = result("new", "本次简报").copy(automationRunId = "")
+        assertEquals("最新简报，研发晨报。本次简报。", wake(fresh).single().speech)
+        assertTrue(wake(fresh.copy(automationRunId = "muted")).isEmpty())
+    }
+
     @Test fun cleansFormattingAndLinksWithoutReadingCodeOrSwallowingFollowingSentences() {
         val url = "https://example.org/" + "x".repeat(200)
         val raw = "# **早安**\n> - [构建]($url) `通过`\n```kt\nsecret()\n```\n1. 详情 $url。请查收。\n~~~js\ncode\n~~~"
