@@ -115,6 +115,7 @@ class WorkflowStore(
     private val unauthorized: suspend () -> Unit,
     private val onMutation: () -> Unit = {},
     private val clockMs: () -> Long = System::currentTimeMillis,
+    private val refreshWorkItems: suspend () -> Unit = {},
     private val text: (Int) -> String = { "" },
 ) {
     private var imageLoader: Pair<String, CachedMarkdownImageLoader>? = null
@@ -471,10 +472,14 @@ class WorkflowStore(
             }
             try {
                 edit(key) { it.copy(loading = true, error = null) }
-                var trailing = false
+                var loadOlder = older
+                // A failed initial read never reached metadata. Fetch it on the first successful
+                // latest page, but don't repeat it for pagination or subsequent gap checks.
+                var historyOnly = older
                 while (true) {
                     try {
-                        loadPage(older = older && !trailing, historyOnly = trailing)
+                        loadPage(older = loadOlder, historyOnly = historyOnly)
+                        historyOnly = true
                     } catch (e: CancellationException) { throw e }
                     catch (e: Exception) {
                         e.rethrowIfCancellation()
@@ -492,7 +497,7 @@ class WorkflowStore(
                     if (generation != requestGeneration || state().identity != identity || service() !== api ||
                         !canRefreshHistory(key, beforeBootstrap)) break
                     load.pendingLatest = false
-                    trailing = true
+                    loadOlder = false
                 }
             } finally {
                 if (sessionLoads[key] === load) {
@@ -1002,8 +1007,7 @@ class WorkflowStore(
             guarded { api.runAutomation(item.id) }
             val automations = guarded { api.automations() }
             update { it.copy(data = it.data.copy(automations = automations)) }
-            val items = guarded { api.workItems() }
-            work { it.copy(workItems = items) }
+            refreshWorkItems()
         } else work { it.copy(workItems = it.workItems + WorkItem(UUID.randomUUID().toString(), item.name, "running", summary = item.prompt)) }
     }
     fun save(item: AutomationItem, create: Boolean) = command("automation:save") {

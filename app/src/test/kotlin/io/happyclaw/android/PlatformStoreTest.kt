@@ -36,6 +36,7 @@ class PlatformStoreTest {
         override suspend fun agents() = emptyList<AgentProfile>()
         var automationList = emptyList<AutomationItem>()
         override suspend fun automations(): List<AutomationItem> { hit("automations"); return automationList }
+        override suspend fun runAutomation(id: String) = hit("run:$id")
         override fun close() {}
         override suspend fun messages(ws: String, sid: String, before: String?, beforeSequence: Long?): HappyClawApiClient.MessagesPage { hit("messages:$ws"); return HappyClawApiClient.MessagesPage(messageLists[ws].orEmpty(), false) }
         override suspend fun trace(key: String, turn: String): TurnTraceData { hit("trace"); return TurnTraceData(turn, steps = listOf(StreamingStep("question", StepKind.tool, toolName = "AskUserQuestion", questions = listOf(StepQuestion("Choose?", options = listOf("A", "B")))))) }
@@ -342,6 +343,35 @@ class PlatformStoreTest {
             assertEquals(updated, app.state.value.platform.workDetails[updated.id])
             assertNull(api.calls["approve"])
             assertNull(api.calls["stop"])
+        }
+    }
+
+    @Test fun postRunRefreshPreservesSocketChangesAndNeverReplaysTheRun() = runTest {
+        val api = Fake()
+        val item = HappyClawFixtures.automations.first()
+        api.automationList = listOf(item)
+        val gate = CompletableDeferred<Unit>()
+        api.gate = { if (it == "workItems") gate.await() }
+        AppStore(MemoryCredentials(), MemoryAppearance(), { _, _ -> api }, MemorySnapshots(),
+            scope = CoroutineScope(SupervisorJob() + StandardTestDispatcher(testScheduler)),
+            autoRestore = false).use { app ->
+            app.signIn("https://claw.example", "alice", "pw"); advanceUntilIdle()
+            app.workflows.run(item); runCurrent()
+            assertEquals(1, api.calls["workItems"])
+            assertNull(app.workflows.run(item))
+            val updated = api.work.copy(status = "ended", stage = "ended")
+            val created = api.work.copy(id = "created")
+            app.platforms.handle(HappyClawSocketEvent.WorkItemUpdated(updated))
+            app.platforms.handle(HappyClawSocketEvent.WorkItemUpdated(created))
+            app.onBackground(); app.onForeground()
+            gate.complete(Unit); advanceUntilIdle()
+
+            assertEquals(1, api.calls["run:${item.id}"])
+            assertEquals(1, api.calls["workItems"])
+            assertEquals(listOf(updated, created), app.state.value.workflow.workItems)
+            assertEquals(mapOf(updated.id to updated, created.id to created), app.state.value.platform.workDetails)
+            assertTrue(app.state.value.workflow.busy.isEmpty())
+            assertNull(app.state.value.workflow.error)
         }
     }
 
