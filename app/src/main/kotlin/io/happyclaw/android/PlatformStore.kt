@@ -79,6 +79,8 @@ class PlatformStore(
     private suspend fun <T> fetch(block: suspend (AppService) -> T): T { val value = block(checkNotNull(service())); currentCoroutineContext().ensureActive(); return value }
     private fun <T> load(cap: ServerCapability, force: Boolean, demo: () -> T, read: suspend (AppService) -> T, apply: (T) -> Unit): Job? {
         val key = cap.name
+        // The overview would otherwise fetch Vault metadata before the user opens it.
+        if (cap == ServerCapability.credentials && state().vaultConfirmationRequired) return null
         if (state().isDemo && cap in state().platform.loaded) return null
         if (cap in state().workflow.unsupported) return null
         val ttl = if (cap in setOf(ServerCapability.skills, ServerCapability.mcpServers, ServerCapability.plugins, ServerCapability.channelAccounts)) 45_000 else 30_000

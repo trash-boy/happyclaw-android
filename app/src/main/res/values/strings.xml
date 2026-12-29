@@ -1,5 +1,12 @@
 <resources>
     <string name="server_unsupported">当前服务端版本不支持</string>
+    <string name="cleartext_title">连接未加密</string>
+    <string name="cleartext_connection">%1$s 使用明文 HTTP 和 WebSocket。网络中的其他人可能窃取或篡改密码、配对码、会话凭证和消息。建议改用 HTTPS。\n\n继续后，此设备将记住对该主机和端口的信任，适用于所有账号和路径。</string>
+    <string name="cleartext_trust">信任并连接</string>
+    <string name="cleartext_vault">%1$s 使用明文 HTTP。查看、保存或同步密码库时，密码、密钥和验证码可能被窃取或篡改。是否允许本次会话访问密码库？</string>
+    <string name="cleartext_open_vault">允许本次会话访问</string>
+    <string name="cleartext_audio">录音将通过明文 HTTP 上传至 %1$s 进行转写，可能被他人窃听或篡改。取消将丢弃本次录音。</string>
+    <string name="cleartext_upload">仅上传本次录音</string>
     <string name="app_name">HappyClaw</string>
     <string name="car_app_name">小氪助手</string>
     <string name="car_settings">设置</string>

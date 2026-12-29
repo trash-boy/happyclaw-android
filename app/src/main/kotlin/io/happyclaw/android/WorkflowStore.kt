@@ -116,6 +116,7 @@ class WorkflowStore(
     private val onMutation: () -> Unit = {},
     private val clockMs: () -> Long = System::currentTimeMillis,
     private val text: (Int) -> String = { "" },
+    private val confirmAudioUpload: suspend (String) -> Boolean = { false },
 ) {
     private var imageLoader: Pair<String, CachedMarkdownImageLoader>? = null
     internal fun markdownImageLoader(context: android.content.Context): MarkdownImageLoader {
@@ -543,6 +544,7 @@ class WorkflowStore(
         mimeType: String = "audio/wav",
         language: String? = null,
         expectedGeneration: Long = generation,
+        expectedTarget: String? = state().composerKey(),
     ): AudioTranscribeResponse {
         if (generation != expectedGeneration) throw CancellationException("Dictation session changed")
         val requestGeneration = expectedGeneration
@@ -550,7 +552,19 @@ class WorkflowStore(
         val api = service() ?: throw HappyClawApiError.UnsupportedEndpoint(ServerCapability.audioTranscribe)
         fun isCurrentRequest(): Boolean =
             generation == requestGeneration && state().identity == requestIdentity && service() === api
+        val caller = currentCoroutineContext()
+        caller.ensureActive()
         val deferred = scope().async(start = CoroutineStart.UNDISPATCHED) {
+            state().cleartextOrigin?.let { origin ->
+                if (!confirmAudioUpload(origin)) throw AudioUploadDeclined()
+            }
+            // The dialog result can be queued while its recording controller is being disposed.
+            caller.ensureActive()
+            ensureActive()
+            if (!isCurrentRequest() || (expectedTarget != null &&
+                    dictationTarget(expectedTarget, requestGeneration, state().composerKey()) == null)) {
+                throw CancellationException("Dictation session changed")
+            }
             api.transcribeAudio(audioBytes, fileName, mimeType, language)
         }
         return try {

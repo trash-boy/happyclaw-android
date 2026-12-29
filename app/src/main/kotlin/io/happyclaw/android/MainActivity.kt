@@ -18,6 +18,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.runtime.*
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.platform.LocalUriHandler
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.Modifier
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -45,6 +46,7 @@ internal fun Context.canUseGmsBarcodeScanner(): Boolean {
 
 class AppViewModel(private val store: AppStore) : ViewModel() {
     fun vaultStore() = store.vaultStore()
+    fun confirmVaultAccess(identity: Long, origin: String) = store.confirmVaultAccess(identity, origin)
     val platforms = store.platforms
     val workflows = store.workflows
     val state = store.state
@@ -60,8 +62,6 @@ class AppViewModel(private val store: AppStore) : ViewModel() {
     fun reconnect() { store.reconnect(); refresh() }
     fun updateAppearance(value: AppearancePreferences) = store.updateAppearance(value)
     fun incomingURL(raw: String) = store.handleIncomingURL(raw)
-    fun confirmPairing() { store.confirmPairing() }
-    fun dismissPairing() = store.dismissPairing()
     fun scannerFailed() = store.showScannerError()
     fun dismissBanner() = store.dismissBanner()
     // TODO: Implement Android Credential Manager passkeys through kit.PasskeyProvider.
@@ -164,12 +164,31 @@ class MainActivity : ComponentActivity() {
                             }
                         }
                         if (updates != null) JituoUpdateHost(updates)
-                        state.pendingPairing?.let { link ->
-                            AppAlertDialog(onDismissRequest = model::dismissPairing,
-                                title = { Text(androidx.compose.ui.res.stringResource(R.string.pair_title)) },
-                                text = { Text(androidx.compose.ui.res.stringResource(R.string.pair_message, link.serverURL)) },
-                                confirmButton = { TextButton(onClick = model::confirmPairing) { Text(androidx.compose.ui.res.stringResource(R.string.pair_confirm)) } },
-                                dismissButton = { TextButton(onClick = model::dismissPairing) { Text(androidx.compose.ui.res.stringResource(R.string.cancel)) } })
+                        val prompt = state.cleartextPrompt
+                        if (prompt != null) key(prompt) {
+                            CleartextWarning(
+                                prompt.origin,
+                                if (prompt.audioUpload) CleartextAction.UploadAudio else CleartextAction.Connect,
+                                onDismiss = { store.answerCleartext(prompt, false) },
+                                onConfirm = { store.answerCleartext(prompt, true) },
+                            )
+                        } else state.pendingPairing?.let { link ->
+                            key(link) {
+                                val dismiss = { store.dismissPairing(link) }
+                                AppAlertDialog(onDismissRequest = dismiss,
+                                    title = { Text(androidx.compose.ui.res.stringResource(R.string.pair_title)) },
+                                    text = { Text(androidx.compose.ui.res.stringResource(R.string.pair_message, link.serverURL)) },
+                                    confirmButton = {
+                                        TextButton(onClick = { store.confirmPairing(link) }, modifier = Modifier.testTag("pairing_confirm")) {
+                                            Text(androidx.compose.ui.res.stringResource(R.string.pair_confirm))
+                                        }
+                                    },
+                                    dismissButton = {
+                                        TextButton(onClick = dismiss, modifier = Modifier.testTag("pairing_cancel")) {
+                                            Text(androidx.compose.ui.res.stringResource(R.string.cancel))
+                                        }
+                                    })
+                            }
                         }
                     }
                 }

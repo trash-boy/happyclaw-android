@@ -169,6 +169,86 @@ class CarDictationTest {
         assertTrue(messages.isEmpty())
     }
 
+    @Test fun cleartextUploadsRequireSeparateConsentForEveryRecordingAndDiscardOnCancel() = runTest {
+        val store = newStore()
+        store.signIn("nas.local:3000", "alice", "pw"); runCurrent()
+        store.answerCleartext(store.state.value.cleartextPrompt!!, true); advanceUntilIdle()
+        val messages = mutableListOf<Int>()
+        for (allow in listOf(false, true)) {
+            val file = createTempAudioFile()
+            val controller = interruptionController(store, FakeCarAudioRecorder(file), messages)
+            controller.startRecording(key, store.workflows.generation)
+            if (allow) advanceTimeBy(60_001L) else controller.stopAndTranscribe()
+            advanceUntilIdle()
+            val prompt = checkNotNull(store.state.value.cleartextPrompt)
+            assertTrue(prompt.audioUpload)
+            assertEquals("http://nas.local:3000", prompt.origin)
+            assertFalse(file.exists())
+            assertNull(api.lastAudioBytes)
+            store.answerCleartext(prompt, allow); advanceUntilIdle()
+            assertNull(store.state.value.cleartextPrompt)
+            assertEquals(allow, api.lastAudioBytes != null)
+            assertEquals(CarDictationPhase.Idle, controller.uiState.value.phase)
+            assertTrue(messages.isEmpty())
+        }
+        assertEquals(api.transcribeResponse.text, store.state.value.activeChat().draft)
+    }
+
+    @Test fun cancellingRecordingBeforeQueuedConsentResumesDoesNotUpload() = runTest {
+        val store = newStore()
+        store.signIn("http://nas.local", "alice", "pw"); runCurrent()
+        store.answerCleartext(store.state.value.cleartextPrompt!!, true); advanceUntilIdle()
+        val messages = mutableListOf<Int>()
+        val file = createTempAudioFile()
+        val controller = interruptionController(store, FakeCarAudioRecorder(file), messages)
+        controller.startRecording(key, store.workflows.generation)
+        controller.stopAndTranscribe(); runCurrent()
+        val prompt = checkNotNull(store.state.value.cleartextPrompt)
+        store.answerCleartext(prompt, true)
+        controller.cancel()
+        advanceUntilIdle()
+        assertNull(store.state.value.cleartextPrompt)
+        assertNull(api.lastAudioBytes)
+        assertFalse(file.exists())
+        assertEquals(CarDictationPhase.Idle, controller.uiState.value.phase)
+        assertEquals("", store.state.value.activeChat().draft)
+        assertTrue(messages.isEmpty())
+    }
+
+    @Test fun changingChatWhileWaitingForConsentDiscardsRecordingBeforeUpload() = runTest {
+        val store = newStore()
+        store.signIn("http://nas.local", "alice", "pw"); runCurrent()
+        store.answerCleartext(checkNotNull(store.state.value.cleartextPrompt), true); advanceUntilIdle()
+        val messages = mutableListOf<Int>()
+        val file = createTempAudioFile()
+        val controller = interruptionController(store, FakeCarAudioRecorder(file), messages)
+        controller.startRecording(key, store.workflows.generation)
+        controller.stopAndTranscribe(); runCurrent()
+        val prompt = checkNotNull(store.state.value.cleartextPrompt)
+        assertTrue(prompt.audioUpload)
+        store.selectSession(ws, "s2")
+        store.answerCleartext(prompt, true); advanceUntilIdle()
+        assertNull(store.state.value.cleartextPrompt)
+        assertNull(api.lastAudioBytes)
+        assertFalse(file.exists())
+        assertEquals(CarDictationPhase.Idle, controller.uiState.value.phase)
+        assertEquals(listOf(R.string.car_voice_changed), messages)
+    }
+
+    @Test fun signingOutCancelsPendingAudioConsentAndStaleApprovalCannotUpload() = runTest {
+        val store = newStore()
+        store.signIn("http://example.test", "alice", "pw"); runCurrent()
+        store.answerCleartext(store.state.value.cleartextPrompt!!, true); advanceUntilIdle()
+        val upload = async { store.workflows.transcribeDictationAudio(byteArrayOf(1)) }
+        runCurrent()
+        val prompt = checkNotNull(store.state.value.cleartextPrompt)
+        store.signOut()
+        store.answerCleartext(prompt, true); advanceUntilIdle()
+        assertTrue(upload.isCancelled)
+        assertNull(api.lastAudioBytes)
+        assertNull(store.state.value.cleartextPrompt)
+    }
+
     @Test
     fun maxDurationSafetyCapAutoStopsRecordsAndCleansTempFile() = runTest {
         val store = signedInStore()

@@ -20,9 +20,9 @@ class HappyClawWebSocketClient(
     private val sleep: suspend (Long) -> Unit = { delay(it) },
     private val clock: () -> Long = System::currentTimeMillis,
 ) : Closeable {
-    private val baseUrl = HappyClawApiClient(baseURL).use { it.baseUrl }
-    private val client =
-        client.newBuilder().pingInterval(pingIntervalMillis, TimeUnit.MILLISECONDS).build()
+    private val baseUrl = ServerUrl.connection(baseURL)
+    private val client = client.newBuilder().followRedirects(false)
+        .pingInterval(pingIntervalMillis, TimeUnit.MILLISECONDS).build()
     private val lock = Any()
     private var activeSocket: ActiveSocket? = null
     private var runner: Job? = null

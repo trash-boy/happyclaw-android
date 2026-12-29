@@ -55,7 +55,7 @@ internal fun platformHubLayout(
             val visible = FeatureRegistry.features(category).filter { descriptor ->
                 descriptor.platformDestination != PlatformDestination.voiceInput &&
                     (descriptor.platformDestination != PlatformDestination.credentials ||
-                        (state.isDemo || ServerCapability.credentials in state.platform.loaded) &&
+                        (state.isDemo || state.cleartextOrigin != null || ServerCapability.credentials in state.platform.loaded) &&
                         state.currentUser?.role != "guest" &&
                         ServerCapability.credentials !in state.workflow.unsupported) &&
                     (query.isBlank() ||
@@ -84,7 +84,7 @@ internal fun PlatformHubContent(
     jituo: Boolean = LocalCarMode.current,
 ) {
     val diagnosticsTitle = stringResource(R.string.platform_diagnostics)
-    val layout = remember(state.isDemo, state.currentUser?.role, state.platform.loaded, state.workflow.unsupported, query, jituo) {
+    val layout = remember(state.isDemo, state.cleartextOrigin, state.currentUser?.role, state.platform.loaded, state.workflow.unsupported, query, jituo) {
         platformHubLayout(state, query, jituo)
     }
     var developerExpanded by rememberSaveable { mutableStateOf(false) }

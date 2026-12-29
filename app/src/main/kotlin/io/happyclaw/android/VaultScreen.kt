@@ -66,9 +66,16 @@ internal fun VaultClipboardFocus(clipboard: VaultClipboard? = LocalContext.curre
 /** No plaintext goes through Compose saved state, AppState, or a persistence repository. */
 @Composable
 internal fun VaultScreen(model: AppViewModel, identity: Long, back: () -> Unit) {
+    val appState by model.state.collectAsState()
+    if (appState.identity != identity) return
+    if (appState.vaultConfirmationRequired) {
+        val origin = checkNotNull(appState.cleartextOrigin)
+        CleartextWarning(origin, CleartextAction.OpenVault,
+            onDismiss = back, onConfirm = { model.confirmVaultAccess(identity, origin) })
+        return
+    }
     val store = remember(identity) { model.vaultStore() }
     val state by store.state.collectAsState()
-    val appState by model.state.collectAsState()
     val context = LocalContext.current
     val view = LocalView.current
     val lifecycle = LocalLifecycleOwner.current.lifecycle

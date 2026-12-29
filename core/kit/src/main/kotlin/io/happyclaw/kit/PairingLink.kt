@@ -34,11 +34,10 @@ data class HCPairingLink(val serverURL: String, val code: String) {
                     fun normalized(value: String?): HttpUrl? =
                         value
                             ?.trim()
-                            ?.trimEnd('/')
                             ?.takeIf {
                                 it.startsWith("http://", true) || it.startsWith("https://", true)
                             }
-                            ?.toHttpUrlOrNull()
+                            ?.let(ServerUrl::connectionOrNull)
                     val server = query.firstOrNull { it.first == "server" }?.second
                     val url =
                         when (scheme) {
@@ -54,18 +53,13 @@ data class HCPairingLink(val serverURL: String, val code: String) {
                             "https" ->
                                 normalized(server)
                                     ?: if (uri.path.orEmpty().lowercase().startsWith("/pair"))
-                                        raw.trim()
-                                            .toHttpUrlOrNull()
-                                            ?.newBuilder()
-                                            ?.encodedPath("/")
-                                            ?.query(null)
-                                            ?.fragment(null)
-                                            ?.build()
+                                        normalized(raw)?.newBuilder()?.encodedPath("/")?.build()
                                     else null
                             else -> null
                         } ?: return null
                     HCPairingLink(url.toString().trimEnd('/'), code)
                 }
+                .onFailure { it.rethrowIfCancellation() }
                 .getOrNull()
 
         fun formatHostDisplay(raw: String): String {

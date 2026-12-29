@@ -299,6 +299,7 @@ internal class CarDictationSessionController(
                     mimeType = recorded.mimeType,
                     language = localeLanguage(),
                     expectedGeneration = generation,
+                    expectedTarget = originalTarget,
                 )
                 if (current !== capture) return@launch
                 val transcript = response.text.trim()
@@ -307,11 +308,13 @@ internal class CarDictationSessionController(
                     !store.appendDictation(originalTarget, generation, transcript, currentTarget()) ->
                         onNotifyMessage(R.string.car_voice_changed)
                 }
+            } catch (_: AudioUploadDeclined) {
+                // The user cancelled the HTTP warning. Discard the recording without an error.
             } catch (e: CancellationException) {
-                if (!currentCoroutineContext().isActive) throw e
-                if (current === capture) {
+                if (currentCoroutineContext().isActive && current === capture) {
                     onNotifyMessage(R.string.car_voice_changed)
                 }
+                throw e
             } catch (_: HappyClawApiError.UnsupportedEndpoint) {
                 if (current === capture) {
                     onFallbackToKeyboard()

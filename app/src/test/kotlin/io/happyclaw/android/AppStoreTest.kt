@@ -27,7 +27,8 @@ class AppStoreTest {
     private var socketError: Exception? = null
     private val socketEvents = MutableSharedFlow<Boolean>()
 
-    private fun TestScope.store(autoRestore: Boolean = false, factory: ((String, String?) -> AppService)? = null, monitor: NetworkMonitor? = null) = AppStore(
+    private fun TestScope.store(autoRestore: Boolean = false, factory: ((String, String?) -> AppService)? = null,
+        monitor: NetworkMonitor? = null, trust: CleartextTrust = MemoryCleartextTrust()) = AppStore(
         credentials, appearance, factory ?: { _, _ -> creates++; service }, snapshots,
         socketFactory = { sockets++; object : AppSocket {
             override val events = flow { socketError?.let { throw it }; emitAll(socketEvents.map { if (it) HappyClawSocketEvent.Connected else HappyClawSocketEvent.Disconnected(null) }) }
@@ -35,7 +36,7 @@ class AppStoreTest {
             override fun reconnect() { socketReconnects++ }
         } },
         scope = CoroutineScope(SupervisorJob() + StandardTestDispatcher(testScheduler)), autoRestore = autoRestore,
-        networkMonitor = monitor,
+        networkMonitor = monitor, cleartextTrust = trust,
     ).also { stores += it }
 
     @After fun cleanUp() { stores.forEach { it.close() } }
@@ -161,6 +162,293 @@ class AppStoreTest {
         assertNull(store.state.value.mfaChallenge)
         assertNull(service.mfaArguments)
         assertTrue(service.closes > 0)
+    }
+
+    @Test fun cleartextLoginBlocksUntilExplicitApprovalAndTrustIsScopedToOrigin() = runTest {
+        val trust = MemoryCleartextTrust()
+        val store = store(trust = trust)
+        store.signIn("HTTP://NAS.local:80/root", "alice", "pw"); runCurrent()
+        val first = checkNotNull(store.state.value.cleartextPrompt)
+        assertEquals("http://nas.local", first.origin)
+        assertFalse(first.audioUpload)
+        store.answerCleartext(first, false); runCurrent()
+        assertFalse(trust.contains(first.origin))
+        assertNull(service.loginArguments)
+        assertNull(credentials.value)
+        assertEquals(ConnectionState.signedOut, store.state.value.connection)
+        store.signIn("nas.local", "alice", "pw"); runCurrent()
+        val second = checkNotNull(store.state.value.cleartextPrompt)
+        store.answerCleartext(first, true); runCurrent()
+        assertEquals(0, creates)
+        assertEquals(0, sockets)
+        store.answerCleartext(second, true); store.answerCleartext(second, true); advanceUntilIdle()
+        assertTrue(trust.contains(first.origin))
+        assertEquals("alice" to "pw", service.loginArguments)
+        assertEquals(1, sockets)
+        store.signIn("http://NAS.local:80/other", "alice", "pw"); advanceUntilIdle()
+        assertNull(store.state.value.cleartextPrompt)
+        assertEquals("http://nas.local/other", credentials.value?.serverURL)
+        for (other in listOf("http://nas.local:8080", "http://other.local")) {
+            store.signIn(other, "alice", "pw"); runCurrent()
+            val prompt = checkNotNull(store.state.value.cleartextPrompt)
+            assertEquals(other, prompt.origin)
+            store.answerCleartext(prompt, false); runCurrent()
+        }
+        assertEquals(2, creates)
+        assertEquals(2, sockets)
+    }
+
+    @Test fun httpMfaRequiresTrustAndCannotPreapproveVaultDuringLogin() = runTest {
+        val store = store()
+        service.loginResult = LoginOutcome.MfaRequired("challenge")
+        store.signIn("nas.local", "alice", "pw"); runCurrent()
+        val prompt = checkNotNull(store.state.value.cleartextPrompt)
+        assertNull(store.state.value.cleartextOrigin)
+        assertNull(store.state.value.mfaChallenge)
+        assertEquals(0, creates)
+        store.answerCleartext(prompt, true); advanceUntilIdle()
+        assertEquals("challenge", store.state.value.mfaChallenge)
+        store.confirmVaultAccess(store.state.value.identity, prompt.origin)
+        assertFalse(store.state.value.vaultConfirmed)
+        service.mfaError = CancellationException("cancelled")
+        val cancelled = store.submitTwoFactor("123456"); advanceUntilIdle()
+        assertTrue(cancelled.isCancelled)
+        assertEquals(ConnectionState.signedOut, store.state.value.connection)
+        assertNull(store.state.value.authError)
+        assertNull(credentials.value)
+        assertEquals(0, sockets)
+        service.mfaError = null
+        store.submitTwoFactor("123456"); advanceUntilIdle()
+        assertNull(store.state.value.cleartextPrompt)
+        assertTrue(store.state.value.vaultConfirmationRequired)
+        assertEquals(prompt.origin, credentials.value?.serverURL)
+        assertEquals(1, sockets)
+    }
+
+    @Test fun publicTlsSupersedesAnOutstandingHttpLoginWithoutGrantingTrust() = runTest {
+        val trust = MemoryCleartextTrust()
+        val store = store(trust = trust)
+        val old = store.signIn("http://claw.example:8443", "alice", "old"); runCurrent()
+        val prompt = checkNotNull(store.state.value.cleartextPrompt)
+        store.signIn("claw.example:8443/path", "alice", "new"); advanceUntilIdle()
+        store.answerCleartext(prompt, true); runCurrent()
+        assertTrue(old.isCancelled)
+        assertFalse(trust.contains(prompt.origin))
+        assertNull(store.state.value.cleartextPrompt)
+        assertFalse(store.state.value.vaultConfirmationRequired)
+        assertEquals("https://claw.example:8443/path", credentials.value?.serverURL)
+        assertEquals("alice" to "new", service.loginArguments)
+        assertEquals(1, creates)
+        assertEquals(1, sockets)
+    }
+
+    @Test fun restoreWaitsForTrustBeforeUsingSavedTokenAndRemembersItAcrossStores() = runTest {
+        val trust = MemoryCleartextTrust()
+        val http = saved.copy(serverURL = "http://nas.local:3000")
+        credentials.value = http
+        val first = store(autoRestore = true, trust = trust); runCurrent()
+        first.answerCleartext(first.state.value.cleartextPrompt!!, false); advanceUntilIdle()
+        assertEquals(http, credentials.value)
+        assertFalse(first.state.value.restoring)
+        assertEquals(ConnectionState.signedOut, first.state.value.connection)
+        first.restoreSavedSession(); runCurrent()
+        assertEquals(0, creates)
+        assertEquals(0, sockets)
+        first.answerCleartext(first.state.value.cleartextPrompt!!, true); advanceUntilIdle()
+        assertEquals(1, sockets)
+        first.close()
+        val restored = store(autoRestore = true, trust = trust); advanceUntilIdle()
+        assertNull(restored.state.value.cleartextPrompt)
+        assertEquals(http.serverURL, restored.state.value.cleartextOrigin)
+        assertTrue(restored.state.value.vaultConfirmationRequired)
+        assertEquals(2, sockets)
+    }
+
+    @Test fun cleartextPairingAndSwitchRequireConsentAndDecliningPreservesExistingAccount() = runTest {
+        val store = store()
+        val link = "happyclaw://pair?server=http://NAS.local:3000/root&code=0123456789abcdef"
+        store.handleIncomingURL(link); store.confirmPairing(); runCurrent()
+        assertEquals(0, creates)
+        assertNull(service.pairCode)
+        store.answerCleartext(store.state.value.cleartextPrompt!!, true); advanceUntilIdle()
+        assertEquals("0123456789abcdef", service.pairCode)
+        val original = credentials.value
+        val identity = store.state.value.identity
+        service.pairCode = null
+        for (allow in listOf(false, true)) {
+            store.handleIncomingURL(link.replace("NAS", "other")); store.confirmPairing(); runCurrent()
+            val prompt = checkNotNull(store.state.value.cleartextPrompt)
+            assertEquals("http://other.local:3000", prompt.origin)
+            assertNull(service.pairCode)
+            assertEquals(1, creates)
+            assertEquals(1, sockets)
+            assertEquals(original, credentials.value)
+            assertEquals(identity, store.state.value.identity)
+            store.answerCleartext(prompt, allow); advanceUntilIdle()
+        }
+        assertEquals("http://other.local:3000/root", credentials.value?.serverURL)
+        assertEquals(2, sockets)
+    }
+
+    @Test fun stalePairingDialogCannotRedeemOrDismissAReplacementLink() = runTest {
+        val store = store()
+        store.handleIncomingURL("http://nas.local/pair?code=0123456789abcdef")
+        val displayed = checkNotNull(store.state.value.pendingPairing)
+        store.handleIncomingURL("https://other.example/pair?code=abcdef0123456789")
+        val latest = checkNotNull(store.state.value.pendingPairing)
+        assertNull(store.confirmPairing(displayed))
+        store.dismissPairing(displayed); advanceUntilIdle()
+        assertSame(latest, store.state.value.pendingPairing)
+        assertEquals(0, creates)
+        assertNull(service.pairCode)
+        store.confirmPairing(latest); advanceUntilIdle()
+        assertEquals(latest.serverURL, credentials.value?.serverURL)
+        assertEquals(latest.code, service.pairCode)
+        assertEquals(1, sockets)
+    }
+
+    @Test fun replacementPairingReleasesOnlyTheOldRequestAndIgnoresItsAnswer() = runTest {
+        val trust = MemoryCleartextTrust()
+        val store = store(trust = trust)
+        store.signIn(saved.serverURL, saved.username, "pw"); advanceUntilIdle()
+        val link = "happyclaw://pair?server=http://first.local&code=0123456789abcdef"
+        store.handleIncomingURL(link)
+        val old = checkNotNull(store.confirmPairing()); runCurrent()
+        val stale = checkNotNull(store.state.value.cleartextPrompt)
+        store.handleIncomingURL(link.replace("first", "second"))
+        val replacement = checkNotNull(store.confirmPairing())
+        assertTrue(old.isCancelled)
+        assertNotSame(stale, store.state.value.cleartextPrompt)
+        store.answerCleartext(stale, true); runCurrent()
+        val current = checkNotNull(store.state.value.cleartextPrompt)
+        assertEquals("http://second.local", current.origin)
+        assertFalse(trust.contains(stale.origin))
+        assertNull(service.pairCode)
+        assertEquals(1, creates)
+        store.answerCleartext(current, true); advanceUntilIdle()
+        assertTrue(replacement.isCompleted && !replacement.isCancelled)
+        assertEquals(current.origin, credentials.value?.serverURL)
+        assertTrue(trust.contains(current.origin))
+        assertEquals(2, sockets)
+    }
+
+    @Test fun replacingAPairingJobCannotConsumeAnAudioPrompt() = runTest {
+        val store = store()
+        store.signIn("nas.local", "alice", "pw"); runCurrent()
+        store.answerCleartext(checkNotNull(store.state.value.cleartextPrompt), true); advanceUntilIdle()
+        val upload = launch { store.workflows.transcribeDictationAudio(byteArrayOf(1)) }
+        runCurrent()
+        val audio = checkNotNull(store.state.value.cleartextPrompt)
+        assertTrue(audio.audioUpload)
+        repeat(2) {
+            store.handleIncomingURL("happyclaw://pair?server=http://other.local&code=0123456789abcdef")
+            checkNotNull(store.confirmPairing())
+        }
+        runCurrent()
+        assertSame(audio, store.state.value.cleartextPrompt)
+        assertNull(service.pairCode)
+        assertEquals(1, creates)
+        upload.cancel(); advanceUntilIdle()
+        assertNull(store.state.value.cleartextPrompt)
+    }
+
+    @Test fun cancelledRestoreReleasesLoginAndCannotDismissANewerPrompt() = runTest {
+        val store = store()
+        credentials.value = saved.copy(serverURL = "http://NAS.local:80/proxy/")
+        store.restoreSavedSession().cancel(); runCurrent()
+        assertFalse(store.state.value.restoring)
+        val restore = store.restoreSavedSession(); runCurrent()
+        val stale = checkNotNull(store.state.value.cleartextPrompt)
+        restore.cancel()
+        val retry = store.restoreSavedSession(); runCurrent()
+        val current = checkNotNull(store.state.value.cleartextPrompt)
+        assertNotSame(stale, current)
+        store.answerCleartext(stale, true); runCurrent()
+        assertSame(current, store.state.value.cleartextPrompt)
+        assertTrue(store.state.value.restoring)
+        retry.cancel(); advanceUntilIdle()
+        assertNull(store.state.value.cleartextPrompt)
+        assertFalse(store.state.value.restoring)
+        assertEquals("http://nas.local/proxy", store.state.value.serverURL)
+        assertEquals(0, creates)
+        assertEquals(0, sockets)
+    }
+
+    @Test fun cancellingSignedOutPairingBlocksRedemptionAndHttpsNeverReadsTrust() = runTest {
+        val store = store(trust = object : CleartextTrust {
+            override suspend fun contains(origin: String): Boolean {
+                assertEquals("http://nas.local", origin)
+                return false
+            }
+            override suspend fun remember(origin: String) = fail("No trust should be saved")
+        })
+        val code = "0123456789abcdef"
+        store.handleIncomingURL("http://NAS.local:80/pair?code=$code")
+        store.confirmPairing(); runCurrent()
+        store.answerCleartext(checkNotNull(store.state.value.cleartextPrompt), false); runCurrent()
+        assertEquals(ConnectionState.signedOut, store.state.value.connection)
+        assertNull(store.state.value.pendingPairing)
+        assertNull(service.pairCode)
+        assertEquals(0, creates)
+        assertEquals(0, sockets)
+        store.handleIncomingURL("https://NAS.local:8443/pair?code=$code")
+        store.confirmPairing(); advanceUntilIdle()
+        assertNull(store.state.value.cleartextPrompt)
+        assertNull(store.state.value.cleartextOrigin)
+        assertEquals(code, service.pairCode)
+        assertEquals(1, sockets)
+        store.vaultStore().load(); advanceUntilIdle()
+        assertEquals(1, service.vaultReads)
+    }
+
+    @Test fun cancelledTrustReadNeverConnectsOrLeavesAnAuthenticationInProgress() = runTest {
+        val store = store(trust = object : CleartextTrust {
+            override suspend fun contains(origin: String): Boolean = throw IOException("wrapped", CancellationException())
+            override suspend fun remember(origin: String) = fail("Cancelled")
+        })
+        val login = store.signIn("nas.local", "alice", "pw"); advanceUntilIdle()
+        assertTrue(login.isCancelled)
+        assertEquals(ConnectionState.signedOut, store.state.value.connection)
+        assertNull(store.state.value.authError)
+        assertNull(store.state.value.cleartextPrompt)
+        assertEquals(0, creates)
+        assertEquals(0, sockets)
+    }
+
+    @Test fun trustStorageErrorsFailClosedWithoutAClient() = runTest {
+        val store = store(trust = object : CleartextTrust {
+            override suspend fun contains(origin: String) = false
+            override suspend fun remember(origin: String) { throw IOException("disk") }
+        })
+        store.signIn("localhost:3000", "alice", "pw"); runCurrent()
+        store.answerCleartext(store.state.value.cleartextPrompt!!, true); advanceUntilIdle()
+        assertNull(store.state.value.cleartextPrompt)
+        assertNotNull(store.state.value.authError)
+        assertEquals(0, creates)
+        assertEquals(0, sockets)
+    }
+
+    @Test fun vaultConsentIsSessionSpecificAndAlsoBlocksSummaryPrefetch() = runTest {
+        val store = store()
+        val origin = "http://nas.local"
+        store.signIn(origin, "alice", "pw"); runCurrent()
+        store.answerCleartext(store.state.value.cleartextPrompt!!, true); advanceUntilIdle()
+        val identity = store.state.value.identity
+        store.platforms.overview(true); advanceUntilIdle()
+        assertEquals(0, service.vaultReads)
+        for (car in listOf(true, false)) {
+            val entries = platformHubLayout(store.state.value, "", car).categories.flatMap { it.second }
+            assertTrue(entries.any { it.platformDestination == PlatformDestination.credentials })
+        }
+        store.confirmVaultAccess(identity, "http://other.local")
+        assertThrows(IllegalStateException::class.java) { store.vaultStore() }
+        store.confirmVaultAccess(identity, origin)
+        store.vaultStore().load(); advanceUntilIdle()
+        assertEquals(1, service.vaultReads)
+        store.signIn(origin, "alice", "pw"); advanceUntilIdle()
+        store.confirmVaultAccess(identity, origin)
+        assertTrue(store.state.value.vaultConfirmationRequired)
+        assertNull(store.state.value.cleartextPrompt)
     }
 
     @Test fun invalidServerIsRejectedBeforeCreatingAClient() = runTest {
@@ -1023,6 +1311,8 @@ class AppStoreTest {
     }
 
     private inner class FakeService : AppService {
+        var vaultReads = 0
+        override suspend fun credentialApps(): List<CredentialApp> { vaultReads++; return emptyList() }
         var loginResult: LoginOutcome = LoginOutcome.Authenticated(user, "secret")
         var loginError: Exception? = null
         var mfaError: Exception? = null

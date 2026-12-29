@@ -4,7 +4,6 @@ import io.happyclaw.domain.*
 import io.happyclaw.kit.*
 import java.io.Closeable
 import java.io.IOException
-import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import kotlinx.coroutines.*
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.*
@@ -24,6 +23,9 @@ data class AppState(
     val currentUser: UserPublic? = null,
     val mfaChallenge: String? = null,
     val pendingPairing: HCPairingLink? = null,
+    val cleartextPrompt: CleartextPrompt? = null,
+    val cleartextOrigin: String? = null,
+    val vaultConfirmed: Boolean = false,
     val authError: AppMessage? = null,
     val banner: AppMessage? = null,
     val wsConnected: Boolean = false,
@@ -37,6 +39,9 @@ data class AppState(
     val workflow: WorkflowState = WorkflowState(),
     val demoMessages: List<ChatMessage> = emptyList(),
 )
+
+internal val AppState.vaultConfirmationRequired: Boolean
+    get() = cleartextOrigin != null && !vaultConfirmed
 
 internal val AppState.showConnectionRecovery: Boolean
     get() = !isDemo && (!wsConnected || refreshFailed)
@@ -58,6 +63,7 @@ class AppStore(
     streamClock: () -> Long = System::currentTimeMillis,
     text: (Int) -> String = { "" },
     private val loginMethods: LoginMethodRepository = MemoryLoginMethodRepository(),
+    private val cleartextTrust: CleartextTrust = MemoryCleartextTrust(),
 ) : Closeable {
     private val mutableState = MutableStateFlow(AppState(restoring = autoRestore))
     val state = mutableState.asStateFlow()
@@ -79,8 +85,57 @@ class AppStore(
     private var wasSuspended = false
     private val refreshJobs = mutableMapOf<AppTab, Job>()
 
+    // Keep credentials in the suspended caller. Match the exact prompt even on same-origin retries.
+    private suspend fun askCleartext(origin: String, audioUpload: Boolean): Boolean {
+        currentCoroutineContext().ensureActive()
+        if (state.value.cleartextPrompt != null) return false
+        val prompt = CleartextPrompt(origin, audioUpload)
+        mutableState.update { it.copy(cleartextPrompt = prompt) }
+        return try { prompt.answer.await() } finally { clearPrompt(prompt) }
+    }
+
+    private fun clearPrompt(prompt: CleartextPrompt) {
+        mutableState.update { if (it.cleartextPrompt === prompt) it.copy(cleartextPrompt = null) else it }
+    }
+
+    fun answerCleartext(prompt: CleartextPrompt, allow: Boolean) {
+        if (state.value.cleartextPrompt === prompt) prompt.answer.complete(allow)
+    }
+
+    private suspend fun approvedServer(raw: String): String? {
+        val url = ServerUrl.connection(raw)
+        val origin = ServerUrl.cleartextOrigin(url)
+        val server = url.toString().trimEnd('/')
+        // Keep the sanitized address editable after declining. A pairing switch must leave
+        // the existing session and its sensitive-operation policy intact until handoff.
+        if (state.value.connection != ConnectionState.connected) {
+            mutableState.update { it.copy(serverURL = server) }
+        }
+        if (origin != null && !cleartextTrust.contains(origin)) {
+            if (!askCleartext(origin, audioUpload = false)) return null
+            cleartextTrust.remember(origin)
+        }
+        currentCoroutineContext().ensureActive()
+        if (state.value.connection != ConnectionState.connected) {
+            mutableState.update { it.copy(cleartextOrigin = origin) }
+        }
+        return server
+    }
+
+    fun confirmVaultAccess(identity: Long, origin: String) {
+        mutableState.update {
+            if (it.connection == ConnectionState.connected && it.identity == identity && it.cleartextOrigin == origin)
+                it.copy(vaultConfirmed = true) else it
+        }
+    }
+
     private var vault: VaultStore? = null
-    fun vaultStore(): VaultStore = vault ?: VaultStore(checkNotNull(if (state.value.isDemo) object : VaultService {} else service), sessionScope, state.value.isDemo,
+    fun vaultStore(): VaultStore {
+        check(!state.value.vaultConfirmationRequired)
+        return vault ?: createVaultStore()
+    }
+
+    private fun createVaultStore() = VaultStore(checkNotNull(if (state.value.isDemo) object : VaultService {} else service), sessionScope, state.value.isDemo,
         loginMethods = loginMethods, loginMethodOwner = "${state.value.serverURL}\u0000${state.value.currentUser?.id.orEmpty()}",
         unauthorized = { expire(R.string.login_expired) },
         onUnsupported = { cap -> mutableState.update { it.copy(workflow = it.workflow.copy(unsupported = it.workflow.unsupported + cap)) } },
@@ -88,7 +143,8 @@ class AppStore(
             credentialWarningCount = apps.sumOf { a -> a.entries.count { e -> e.expired || e.expiring_soon } })) } }).also { vault = it; if (state.value.wsConnected) it.handle(HappyClawSocketEvent.Connected) }
 
     val workflows = WorkflowStore({ service }, { sessionScope }, { state.value }, { block -> mutableState.update(block) },
-        unauthorized = { expire(R.string.login_expired) }, onMutation = { persistSnapshot() }, clockMs = streamClock, text = text)
+        unauthorized = { expire(R.string.login_expired) }, onMutation = { persistSnapshot() }, clockMs = streamClock, text = text,
+        confirmAudioUpload = { askCleartext(it, audioUpload = true) })
 
     val platforms = PlatformStore({ service }, { sessionScope }, { state.value }, { block -> mutableState.update(block) },
         unauthorized = { expire(R.string.login_expired) }, clock = streamClock, refreshWorkspaces = { refresh(AppTab.workspaces) })
@@ -191,22 +247,21 @@ class AppStore(
 
     fun restoreSavedSession(): Job {
         retire()?.close()
+        val restoringIdentity = state.value.identity
         mutableState.update { it.copy(restoring = true) }
         return sessionScope.launch {
             try {
-                val saved = persistence.withLock { credentials.read() }
+                val stored = persistence.withLock { credentials.read() }
                 ensureActive()
-                if (saved == null) {
-                    mutableState.update { it.copy(restoring = false) }
-                    return@launch
-                }
-                activeCredentials = saved
+                val server = stored?.let { approvedServer(it.serverURL) }
+                if (stored == null || server == null) return@launch
+                val saved = stored.copy(serverURL = server)
                 val client = serviceFactory(saved.serverURL, saved.sessionToken)
+                activeCredentials = saved
                 service = client
                 val cached = optional { snapshots.read(saved) }
                 ensureActive()
-                mutableState.update { it.copy(serverURL = saved.serverURL, restoring = false,
-                    connection = ConnectionState.connected,
+                mutableState.update { it.copy(restoring = false, connection = ConnectionState.connected,
                     data = cached ?: StateSnapshot()) }
                 val user = validateSavedSession(client)
                 ensureActive()
@@ -228,6 +283,13 @@ class AppStore(
                     mutableState.update { it.copy(restoring = false, connection = ConnectionState.connected,
                         offline = true, banner = AppMessage(if (it.data.workspaces.isEmpty()) R.string.offline_retry else R.string.offline_cache)) }
                 } else mutableState.update { it.copy(restoring = false, authError = errorMessage(e)) }
+            }
+        }.also { job ->
+            // Cancellation can also happen before launch enters its body.
+            job.invokeOnCompletion {
+                mutableState.update {
+                    if (it.identity == restoringIdentity && it.restoring) it.copy(restoring = false) else it
+                }
             }
         }
     }
@@ -262,30 +324,39 @@ class AppStore(
         }.also { retryJob = it }
     }
 
-    fun signIn(serverURL: String, username: String, password: String): Job {
+    fun signIn(serverURL: String, username: String, password: String): Job =
+        authenticateAt(serverURL) { it.login(username.trim(), password) }
+
+    private fun authenticateAt(serverURL: String, request: suspend (AppService) -> LoginOutcome): Job {
         retire()?.close()
+        val loginIdentity = state.value.identity
         return sessionScope.launch {
             try {
-                require(!serverURL.contains("://") || serverURL.trim().startsWith("http://") || serverURL.trim().startsWith("https://"))
-                if (serverURL.contains("://")) require(serverURL.trim().toHttpUrlOrNull() != null)
-                val normalized = ServerUrl.normalize(serverURL)
-                require(normalized.toHttpUrlOrNull() != null)
-                val client = serviceFactory(normalized, null)
+                mutableState.update { it.copy(connection = ConnectionState.authenticating) }
+                val server = approvedServer(serverURL) ?: return@launch
+                val client = serviceFactory(server, null)
                 service = client
-                mutableState.update { it.copy(serverURL = normalized, connection = ConnectionState.authenticating) }
-                when (val outcome = client.login(username.trim(), password)) {
-                    is LoginOutcome.MfaRequired -> {
-                        ensureActive()
-                        mutableState.update { it.copy(connection = ConnectionState.signedOut, mfaChallenge = outcome.challenge) }
-                    }
+                val outcome = request(client)
+                ensureActive()
+                when (outcome) {
+                    is LoginOutcome.MfaRequired -> mutableState.update { it.copy(mfaChallenge = outcome.challenge) }
                     is LoginOutcome.Authenticated -> authenticated(outcome)
                 }
             } catch (e: CancellationException) { throw e }
             catch (e: Exception) { e.rethrowIfCancellation(); ensureActive(); authFailed(e) }
+            finally { finishAuthentication(loginIdentity) }
+        }
+    }
+
+    private fun finishAuthentication(loginIdentity: Long) {
+        mutableState.update {
+            if (it.identity == loginIdentity && it.connection == ConnectionState.authenticating)
+                it.copy(connection = ConnectionState.signedOut) else it
         }
     }
 
     fun submitTwoFactor(code: String): Job = sessionScope.launch {
+        val loginIdentity = state.value.identity
         val challenge = state.value.mfaChallenge ?: return@launch
         val client = service ?: return@launch
         if (state.value.connection == ConnectionState.authenticating) return@launch
@@ -293,6 +364,7 @@ class AppStore(
         try { authenticated(client.verifyTwoFactor(challenge, code.trim())) }
         catch (e: CancellationException) { throw e }
         catch (e: Exception) { e.rethrowIfCancellation(); ensureActive(); authFailed(e) }
+        finally { finishAuthentication(loginIdentity) }
     }
 
     fun cancelTwoFactor() { retire()?.close() }
@@ -302,33 +374,34 @@ class AppStore(
         if (link == null) mutableState.update { it.copy(banner = AppMessage(R.string.invalid_pairing)) }
         else mutableState.update { it.copy(pendingPairing = link) }
     }
-    fun dismissPairing() { mutableState.update { it.copy(pendingPairing = null) } }
+    fun dismissPairing(displayed: HCPairingLink? = state.value.pendingPairing) {
+        mutableState.update { if (it.pendingPairing === displayed) it.copy(pendingPairing = null) else it }
+    }
 
-    fun confirmPairing(): Job? {
-        val link = state.value.pendingPairing ?: return null
+    fun confirmPairing(displayed: HCPairingLink? = state.value.pendingPairing): Job? {
+        // A second deep link can arrive between displaying the dialog and dispatching a tap.
+        val link = state.value.pendingPairing?.takeIf { it === displayed } ?: return null
         if (state.value.connection == ConnectionState.connected) return switchByPairing(link)
-        retire()?.close()
-        return sessionScope.launch {
-            try {
-                val client = serviceFactory(link.serverURL, null)
-                service = client
-                mutableState.update { it.copy(serverURL = link.serverURL, connection = ConnectionState.authenticating) }
-                authenticated(client.pair(link.code))
-            } catch (e: CancellationException) { throw e }
-            catch (e: Exception) { e.rethrowIfCancellation(); ensureActive(); authFailed(e) }
-        }
+        return authenticateAt(link.serverURL) { it.pair(link.code) }
     }
 
     private fun switchByPairing(link: HCPairingLink): Job {
         dismissPairing()
-        pairingJob?.cancel()
+        pairingJob?.let { previous ->
+            // While connected only a pairing switch can own a connection prompt. Its finally
+            // may run after the replacement starts, so release it now and leave audio alone.
+            val prompt = state.value.cleartextPrompt?.takeUnless { it.audioUpload }
+            previous.cancel()
+            if (prompt != null) clearPrompt(prompt)
+        }
         // The handoff must survive retiring the old session. Until then retire() cancels this job.
         return scope.launch(start = CoroutineStart.LAZY) {
             var candidate: AppService? = null
             try {
-                candidate = serviceFactory(link.serverURL, null)
+                val server = approvedServer(link.serverURL) ?: return@launch
+                candidate = serviceFactory(server, null)
                 val outcome = candidate.pair(link.code)
-                val saved = ServerCredentials(link.serverURL, outcome.user.username, outcome.sessionToken)
+                val saved = ServerCredentials(server, outcome.user.username, outcome.sessionToken)
                 savePairingCredentials(saved)
                 pairingJob = null
                 val old = retire()
@@ -381,6 +454,7 @@ class AppStore(
     private fun connect(saved: ServerCredentials, user: UserPublic) {
         activeCredentials = saved
         mutableState.update { it.copy(serverURL = saved.serverURL, connection = ConnectionState.connected,
+            cleartextOrigin = ServerUrl.cleartextOrigin(ServerUrl.connection(saved.serverURL)), vaultConfirmed = false,
             currentUser = user, mfaChallenge = null, authError = null) }
         bootstrap(saved)
     }

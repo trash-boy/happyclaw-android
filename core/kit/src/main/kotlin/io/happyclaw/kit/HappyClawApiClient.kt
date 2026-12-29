@@ -42,21 +42,14 @@ sealed class HappyClawApiError(message: String) : Exception(message) {
 class HappyClawApiClient(
     baseURL: String,
     sessionToken: String? = null,
-    private val client: OkHttpClient = defaultClient,
+    client: OkHttpClient = defaultClient,
     private val enableResponseCache: Boolean = client === defaultClient,
     private val clock: () -> Long = System::currentTimeMillis,
     private val scope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO),
 ) : Closeable {
-    val baseUrl: HttpUrl =
-        runCatching {
-                require(
-                    !baseURL.contains("://") ||
-                        baseURL.trim().startsWith("http://") ||
-                        baseURL.trim().startsWith("https://")
-                )
-                ServerUrl.normalize(baseURL).toHttpUrl()
-            }
-            .getOrElse { throw HappyClawApiError.InvalidBaseUrl() }
+    val baseUrl: HttpUrl = ServerUrl.connection(baseURL)
+    // A redirect could replay a body or session cookie outside the approved origin.
+    private val client = client.newBuilder().followRedirects(false).build()
     @Volatile private var token = sessionToken
     private val lock = Any()
 

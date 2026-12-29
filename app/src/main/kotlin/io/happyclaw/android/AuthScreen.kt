@@ -17,6 +17,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.input.*
 import androidx.compose.ui.unit.dp
@@ -27,6 +28,32 @@ import io.happyclaw.kit.ServerUrl
 
 @Composable
 internal fun AppMessage.text(): String = if (detail == null) stringResource(resource) else stringResource(resource, detail)
+
+internal enum class CleartextAction(val message: Int, val confirm: Int, val tag: String) {
+    Connect(R.string.cleartext_connection, R.string.cleartext_trust, "cleartext_connection"),
+    OpenVault(R.string.cleartext_vault, R.string.cleartext_open_vault, "cleartext_vault"),
+    UploadAudio(R.string.cleartext_audio, R.string.cleartext_upload, "cleartext_audio"),
+}
+
+@Composable
+internal fun CleartextWarning(origin: String, action: CleartextAction, onDismiss: () -> Unit, onConfirm: () -> Unit) {
+    AppAlertDialog(
+        secure = true,
+        onDismissRequest = onDismiss,
+        title = { Text(stringResource(R.string.cleartext_title), color = MaterialTheme.colorScheme.error) },
+        text = { Text(stringResource(action.message, origin), Modifier.verticalScroll(rememberScrollState())) },
+        confirmButton = {
+            TextButton(onClick = onConfirm, modifier = Modifier.testTag("${action.tag}_confirm")) {
+                Text(stringResource(action.confirm))
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss, modifier = Modifier.testTag("${action.tag}_cancel")) {
+                Text(stringResource(R.string.cancel))
+            }
+        },
+    )
+}
 
 @Composable
 internal fun ServerLoginScreen(model: AppViewModel, state: AppState, appearance: AppearancePreferences, scan: () -> Unit, openAppearance: () -> Unit, canScanQr: Boolean = true) {
@@ -57,7 +84,7 @@ internal fun LoginContent(state: AppState, scan: () -> Unit, openAppearance: () 
     var passwordVisible by remember { mutableStateOf(false) }
     val carMode = LocalCarMode.current
     val pairingAvailable = state.mfaChallenge == null && (ServerCapability.pairing !in state.workflow.unsupported ||
-        runCatching { ServerUrl.normalize(server) }.getOrNull() != state.serverURL)
+        ServerUrl.connectionOrNull(server)?.toString()?.trimEnd('/') != state.serverURL)
     LoginLayout(
         openAppearance = openAppearance,
         enterDemo = enterDemo,
