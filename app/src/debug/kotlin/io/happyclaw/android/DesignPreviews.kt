@@ -36,8 +36,7 @@ internal fun DesignPreview(
     })
     val scope = rememberCoroutineScope()
     var state by remember { mutableStateOf(designPreviewState().let { initial ->
-        if (previewDraft == null) initial else initial.copy(workflow = initial.workflow.copy(
-            chats = initial.workflow.chats.mapValues { (_, chat) -> chat.copy(draft = previewDraft) }))
+        if (previewDraft == null) initial else initial.cacheSession(initial.composerKey()!!, initial.activeChat().copy(draft = previewDraft))
     }) }
     val platformStore = remember { PlatformStore({ null }, { scope }, { state }, { state = it(state) }, {}) }
     val store = remember { WorkflowStore({ null }, { scope }, { state }, { state = it(state) }, {}) }
@@ -114,7 +113,7 @@ internal fun DesignPreview(
                     } else AccountScreen(state, {}, {}, {})
                     PreviewScreen.ChatEmpty, PreviewScreen.ChatDraft -> {
                         val chat = ChatSessionState(draft = if (screen == PreviewScreen.ChatDraft) "第一行内容\n第二行内容\n第三行内容\n第四行内容\n第五行内容\n第六行内容" else "")
-                        AdaptiveChat(state.copy(workflow = state.workflow.copy(chats = mapOf(state.composerKey()!! to chat))), store) { _, _ -> }
+                        AdaptiveChat(state.cacheSession(state.composerKey()!!, chat), store) { _, _ -> }
                     }
                     PreviewScreen.ShellChat, PreviewScreen.ShellWorkspaces, PreviewScreen.ShellAgents, PreviewScreen.ShellAutomations, PreviewScreen.ShellPlatform -> {
                         val tab = when (screen) {
@@ -157,7 +156,7 @@ internal fun DesignPreview(
                                 ChatMessage("notice", key, "happyclaw-agent", "HappyClaw", "正在使用备用模型继续回答。", "2026-12-05T11:30:00Z", isFromMe = true, sourceKind = "provider_fallback_notice"),
                                 ChatMessage("steer", key, "demo", "我", "优先检查会话分组。", "2026-12-05T11:31:00Z", deliveryMode = "steer", deliveryStatus = "released"))
                         }
-                        AdaptiveChat(state.copy(workflow = state.workflow.copy(chats = mapOf(key to ChatSessionState(messages = messages)))), store) { _, _ -> }
+                        AdaptiveChat(state.cacheSession(key, ChatSessionState(messages = messages)), store) { _, _ -> }
                     }
                     PreviewScreen.Sessions -> Column(Modifier.padding(16.dp)) { WorkspacesScreen(state, store, { _, _ -> }, compact = true) }
                     PreviewScreen.Workspaces -> Column(Modifier.padding(16.dp)) {

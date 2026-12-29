@@ -78,7 +78,10 @@ private fun parsedTime(value: String?): Instant = runCatching { Instant.parse(va
 fun SessionInfo.latestActivityMessage(messages: List<ChatMessage>): ChatMessage? = messages
     .filterNot { it.isHiddenFollowUpInTimeline }
     .maxWithOrNull(compareBy<ChatMessage> { parsedTime(it.displayTimestamp) }.thenBy { it.id })
-    ?.takeIf { parsedTime(it.displayTimestamp) >= parsedTime(lastActiveAt ?: latestMessage?.timestamp) }
+    ?.takeIf { acceptsActivity(it.displayTimestamp) }
+
+fun SessionInfo.acceptsActivity(timestamp: String): Boolean =
+    parsedTime(timestamp) >= parsedTime(lastActiveAt ?: latestMessage?.timestamp)
 
 /** WS deliveries can be newer than the last list refresh, including across local midnight. */
 fun SessionInfo.withLatestActivity(messages: List<ChatMessage>): SessionInfo {

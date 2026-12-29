@@ -33,6 +33,7 @@ import androidx.compose.ui.input.key.type
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
@@ -277,21 +278,26 @@ internal fun FloatingComposer(chat: ChatSessionState, store: WorkflowStore, targ
         BoxWithConstraints(Modifier.fillMaxWidth()) {
             // In narrow Jituo split-screen windows, place secondary controls on a bottom row
             // (inspired by Alma's ComposerBarLayout) so the text field always retains full width.
-            val stackedCarActions = carMode && (LocalShellWidth.current == ShellWidth.Compact || maxWidth < 520.dp)
+            val narrow = LocalShellWidth.current == ShellWidth.Compact || maxWidth < 520.dp
+            // At one-third width there may be less room than the two car rows alone require.
+            val singleRow = maxHeight < 104.dp || (narrow && maxHeight < 180.dp) ||
+                (maxHeight < 240.dp && (chat.followUps.isNotEmpty() || applyCompletion != null || chat.images.isNotEmpty()))
+            val stackedCarActions = carMode && narrow && !singleRow
+            val actionModifier = Modifier.testTag(if (stopping) "composer.stop" else "composer.send")
             val dictate = if (carMode) rememberCarDictation(store, target) { inputFocus.requestFocus(); keyboard?.show() } else null
             val actionLabel = stringResource(if (stopping) R.string.stop else R.string.send)
             val actionEnabled = stopping || canSendNow
             val action = { haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove); if (stopping) stop() else send() }
             // The composer is measured before the weighted timeline. Leave space for messages
             // even when a multiline draft sits above a second row of controls.
-            val shortEditor = compactHeight && maxHeight < 200.dp && (stackedCarActions || (stopping && followUpsSupported))
-            val editorModifier = Modifier
+            val shortEditor = singleRow || (compactHeight && maxHeight < 200.dp && (stackedCarActions || (stopping && followUpsSupported)))
+            val editorModifier = Modifier.testTag("composer.input")
                 .heightIn(min = if (stackedCarActions) 44.dp else 0.dp, max = when {
                     shortEditor -> 48.dp
                     compactHeight -> 80.dp
                     else -> 168.dp
                 })
-                .padding(horizontal = if (stackedCarActions) 8.dp else 0.dp, vertical = 8.dp)
+                .padding(horizontal = if (stackedCarActions) 8.dp else 0.dp, vertical = if (singleRow) 2.dp else 8.dp)
                 .focusRequester(inputFocus)
                 .onPreviewKeyEvent { event ->
                     if (event.type == KeyEventType.KeyDown && (event.key == Key.Enter || event.key == Key.NumPadEnter)) {
@@ -326,11 +332,13 @@ internal fun FloatingComposer(chat: ChatSessionState, store: WorkflowStore, targ
                     modifier = Modifier.fillMaxWidth(),
                     verticalArrangement = Arrangement.spacedBy(4.dp),
                 ) {
-                    if (chat.images.isNotEmpty()) Row(Modifier.horizontalScroll(rememberScrollState())) {
+                    if (chat.images.isNotEmpty() && !singleRow) Row(Modifier.horizontalScroll(rememberScrollState())) {
                         chat.images.forEachIndexed { index, image -> InputChip(true, { removeImage(image.id) }, label = { Text("${stringResource(R.string.attach_image)} ${index + 1}") }, trailingIcon = { Icon(Icons.Rounded.Close, stringResource(R.string.remove_image), Modifier.size(16.dp)) }) }
                     }
                     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                        if (!stackedCarActions) {
+                        if (singleRow && chat.images.isNotEmpty()) {
+                            ActionIcon(Icons.Rounded.Close, stringResource(R.string.remove_image)) { removeImage(chat.images.last().id) }
+                        } else if (!stackedCarActions && !singleRow) {
                             ActionIcon(Icons.Rounded.AddPhotoAlternate, stringResource(R.string.attach_image), enabled = hasTarget && chat.images.size < AttachmentLimits.IMAGE_COUNT, onClick = attach)
                         }
                         BasicTextField(
@@ -343,24 +351,24 @@ internal fun FloatingComposer(chat: ChatSessionState, store: WorkflowStore, targ
                             decorationBox = { inner -> Box { if (editor.value.text.isEmpty()) Text(if (carMode) inputLabel else stringResource(R.string.composer_hint), maxLines = 1, style = MaterialTheme.typography.bodyLarge, color = tokens.textMuted); inner() } },
                         )
                         if (!stackedCarActions) {
-                            if (carMode && imeOpen) {
+                            if (carMode && imeOpen && !singleRow) {
                                 ActionIcon(Icons.Rounded.KeyboardHide, stringResource(R.string.hide_keyboard)) {
                                     focusManager.clearFocus()
                                     keyboard?.hide()
                                 }
                             }
-                            if (carMode && dictate != null) {
+                            if (carMode && dictate != null && !singleRow) {
                                 TextButton(onClick = dictate, enabled = hasTarget, modifier = Modifier.heightIn(min = 48.dp)) { Text(stringResource(R.string.car_voice_input)) }
                             }
                             if (chat.streaming && hasDraft) FilledTonalIconButton(onClick = {
                                 haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove); send()
-                            }, enabled = hasTarget && canSend, modifier = Modifier.size(if (carMode) 48.dp else 36.dp)) {
+                            }, enabled = hasTarget && canSend, modifier = Modifier.testTag("composer.followUp").size(if (carMode) 48.dp else 36.dp)) {
                                 Icon(Icons.Rounded.ArrowUpward, stringResource(if (chat.mode == FollowUpMode.queue) R.string.queue else R.string.steer), Modifier.size(18.dp))
                             }
-                            if (carMode) {
-                                Button(onClick = action, enabled = actionEnabled, modifier = Modifier.heightIn(min = 48.dp), contentPadding = PaddingValues(horizontal = 16.dp)) { Text(actionLabel) }
+                            if (carMode && !singleRow) {
+                                Button(onClick = action, enabled = actionEnabled, modifier = actionModifier.heightIn(min = 48.dp), contentPadding = PaddingValues(horizontal = 16.dp)) { Text(actionLabel) }
                             } else {
-                                FilledIconButton(onClick = action, enabled = actionEnabled, modifier = Modifier.size(44.dp), shape = CircleShape) {
+                                FilledIconButton(onClick = action, enabled = actionEnabled, modifier = actionModifier.size(if (carMode) 48.dp else 44.dp), shape = CircleShape) {
                                     Icon(if (stopping) Icons.Rounded.Stop else Icons.Rounded.ArrowUpward, actionLabel)
                                 }
                             }
@@ -386,13 +394,13 @@ internal fun FloatingComposer(chat: ChatSessionState, store: WorkflowStore, targ
                         }
                         if (chat.streaming && hasDraft) FilledTonalIconButton(onClick = {
                             haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove); send()
-                        }, enabled = hasTarget && canSend, modifier = Modifier.size(48.dp)) {
+                        }, enabled = hasTarget && canSend, modifier = Modifier.testTag("composer.followUp").size(48.dp)) {
                             Icon(Icons.Rounded.ArrowUpward, stringResource(if (chat.mode == FollowUpMode.queue) R.string.queue else R.string.steer), Modifier.size(18.dp))
                         }
-                        Button(onClick = action, enabled = actionEnabled, modifier = Modifier.heightIn(min = 48.dp), contentPadding = PaddingValues(horizontal = 16.dp)) { Text(actionLabel) }
+                        Button(onClick = action, enabled = actionEnabled, modifier = actionModifier.heightIn(min = 48.dp), contentPadding = PaddingValues(horizontal = 16.dp)) { Text(actionLabel) }
                     }
                 }
-                if (chat.streaming && followUpsSupported) {
+                if (chat.streaming && followUpsSupported && !singleRow) {
                     HorizontalDivider(
                         modifier = Modifier.padding(horizontal = 4.dp),
                         color = tokens.border.copy(alpha = 0.45f),

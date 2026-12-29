@@ -90,7 +90,7 @@ class AppStore(
     val workflows = WorkflowStore({ service }, { sessionScope }, { state.value }, { block -> mutableState.update(block) },
         unauthorized = { expire(R.string.login_expired) }, onMutation = { persistSnapshot() }, clockMs = streamClock, text = text)
 
-    val platforms = PlatformStore({ service }, { sessionScope }, { state.value }, { block -> mutableState.update(block) },
+    val platforms = PlatformStore({ service }, { sessionScope }, { state.value }, workflows::updateCache,
         unauthorized = { expire(R.string.login_expired) }, clock = streamClock, refreshWorkspaces = { refresh(AppTab.workspaces) })
 
     init {
@@ -409,7 +409,10 @@ class AppStore(
 
     fun selectSession(workspace: String, session: String) {
         if (state.value.data.sessionsByWorkspace[workspace]?.none { it.id == session } != false) return
-        mutableState.update { it.copy(selectedTab = AppTab.chat, data = it.data.copy(selectedWorkspaceJid = workspace, selectedSessionId = session)) }
+        workflows.updateCache {
+            it.copy(selectedTab = AppTab.chat, data = it.data.copy(selectedWorkspaceJid = workspace, selectedSessionId = session))
+                .limitSessions(touched = SessionAddress.runtimeJid(workspace, session))
+        }
         persistSnapshot()
         workflows.loadSession()
     }
@@ -472,11 +475,11 @@ class AppStore(
                             ws.jid to list
                         }
                         ensureActive()
-                        mutableState.update { old ->
+                        workflows.updateCache { old ->
                             val ws = result.workspaces.firstOrNull { it.jid == old.data.selectedWorkspaceJid } ?: result.workspaces.firstOrNull()
                             val sid = sessions[ws?.jid]?.firstOrNull { it.id == old.data.selectedSessionId } ?: sessions[ws?.jid]?.firstOrNull()
                             old.copy(refreshFailed = sessionError != null, banner = sessionError?.let { errorMessage(it) }, data = old.data.copy(workspaces = result.workspaces, sessionsByWorkspace = sessions,
-                                selectedWorkspaceJid = ws?.jid, selectedSessionId = sid?.id))
+                                selectedWorkspaceJid = ws?.jid, selectedSessionId = sid?.id)).limitSessions()
                         }
                     }
                     AppTab.agents -> { val items = client.agents(); ensureActive(); mutableState.update { it.copy(refreshFailed = false, banner = null, data = it.data.copy(agents = items)) } }

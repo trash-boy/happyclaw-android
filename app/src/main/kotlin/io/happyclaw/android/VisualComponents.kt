@@ -187,10 +187,10 @@ internal fun SessionRow(
     select: () -> Unit,
     pin: () -> Unit,
     rename: () -> Unit,
-    messages: List<ChatMessage> = emptyList(),
+    role: PreviewRole,
     containerColor: Color = MaterialTheme.colorScheme.surfaceContainerLow,
 ) {
-    SessionRowContent(session, selected, select, messages, containerColor) { expanded, dismiss ->
+    SessionRowContent(session, selected, select, emptyList(), containerColor, role) { expanded, dismiss ->
         DropdownMenu(expanded, dismiss) {
             DropdownMenuItem(text = { Text(stringResource(if (session.isPinned) R.string.unpin else R.string.pin)) }, onClick = { dismiss(); pin() })
             if (session.canRename && ws.readOnly != true) DropdownMenuItem(text = { Text(stringResource(R.string.rename)) }, onClick = { dismiss(); rename() })
@@ -206,6 +206,7 @@ internal fun SessionRowContent(
     select: () -> Unit,
     messages: List<ChatMessage>,
     containerColor: Color,
+    role: PreviewRole = session.previewRole(messages),
     menu: @Composable (expanded: Boolean, dismiss: () -> Unit) -> Unit,
 ) {
     val carMode = LocalCarMode.current
@@ -213,7 +214,7 @@ internal fun SessionRowContent(
     val haptic = LocalHapticFeedback.current
     val menuLabel = stringResource(R.string.session_actions)
     val tokens = LocalHappyClawTokens.current
-    val isAutomation = session.latestIsAutomation(messages)
+    val isAutomation = role == PreviewRole.Automation
     val (avatarText, displayTitle) = sessionAvatarAndTitle(session.name, avatarShowsMonogram = !isAutomation)
     val rowBackground = if (selected) tokens.accentSoft.compositeOver(containerColor) else containerColor
     Box {
@@ -240,9 +241,10 @@ internal fun SessionRowContent(
                         if (session.isPinned) Icon(Icons.Rounded.PushPin, stringResource(R.string.pinned), Modifier.size(if (carMode) 16.dp else 14.dp).align(Alignment.CenterVertically), tint = tokens.accent)
                         Text(relativeTime(session.lastActiveAt), modifier = Modifier.alignByBaseline(), style = MaterialTheme.typography.labelSmall, color = tokens.textMuted)
                     }
-                    val latest = session.latestActivityMessage(messages)
-                    val preview = plainTextPreview(latest?.content ?: session.lastMessagePreview.orEmpty())
-                    val labeledPreview = when (session.previewRole(messages)) {
+                    val preview = remember(session.lastMessagePreview, messages) {
+                        plainTextPreview(session.latestActivityMessage(messages)?.content ?: session.lastMessagePreview.orEmpty())
+                    }
+                    val labeledPreview = when (role) {
                         PreviewRole.Automation -> stringResource(R.string.preview_automation, preview)
                         PreviewRole.Human -> stringResource(R.string.preview_human, preview)
                         PreviewRole.Other -> stringResource(R.string.preview_other, preview)

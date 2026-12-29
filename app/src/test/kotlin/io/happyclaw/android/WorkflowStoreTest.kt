@@ -1393,6 +1393,47 @@ class WorkflowStoreTest {
         assertEquals("edited", s.chat().messages.single().content); assertEquals("released", s.chat().messages.single().deliveryStatus)
         s.event(HappyClawSocketEvent.MessageDeleted(key, "q1")); assertTrue(s.chat().messages.isEmpty()); assertTrue(s.chat().followUps.isEmpty())
     }
+    @Test fun replayedDeleteWinsOverAnOlderReconnectPageAndQueue() = runTest {
+        val s = live()
+        val gate = CompletableDeferred<Unit>()
+        api.beforeMessages = { gate.await() }
+        api.page = HappyClawApiClient.MessagesPage(listOf(msg("kept", 1), msg("q1", 2)), false)
+        s.event(HappyClawSocketEvent.Connected)
+        assertTrue(s.chat().loading)
+        s.event(HappyClawSocketEvent.MessageDeleted(key, "q1"))
+        gate.complete(Unit); advanceUntilIdle()
+        assertEquals(listOf("kept"), s.chat().messages.map { it.id })
+        assertTrue(s.chat().followUps.isEmpty())
+        assertEquals("kept", s.state.value.workflow.sessionSummaries.getValue(key).messageId)
+        assertFalse(s.chat().loading)
+    }
+
+    @Test fun trimCancelsInactiveReadsAndLateCompletionsCannotRepopulateTheCache() = runTest {
+        val s = live()
+        val other = "$ws#agent:other"
+        val message = msg("other", 1, turn = "t").copy(chatJid = other)
+        val gate = CompletableDeferred<Unit>()
+        api.beforeMessages = { withContext(NonCancellable) { gate.await() } }
+        api.beforeTrace = api.beforeMessages
+        val page = s.workflows.loadSession(other)!!
+        val trace = s.workflows.trace(message)!!
+        assertNull(s.workflows.trace(message, force = true))
+        s.workflows.trimMemory()
+        assertTrue(page.isCancelled && trace.isCancelled)
+        assertFalse(other in s.state.value.workflow.chats)
+        assertTrue(key in s.state.value.workflow.chats)
+        assertTrue(s.state.value.workflow.loadingTraces.isEmpty())
+        gate.complete(Unit); advanceUntilIdle()
+        assertFalse(other in s.state.value.workflow.chats)
+        assertTrue(s.state.value.workflow.traces.isEmpty())
+        assertTrue(s.state.value.workflow.busy.isEmpty())
+        s.workflows.trace(message)!!.join()
+        assertTrue("$other:t" in s.state.value.workflow.traces)
+        s.event(HappyClawSocketEvent.SessionUpdated(ws, "other", "old", "idle", "conversation", true))
+        assertFalse("$other:t" in s.state.value.workflow.traces)
+        assertFalse(other in s.state.value.workflow.sessionSummaries)
+    }
+
     @Test fun traceCachesSuccessFailsAndRecoversOnForceRetry() = runTest {
         val s = live(); val message = msg("m", 1, assistant = true, turn = "turn")
         api.traceError = IOException("failed"); s.workflows.trace(message); advanceUntilIdle(); assertTrue("$key:turn" in s.state.value.workflow.traceErrors)
@@ -1812,6 +1853,7 @@ class WorkflowStoreTest {
         var expectedRun: String? = null; var followResponse = FollowUpActionResponse(true); var followError: Exception? = null
         var queue = listOf(QueuedFollowUp("q1", key, "u", "User", "authoritative", "2026-12-06T01:00:00Z"))
         var modelError: Exception? = null; var queueError: Exception? = null
+        var beforeTrace: suspend () -> Unit = {}
         var traceError: Exception? = null; var traceCalls = 0; var modelValue: SessionModelSelectionState? = null
         var fileList = listOf(WorkspaceFileEntry("src", "src", "directory")); var uploadPath: String? = null; var ran: String? = null
         override suspend fun login(username: String, password: String) = LoginOutcome.Authenticated(UserPublic("u", username), "token")
@@ -1833,7 +1875,7 @@ class WorkflowStoreTest {
         }
         override suspend fun followUps(key: String): List<QueuedFollowUp> { queueError?.let { throw it }; return queue }
         override suspend fun followUp(key: String, id: String, action: FollowUpQueueAction, run: String?, content: String?): FollowUpActionResponse { expectedRun = run; followError?.let { throw it }; return followResponse }
-        override suspend fun trace(key: String, turn: String): TurnTraceData { traceCalls++; traceError?.let { throw it }; return TurnTraceData(turn, thinking = "thinking") }
+        override suspend fun trace(key: String, turn: String): TurnTraceData { traceCalls++; beforeTrace(); traceError?.let { throw it }; return TurnTraceData(turn, thinking = "thinking") }
         override suspend fun context(ws: String, sid: String): ContextUsage { contextError?.let { throw it }; return ContextUsage(1, 100, 1.0) }
         override suspend fun model(ws: String, sid: String): SessionModelSelectionState? { modelError?.let { throw it }; return modelValue }
         override suspend fun setModel(ws: String, sid: String, config: String?, model: String?, effort: String?) = (modelValue ?: SessionModelSelectionState(options = emptyList())).copy(selectedModelConfigId = config, selectedModel = model, selectedEffort = effort)

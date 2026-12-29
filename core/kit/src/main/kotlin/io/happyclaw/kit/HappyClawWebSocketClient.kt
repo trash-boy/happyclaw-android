@@ -4,6 +4,8 @@ import java.io.Closeable
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.*
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.channels.trySendBlocking
+import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.buffer
 import kotlinx.coroutines.flow.channelFlow
@@ -44,11 +46,50 @@ class HappyClawWebSocketClient(
         data class End(val reason: String?, val status: Int? = null) : Frame
     }
 
-    private class ActiveSocket(private val socket: WebSocket, private val frames: Channel<Frame>) {
+    /** One OkHttp reader per attempt. Backpressure it, including for unsequenced events.
+     * A graceful close lets in-flight frames drain before the next afterSeq request. */
+    private class Inbox {
+        private val queue = Channel<Frame>(FRAME_CAPACITY)
+        private var blockedNanos = 0L
+        @Volatile var resuming = false
+            private set
+        @Volatile private var end: Frame.End? = null
+
+        fun open() { queue.trySend(Frame.Open) }
+
+        fun message(socket: WebSocket, text: String) {
+            val frame = Frame.Text(text)
+            val offered = queue.trySend(frame)
+            if (offered.isSuccess) {
+                blockedNanos = 0L
+                return
+            }
+            if (offered.isClosed) return
+            val start = System.nanoTime()
+            if (queue.trySendBlocking(frame).isFailure) return
+            blockedNanos += System.nanoTime() - start
+            if (!resuming && blockedNanos >= BACKLOG_NANOS) {
+                resuming = true
+                socket.close(1000, "resume after backlog")
+            }
+        }
+
+        // Closing the queue cannot lose a 401 or strand a reader behind a full buffer.
+        @Synchronized fun finish(reason: String?, status: Int? = null) {
+            if (end != null) return
+            end = Frame.End(reason, status)
+            queue.close()
+        }
+
+        suspend fun receive(): Frame = queue.receiveCatching().getOrNull() ?: checkNotNull(end)
+        fun cancel() = queue.cancel()
+    }
+
+    private class ActiveSocket(private val socket: WebSocket, private val frames: Inbox) {
         fun cancel(wakeHandshake: Boolean = false) {
             socket.cancel()
             // A stalled handshake may not deliver onFailure promptly. Wake only its own loop.
-            if (wakeHandshake) frames.trySend(Frame.End(null))
+            if (wakeHandshake) frames.finish(null)
         }
     }
 
@@ -73,7 +114,7 @@ class HappyClawWebSocketClient(
                 var backoff = 1L
                 try {
                     while (isActive && synchronized(lock) { generation == ownGeneration }) {
-                        val frames = Channel<Frame>(Channel.UNLIMITED)
+                        val frames = Inbox()
                         val url =
                             baseUrl
                                 .newBuilder()
@@ -94,18 +135,18 @@ class HappyClawWebSocketClient(
                                 request,
                                 object : WebSocketListener() {
                                     override fun onOpen(webSocket: WebSocket, response: Response) {
-                                        frames.trySend(Frame.Open)
+                                        frames.open()
                                     }
 
                                     override fun onMessage(webSocket: WebSocket, text: String) {
-                                        frames.trySend(Frame.Text(text))
+                                        frames.message(webSocket, text)
                                     }
 
                                     override fun onMessage(
                                         webSocket: WebSocket,
                                         bytes: ByteString,
                                     ) {
-                                        frames.trySend(Frame.Text(bytes.utf8()))
+                                        frames.message(webSocket, bytes.utf8())
                                     }
 
                                     override fun onFailure(
@@ -113,7 +154,7 @@ class HappyClawWebSocketClient(
                                         t: Throwable,
                                         response: Response?,
                                     ) {
-                                        frames.trySend(Frame.End(t.message, response?.code))
+                                        frames.finish(t.message, response?.code)
                                     }
 
                                     override fun onClosing(
@@ -122,7 +163,7 @@ class HappyClawWebSocketClient(
                                         reason: String,
                                     ) {
                                         webSocket.close(code, reason)
-                                        frames.trySend(Frame.End(reason.ifEmpty { null }))
+                                        frames.finish(reason.ifEmpty { null })
                                     }
 
                                     override fun onClosed(
@@ -130,7 +171,7 @@ class HappyClawWebSocketClient(
                                         code: Int,
                                         reason: String,
                                     ) {
-                                        frames.trySend(Frame.End(reason.ifEmpty { null }))
+                                        frames.finish(reason.ifEmpty { null })
                                     }
                                 },
                             )
@@ -162,10 +203,17 @@ class HappyClawWebSocketClient(
                                 }
                                 is Frame.Text -> {
                                     backoff = 1
-                                    extractSequence(frame.text)?.let {
-                                        lastReceivedSeq = maxOf(lastReceivedSeq, it)
+                                    val parsed = decodeFrame(frame.text) ?: continue@loop
+                                    val event = parsed.event
+                                    val seq = parsed.sequence
+                                    // A resume ack is authoritative even when a server restart reset its cursor.
+                                    if (event is HappyClawSocketEvent.Resumed && seq != null && seq < lastReceivedSeq)
+                                        send(event.copy(gap = true))
+                                    else if (event != null) send(event)
+                                    if (seq != null) synchronized(lock) {
+                                        if (generation == ownGeneration) lastReceivedSeq =
+                                            if (event is HappyClawSocketEvent.Resumed) seq else maxOf(lastReceivedSeq, seq)
                                     }
-                                    parseFrame(frame.text)?.let { send(it) }
                                 }
                                 is Frame.End -> {
                                     if (frame.status == 401) throw HappyClawApiError.Unauthorized()
@@ -175,7 +223,7 @@ class HappyClawWebSocketClient(
                             }
                         } finally {
                             socket.cancel()
-                            frames.close()
+                            frames.cancel()
                             synchronized(lock) {
                                 if (generation == ownGeneration) {
                                     connected = false
@@ -197,7 +245,7 @@ class HappyClawWebSocketClient(
                                 } else false to false
                             }
                         if (healthyDrop || resetBackoff) backoff = 1
-                        val reconnectNow = manualReconnect || healthyDrop
+                        val reconnectNow = manualReconnect || healthyDrop || frames.resuming
                         if (!reconnectNow) {
                             val waitMs = backoff * 1000
                             backoff = nextBackoffSeconds(backoff)
@@ -251,7 +299,8 @@ class HappyClawWebSocketClient(
                     }
                 }
             }
-            .buffer(Channel.UNLIMITED)
+            .buffer(Channel.RENDEZVOUS)
+            .flowOn(Dispatchers.Default)
 
     fun disconnect() {
         synchronized(lock) {
@@ -316,19 +365,25 @@ class HappyClawWebSocketClient(
         private const val HEALTHY_SESSION_MS = 5_000L
         fun nextBackoffSeconds(current: Long, max: Long = 16) = minOf(current * 2, max)
 
-        fun extractSequence(raw: String): Int? =
-            runCatching {
-                    val json = HappyClawJson.parseToJsonElement(raw).jsonObject
-                    json.int("seq")?.takeIf { it > 0 }
-                        ?: if (json.str("type") == "ws_resume_ack")
-                            json.int("latestSeq")?.takeIf { it > 0 }
-                        else null
-                }
-                .getOrNull()
+        internal const val FRAME_CAPACITY = 32
+        private const val BACKLOG_NANOS = 250_000_000L
 
-        fun parseFrame(raw: String): HappyClawSocketEvent? =
-            runCatching { parseObject(HappyClawJson.parseToJsonElement(raw).jsonObject) }
-                .getOrNull()
+        internal data class ParsedFrame(val sequence: Int?, val event: HappyClawSocketEvent?)
+
+        internal fun decodeFrame(
+            raw: String,
+            parse: (String) -> JsonElement = HappyClawJson::parseToJsonElement,
+        ): ParsedFrame? = try {
+            val json = parse(raw).jsonObject
+            val latest = if (json.str("type") == "ws_resume_ack") json.int("latestSeq")?.takeIf { it >= 0 } else null
+            ParsedFrame(latest ?: json.int("seq")?.takeIf { it > 0 }, parseObject(json))
+        } catch (e: Exception) {
+            e.rethrowIfCancellation()
+            null
+        }
+
+        fun extractSequence(raw: String): Int? = decodeFrame(raw)?.sequence?.takeIf { it > 0 }
+        fun parseFrame(raw: String): HappyClawSocketEvent? = decodeFrame(raw)?.event
 
         private inline fun <reified T> decode(raw: JsonElement): T =
             HappyClawJson.decodeFromJsonElement(raw)
@@ -446,11 +501,11 @@ class HappyClawWebSocketClient(
                     if (jid.isEmpty()) return null
                     val items =
                         runCatching { decode<List<QueuedFollowUp>>(json.getValue("items")) }
-                            .getOrDefault(emptyList())
+                            .getOrElse { it.rethrowIfCancellation(); emptyList() }
                     val transition =
                         json["transition"]
                             ?.takeUnless { it == JsonNull }
-                            ?.let { runCatching { decode<FollowUpTransition>(it) }.getOrNull() }
+                            ?.let { runCatching { decode<FollowUpTransition>(it) }.getOrElse { error -> error.rethrowIfCancellation(); null } }
                     HappyClawSocketEvent.FollowUpUpdate(jid, items, transition)
                 }
                 "run_started" -> HappyClawSocketEvent.RunStarted(jid, json.str("runId"))

@@ -71,6 +71,11 @@ internal class CachedMarkdownImageLoader internal constructor(
             override fun sizeOf(key: MarkdownAsset, value: LoadedMarkdownImage) = value.bitmap.width * value.bitmap.height * 4 + value.bytes.size
         }
     }
+    private var memoryEpoch = 0L
+    @Synchronized fun clearMemory() {
+        memoryEpoch++
+        memory.evictAll()
+    }
     override fun cached(asset: MarkdownAsset) = memory.get(asset)
     private fun file(asset: MarkdownAsset) = File(directory, MessageDigest.getInstance("SHA-256")
         .digest(asset.toString().toByteArray()).joinToString("") { "%02x".format(it) })
@@ -143,6 +148,7 @@ internal class CachedMarkdownImageLoader internal constructor(
     override suspend fun load(asset: MarkdownAsset, retry: Boolean): LoadedMarkdownImage {
         if (retry) withContext(Dispatchers.IO) { mutex.withLock { memory.remove(asset); file(asset).delete() } }
         cached(asset)?.let { return it }
+        val epoch = synchronized(this) { memoryEpoch }
         val raw = bytes(asset)
         val bitmap = withContext(Dispatchers.Default) {
             val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
@@ -153,7 +159,9 @@ internal class CachedMarkdownImageLoader internal constructor(
                 bounds.outWidth.toLong() / sample * (bounds.outHeight / sample) > 4_000_000) sample *= 2
             requireNotNull(BitmapFactory.decodeByteArray(raw, 0, raw.size, BitmapFactory.Options().apply { inSampleSize = sample })).asImageBitmap()
         }
-        return LoadedMarkdownImage(bitmap, raw).also { memory.put(asset, it) }
+        return LoadedMarkdownImage(bitmap, raw).also { image ->
+            synchronized(this) { if (epoch == memoryEpoch) memory.put(asset, image) }
+        }
     }
 }
 

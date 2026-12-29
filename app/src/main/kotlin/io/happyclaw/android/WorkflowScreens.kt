@@ -19,6 +19,8 @@ import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.Layout
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontFamily
 import io.happyclaw.design.LocalCarMode
@@ -424,21 +426,23 @@ internal fun ColumnScope.ChatConversation(
         }
     }
     // Insets are owned by the shell NavHost (and preview root), avoiding double IME consumption.
-    Column(Modifier.fillMaxWidth().padding(bottom = if (compactIme) 0.dp else 8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+    val compactComposer = compactIme || compactHeight
+    ComposerStack(compactIme) {
         if (!compactIme) {
             if (chat.sending && state.data.selectedSessionId == null) RunStatusPill(stringResource(R.string.phase_creating_session))
             else if (chat.streaming) RunStatusPill(localizedPhase(chat.phase))
         }
         if (chat.followUps.isNotEmpty() && ServerCapability.followUps !in state.workflow.unsupported) {
-            var queueExpanded by remember { mutableStateOf(true) }
+            var queueExpanded by remember(key, compactComposer) { mutableStateOf(!compactComposer) }
             Surface(shape = RoundedCornerShape(12.dp), color = MaterialTheme.colorScheme.surfaceContainerLow) {
                 Column {
-                    Row(Modifier.fillMaxWidth().clickable { queueExpanded = !queueExpanded }.padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Row(Modifier.fillMaxWidth().testTag("composer.queue.toggle").clickable { queueExpanded = !queueExpanded }
+                        .padding(horizontal = 12.dp, vertical = if (compactComposer) 4.dp else 12.dp), verticalAlignment = Alignment.CenterVertically) {
                         Icon(Icons.Rounded.PlaylistPlay, null, Modifier.size(18.dp))
                         Text(stringResource(R.string.queued_count, chat.followUps.size), Modifier.weight(1f).padding(start = 8.dp), style = MaterialTheme.typography.labelMedium)
                         Icon(if (queueExpanded) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore, null)
                     }
-                    if (queueExpanded) LazyColumn(Modifier.heightIn(max = 140.dp)) {
+                    if (queueExpanded) LazyColumn(Modifier.testTag("composer.queue.items").heightIn(max = 140.dp)) {
                         items(chat.followUps, key = { it.id }) { item -> FollowUpRow(item, store, "follow:${item.id}" in state.workflow.busy) }
                     }
                 }
@@ -453,7 +457,7 @@ internal fun ColumnScope.ChatConversation(
             ServerCapability.followUps !in state.workflow.unsupported, store::draft,
             attach,
             { clearPickError(); store.send() }, { store.stop() }, { store.mode(it) }, { clearPickError(); store.removeImage(it) },
-            compactHeight = compactIme,
+            compactHeight = compactComposer,
             applyCompletion = completionMatch?.let { (trigger, options) ->
                 options.firstOrNull()?.let { (_, replacement) ->
                     { store.draft(chat.draft.take(trigger.start) + replacement); true }
@@ -462,6 +466,31 @@ internal fun ColumnScope.ChatConversation(
     }
     state.workflow.original?.let { bytes ->
         OriginalImagePreviewDialog(bytes = bytes, dismiss = store::dismissOriginal)
+    }
+}
+
+/** The last child is the editor. Measure it first, then share the actual remaining pixels
+ * between status, queue and suggestions. Placement and accessibility order stay top to bottom. */
+@Composable
+private fun ComposerStack(compactIme: Boolean, content: @Composable () -> Unit) {
+    Layout(content, Modifier.fillMaxWidth().padding(bottom = if (compactIme) 0.dp else 8.dp)) { children, constraints ->
+        val loose = constraints.copy(minHeight = 0, minWidth = 0)
+        val editor = children.last().measure(loose)
+        val gap = 8.dp.roundToPx()
+        var remaining = constraints.maxHeight - editor.height
+        val panels = children.dropLast(1).map { child ->
+            child.measure(loose.copy(maxHeight = (remaining - gap).coerceAtLeast(0))).also {
+                if (it.height > 0) remaining -= it.height + gap
+            }
+        }
+        layout(constraints.maxWidth, constraints.maxHeight - remaining) {
+            var top = 0
+            for (panel in panels) if (panel.height > 0) {
+                panel.placeRelative(0, top)
+                top += panel.height + gap
+            }
+            editor.placeRelative(0, top)
+        }
     }
 }
 
@@ -963,7 +992,7 @@ internal fun Autocomplete(match: Pair<ComposerTrigger, List<Pair<String, String>
         border = BorderStroke(1.dp, tokens.border.copy(alpha = 0.7f)),
     ) {
         LazyColumn(
-            modifier = Modifier.heightIn(max = 156.dp).fillMaxWidth(),
+            modifier = Modifier.testTag("composer.completions").heightIn(max = 156.dp).fillMaxWidth(),
             contentPadding = PaddingValues(vertical = 4.dp),
         ) {
             itemsIndexed(options, key = { _, item -> item.second }) { index, (label, replacement) ->
@@ -976,6 +1005,7 @@ internal fun Autocomplete(match: Pair<ComposerTrigger, List<Pair<String, String>
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
+                        .testTag("composer.completion.$index")
                         .clickable { apply(text.take(trigger.start) + replacement) }
                         .padding(horizontal = 14.dp, vertical = 10.dp),
                     verticalAlignment = Alignment.CenterVertically,
@@ -1084,17 +1114,17 @@ private fun WorkspaceList(
     val zone = java.time.ZoneId.systemDefault()
     val multipleWorkspaces = state.data.workspaces.size > 1
     val total = remember(state.data.sessionsByWorkspace) { state.data.sessionsByWorkspace.values.sumOf { it.size } }
-    val workspaceSections = remember(state.data.workspaces, state.data.sessionsByWorkspace, state.workflow.chats, state.workflow.runnerStates, search, filter, visualTime, zone) {
-        val now = java.time.Instant.ofEpochMilli(visualTime)
+    val summaries = state.workflow.sessionSummaries
+    val now = java.time.Instant.ofEpochMilli(visualTime)
+    val workspaceSections = remember(state.data.workspaces, state.data.sessionsByWorkspace, summaries, state.workflow.runnerStates, search, filter, now.atZone(zone).toLocalDate(), zone) {
         state.data.workspaces.sortedByDescending { it.isPinned }.mapNotNull { ws ->
             val matching = state.data.sessionsByWorkspace[ws.jid].orEmpty().map { sid ->
                 val address = SessionAddress.runtimeJid(ws.jid, sid.id)
-                sid.withLatestActivity(state.workflow.chats[address]?.messages.orEmpty()).copy(
-                    status = state.workflow.runnerStates[address] ?: if (state.workflow.chats[address]?.streaming == true) "running" else sid.status)
+                sid.project(summaries[address], state.workflow.runnerStates[address])
             }.filter { sid ->
-                val messages = state.workflow.chats[SessionAddress.runtimeJid(ws.jid, sid.id)]?.messages.orEmpty()
+                val summary = summaries[SessionAddress.runtimeJid(ws.jid, sid.id)]
                 (ws.name.contains(search, true) || sid.name.contains(search, true)) &&
-                    (filter == ConversationFilter.All || sid.latestIsAutomation(messages) == (filter == ConversationFilter.Automation))
+                    (filter == ConversationFilter.All || (sid.rowRole(summary) == PreviewRole.Automation) == (filter == ConversationFilter.Automation))
             }
             if (matching.isNotEmpty() || search.isBlank() && filter == ConversationFilter.All) {
                 Triple(ws, matching.firstOrNull(), groupedSessions(matching, now, zone))
@@ -1146,9 +1176,9 @@ private fun WorkspaceList(
                         }
                     }
                     items(sessions, key = { "${ws.jid}:${it.id}" }) { sid ->
-                        val messages = state.workflow.chats[SessionAddress.runtimeJid(ws.jid, sid.id)]?.messages.orEmpty()
+                        val summary = summaries[SessionAddress.runtimeJid(ws.jid, sid.id)]
                         SessionRow(ws, sid, ws.jid == state.data.selectedWorkspaceJid && sid.id == state.data.selectedSessionId,
-                            { select(ws.jid, sid.id) }, { store.pin(ws.jid, sid) }, { editSession(ws.jid, sid) }, messages,
+                            { select(ws.jid, sid.id) }, { store.pin(ws.jid, sid) }, { editSession(ws.jid, sid) }, sid.rowRole(summary),
                             containerColor = headerColor)
                     }
                 }

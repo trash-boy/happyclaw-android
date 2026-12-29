@@ -182,6 +182,67 @@ class HappyClawWebSocketTest {
         assertNull(HappyClawWebSocketClient.extractSequence("""{"seq":0}"""))
     }
 
+    @Test fun oneParseYieldsBothCursorAndEventAndCancellationEscapes() {
+        var parses = 0
+        val raw = """{"seq":42,"type":"run_finished","chatJid":"ws"}"""
+        val frame = HappyClawWebSocketClient.decodeFrame(raw) { parses++; HappyClawJson.parseToJsonElement(it) }
+        assertEquals(1, parses)
+        assertEquals(42, frame?.sequence)
+        assertEquals(HappyClawSocketEvent.RunFinished("ws", null), frame?.event)
+        assertNull(HappyClawWebSocketClient.decodeFrame("[]"))
+        assertNull(HappyClawWebSocketClient.decodeFrame("""{"seq":7,"type":"credential_login"}"""))
+        assertEquals(0, HappyClawWebSocketClient.decodeFrame("""{"type":"ws_resume_ack","latestSeq":0}""")?.sequence)
+        assertThrows(CancellationException::class.java) {
+            HappyClawWebSocketClient.decodeFrame(raw) { throw CancellationException() }
+        }
+    }
+
+    @Test fun blockedCollectorDrainsCriticalFramesBeforeIncrementalResume() = runBlocking {
+        MockWebServer().use { server ->
+            server.start()
+            val count = HappyClawWebSocketClient.FRAME_CAPACITY + 4
+            val sent = CompletableDeferred<Unit>()
+            server.enqueue(upgrade { socket ->
+                for (seq in 1..count) socket.send("""{"seq":$seq,"type":"run_started","runId":"$seq"}""")
+                socket.send("""{"type":"credential_login","appId":"a","sessionId":"s","event":{"type":"done","seq":1}}""")
+                socket.send("""{"type":"work_item_updated","item":{"id":"w","stage":"approval"}}""")
+                socket.send("""{"type":"message_deleted","messageId":"m","chatJid":"ws"}""".encodeUtf8())
+                socket.send("""{"seq":99,"type":"run_finished","chatJid":"ws"}""")
+                sent.complete(Unit)
+            })
+            server.enqueue(upgrade { it.send("""{"type":"ws_resume_ack","latestSeq":0,"replayed":0}""") })
+            HappyClawWebSocketClient(server.url("/").toString(), "t", sleep = { fail("Backlog entered backoff") }).use { client ->
+                val events = withTimeout(8_000) {
+                    client.events().onEach { if (it == HappyClawSocketEvent.Connected && server.requestCount == 1) {
+                        sent.await(); delay(650)
+                    } }.take(count + 8).toList()
+                }
+                assertEquals((1..count).map(Int::toString), events.filterIsInstance<HappyClawSocketEvent.RunStarted>().map { it.runId })
+                assertTrue(events[count + 1] is HappyClawSocketEvent.CredentialLogin)
+                assertTrue((events[count + 2] as HappyClawSocketEvent.WorkItemUpdated).item.needsApproval)
+                assertEquals(HappyClawSocketEvent.MessageDeleted("ws", "m"), events[count + 3])
+                assertEquals(HappyClawSocketEvent.RunFinished("ws", null), events[count + 4])
+                assertEquals(HappyClawSocketEvent.Resumed(0, true), events.last())
+                assertEquals("/ws", server.takeRequest().path)
+                assertEquals("/ws?afterSeq=99", server.takeRequest().path)
+            }
+        }
+    }
+
+    @Test fun cancellingWithAFullQueueUnblocksTheSocketReader() = runBlocking {
+        MockWebServer().use { server ->
+            server.start()
+            server.enqueue(upgrade { socket -> repeat(128) { socket.send("""{"type":"run_started"}""") } })
+            HappyClawWebSocketClient(server.url("/").toString(), "t").use { client ->
+                withTimeout(5_000) {
+                    val first = client.events().onEach { delay(400) }.first()
+                    assertEquals(HappyClawSocketEvent.Connected, first)
+                }
+                assertEquals(1, server.requestCount)
+            }
+        }
+    }
+
     @Test
     fun ignoresInvalidAndUnknownFrames() {
         for (raw in

@@ -19,6 +19,9 @@ import com.android.resources.ScreenOrientation
 import io.happyclaw.design.HappyClawTheme
 import io.happyclaw.domain.AppearancePreferences
 import io.happyclaw.domain.PlatformDestination
+import io.happyclaw.domain.HCTextSizeScale
+import io.happyclaw.domain.HappyClawAppearanceMode
+import io.happyclaw.kit.QueuedFollowUp
 import org.junit.Assert.*
 import org.junit.Rule
 import org.junit.Test
@@ -224,6 +227,70 @@ class CompactImeLayoutUiTest {
             assertEquals(if (BuildConfig.JITUO) 1 else 2, nodes.count { it.config.contains(SemanticsProperties.EditableText) })
             assertEquals(BuildConfig.JITUO, nodes.any { it.description("展开会话列表") })
             ime = 217
+        }
+    }
+
+    @Test fun wideSidebarUsesTheDisplayedTimelineAndItsRunningState() {
+        val screens = listOf(PreviewScreen.Chat, PreviewScreen.ChatEmpty, PreviewScreen.ChatDraft,
+            PreviewScreen.AutomationChat, PreviewScreen.MessageSources, PreviewScreen.LongUserMessage)
+        var screen by mutableStateOf(screens.first())
+        render(screens.size, {
+            SnapshotWindowInsets(landscape = true) { key(screen) { DesignPreview(screen, dark = false) } }
+        }) { step, nodes ->
+            val selected = nodes.filter { node -> node.ancestors().any { it.config.getOrNull(SemanticsProperties.Selected) == true } }
+            assertTrue(screen.name, selected.any { it.description("已置顶") })
+            assertEquals(screen.name, screen == PreviewScreen.Chat, selected.any { it.description("执行中") })
+            val automation = selected.any { node -> node.config.getOrNull(SemanticsProperties.Text).orEmpty().any { it.text.startsWith("定时任务：") } }
+            assertEquals(screen.name, screen == PreviewScreen.Chat || screen == PreviewScreen.AutomationChat, automation)
+            screens.getOrNull(step + 1)?.let { screen = it }
+        }
+    }
+
+    @Test fun oneThirdWindowReservesEditorAndActionBeforeQueueAndCompletions() {
+        val base = designPreviewState()
+        val key = base.composerKey()!!
+        val queue = List(8) { QueuedFollowUp("q$it", key, content = "待处理消息 $it") }
+        var ime by mutableIntStateOf(350)
+        var streaming by mutableStateOf(true)
+        val appearance = AppearancePreferences(appearanceMode = HappyClawAppearanceMode.dark, textSize = HCTextSizeScale.extraLarge)
+        render(5, {
+            val scope = rememberCoroutineScope()
+            val chat = base.activeChat().copy(draft = "/", streaming = streaming, followUps = queue)
+            val state = base.cacheSession(key, chat)
+            val store = remember { WorkflowStore({ null }, { scope }, { state }, {}, {}) }
+            SnapshotWindowInsets(imeBottom = ime, landscape = true) {
+                HappyClawTheme(appearance, carMode = true) {
+                    CompositionLocalProvider(LocalInspectionMode provides true) {
+                        Box(Modifier.width(427.dp).windowInsetsPadding(appSystemInsets).imePadding()) {
+                            AdaptiveChat(state, store) { _, _ -> }
+                        }
+                    }
+                }
+            }
+        }, framesPerStep = 18) { step, nodes ->
+            fun tagged(tag: String) = nodes.singleOrNull { it.config.getOrNull(SemanticsProperties.TestTag) == "composer.$tag" }
+            val input = requireNotNull(tagged("input")).boundsInRoot
+            val action = requireNotNull(tagged(if (streaming) "stop" else "send"))
+            val bounds = action.boundsInRoot
+            assertTrue(input.width > 80 && input.height > 0 && input.bottom <= 600 - ime)
+            assertTrue(bounds.width >= 44 && bounds.height >= 44 && bounds.right <= 427 && bounds.bottom <= 600 - ime)
+            assertTrue(action.config.contains(SemanticsActions.OnClick))
+            when (step) {
+                0 -> {
+                    assertNull(tagged("queue.items"))
+                    val list = requireNotNull(tagged("completions")).boundsInRoot
+                    assertTrue(list.height > 0 && list.height < 156 && list.bottom <= input.top)
+                    assertTrue(requireNotNull(tagged("followUp")).boundsInRoot.right <= bounds.left)
+                    requireNotNull(tagged("queue.toggle")).click()
+                }
+                1 -> {
+                    assertTrue(requireNotNull(tagged("queue.items")).boundsInRoot.bottom <= input.top)
+                    ime = 410
+                }
+                2 -> streaming = false
+                3 -> ime = 0
+                4 -> assertTrue(requireNotNull(tagged("queue.items")).boundsInRoot.height > 0)
+            }
         }
     }
 

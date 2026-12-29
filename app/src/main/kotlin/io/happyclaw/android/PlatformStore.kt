@@ -53,7 +53,19 @@ class PlatformStore(
     private val runRevisions = mutableMapOf<String, Int>()
     private var memoryRequest: String? = null
     private var demoMemories = HappyClawFixtures.memories
-    fun reset() { jobs.values.forEach { it.cancel() }; jobs.clear(); freshness.clear(); workRevisions.clear(); runRevisions.clear(); memoryRequest = null; demoMemories = HappyClawFixtures.memories }
+    // Keys without a cached timeline still need to invalidate an in-flight inbox page on deletion.
+    private val inboxReads = mutableMapOf<String, Job>()
+    fun reset() {
+        val retired = jobs.values.toList()
+        jobs.clear()
+        inboxReads.clear()
+        retired.forEach { it.cancel() }
+        freshness.clear()
+        workRevisions.clear()
+        runRevisions.clear()
+        memoryRequest = null
+        demoMemories = HappyClawFixtures.memories
+    }
     private fun edit(block: (PlatformState) -> PlatformState) = update { it.copy(platform = block(it.platform)) }
     private fun command(key: String, block: suspend () -> Unit): Job? {
         if (jobs[key]?.isActive == true) return jobs[key]
@@ -182,6 +194,8 @@ class PlatformStore(
     }
     fun handle(event: HappyClawSocketEvent) {
         when (event) {
+            is HappyClawSocketEvent.Resumed -> if (event.gap && !state().isDemo) load(PlatformDestination.workItems, force = true)
+            is HappyClawSocketEvent.MessageDeleted -> inboxReads.remove(event.chatJid)
             is HappyClawSocketEvent.WorkItemUpdated -> mergeWork(event.item)
             is HappyClawSocketEvent.AutomationRunUpdated -> {
                 runRevisions[event.id] = (runRevisions[event.id] ?: 0) + 1
@@ -226,6 +240,7 @@ class PlatformStore(
     }
 
     fun inbox(force: Boolean = false) = command("inbox") {
+        val epoch = state().workflow.cacheEpoch
         if (!state().isDemo) refreshWorkspaces()?.join()
         load(PlatformDestination.workItems, force)?.join()
         if (!state().isDemo) {
@@ -240,30 +255,49 @@ class PlatformStore(
         for (automation in state().data.automations) runs(automation.id)?.join()
         // Bound parallel session/trace reads while preserving existing paginated messages.
         val addresses = state().data.sessionsByWorkspace.flatMap { (ws, sessions) -> sessions.map { ws to it.id } }
-        for (batch in addresses.chunked(4)) coroutineScope {
-            val results = batch.map { (ws, sid) -> async {
-                if (state().isDemo) return@async true
-                try {
-                    val key = SessionAddress.runtimeJid(ws, sid)
-                    val page = fetch { it.messages(ws, sid, null) }
-                    val traces = mutableMapOf<String, TurnTraceData>()
-                    for (message in page.messages.asReversed()) {
-                        if (message.isHiddenFollowUpInTimeline) continue
-                        if (!message.isFromMe) break
-                        val turn = message.turnId
-                        if (message.hasTrace == true && turn != null && ServerCapability.turnTraces !in state().workflow.unsupported) {
-                            try { traces["$key:$turn"] = fetch { it.trace(key, turn) } }
-                            catch (e: HappyClawApiError.UnsupportedEndpoint) { currentCoroutineContext().ensureActive(); update { it.copy(workflow = it.workflow.copy(unsupported = it.workflow.unsupported + e.capability)) } }
-                        }
-                    }
-                    update { current -> val chat = current.workflow.chats[key] ?: ChatSessionState(); current.copy(workflow = current.workflow.copy(chats = current.workflow.chats + (key to chat.copy(messages = mergeMessageLists(page.messages, chat.messages), hasMore = page.hasMore || chat.hasMore)), traces = current.workflow.traces + traces)) }
-                    true
-                } catch (e: CancellationException) { throw e }
-                catch (e: HappyClawApiError.Unauthorized) { throw e }
-                catch (_: Exception) { currentCoroutineContext().ensureActive(); false }
-            } }.awaitAll()
+        for (batch in addresses.chunked(4)) {
+            if (state().isDemo || state().workflow.cacheEpoch != epoch) break
+            val results = coroutineScope {
+                batch.map { (ws, sid) -> async { readInboxSession(ws, sid, epoch) } }.awaitAll()
+            }
             if (results.any { !it }) edit { it.copy(errors = it.errors + ("inbox" to AppMessage(R.string.request_failed))) }
         }
+    }
+
+    private suspend fun readInboxSession(ws: String, sid: String, epoch: Long): Boolean {
+        val key = SessionAddress.runtimeJid(ws, sid)
+        val request = currentCoroutineContext().job
+        val before = state().workflow.chats[key]?.messages
+        inboxReads[key] = request
+        fun current(snapshot: AppState) = inboxReads[key] === request && snapshot.workflow.cacheEpoch == epoch &&
+            snapshot.workflow.chats[key]?.messages === before && snapshot.data.sessionsByWorkspace[ws]?.any { it.id == sid } == true
+        try {
+            val page = fetch { it.messages(ws, sid, null) }
+            val traces = mutableMapOf<String, TurnTraceData>()
+            for (message in page.messages.asReversed()) {
+                if (message.isHiddenFollowUpInTimeline) continue
+                if (!message.isFromMe) break
+                val turn = message.turnId
+                if (message.hasTrace == true && turn != null && ServerCapability.turnTraces !in state().workflow.unsupported) {
+                    if (!current(state())) return true
+                    try { traces["$key:$turn"] = fetch { it.trace(key, turn) } }
+                    catch (e: HappyClawApiError.UnsupportedEndpoint) {
+                        currentCoroutineContext().ensureActive()
+                        update { it.copy(workflow = it.workflow.copy(unsupported = it.workflow.unsupported + e.capability)) }
+                    }
+                }
+            }
+            update { snapshot ->
+                if (!current(snapshot)) return@update snapshot
+                val chat = snapshot.workflow.chats[key] ?: ChatSessionState()
+                snapshot.cacheSession(key, chat.copy(messages = mergeMessageLists(page.messages, chat.messages, chat.olderPageLoaded),
+                    hasMore = page.hasMore || chat.hasMore), traces)
+            }
+            return true
+        } catch (e: CancellationException) { throw e }
+        catch (e: HappyClawApiError.Unauthorized) { throw e }
+        catch (e: Exception) { e.rethrowIfCancellation(); currentCoroutineContext().ensureActive(); return false }
+        finally { inboxReads.remove(key, request) }
     }
     fun toggle(item: SkillItem) = command("skill:${item.id}") {
         if (!state().isDemo) fetch { it.toggleSkill(item.id, !item.enabled) }

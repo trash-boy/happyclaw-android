@@ -68,6 +68,87 @@ class PlatformStoreTest {
         val scope = CoroutineScope(SupervisorJob() + StandardTestDispatcher(test.testScheduler))
         val store = PlatformStore({ api }, { scope }, { value }, { value = it(value) }, { expired = true }, { test.testScheduler.currentTime })
     }
+    @Test fun resumeGapRefreshesApprovalsWithoutOverwritingANewerWorkEvent() = runTest {
+        val h = Harness(this)
+        h.store.handle(HappyClawSocketEvent.Resumed(2, false)); runCurrent()
+        assertNull(h.api.calls["workItems"])
+        val gate = CompletableDeferred<Unit>()
+        h.api.gate = { if (it == "workItems") gate.await() }
+        h.store.handle(HappyClawSocketEvent.Resumed(0, true)); runCurrent()
+        h.store.handle(HappyClawSocketEvent.Resumed(0, true)); runCurrent()
+        val newer = h.api.work.copy(title = "Updated approval")
+        h.store.handle(HappyClawSocketEvent.WorkItemUpdated(newer))
+        gate.complete(Unit); advanceUntilIdle()
+        assertEquals(1, h.api.calls["workItems"])
+        assertEquals(newer, h.value.workflow.workItems.single())
+        h.scope.cancel()
+    }
+
+    @Test fun replayedDeleteInvalidatesOnlyThePendingInboxPageEvenWithoutACachedChat() = runTest {
+        val h = Harness(this)
+        val ids = listOf("s", "other")
+        h.value = h.value.copy(data = StateSnapshot(sessionsByWorkspace = mapOf("ws" to ids.map { SessionInfo(it, it) })))
+        h.api.messageLists = mapOf("ws" to listOf(ChatMessage("old", "ws", "bot", "Bot", "old", "now", true, turnId = "t", hasTrace = true)))
+        val gate = CompletableDeferred<Unit>()
+        h.api.gate = { if (it == "trace") gate.await() }
+        h.store.inbox(); runCurrent()
+        assertEquals(2, h.api.calls["trace"])
+        h.store.handle(HappyClawSocketEvent.MessageDeleted("ws#agent:s", "old"))
+        gate.complete(Unit); advanceUntilIdle()
+        assertEquals(setOf("ws#agent:other"), h.value.workflow.chats.keys)
+        assertEquals(setOf("ws#agent:other:t"), h.value.workflow.traces.keys)
+        assertFalse("inbox" in h.value.platform.busy)
+        h.scope.cancel()
+    }
+
+    @Test fun resetDuringInboxReadAllowsSameSessionToReloadBeforeOldCleanup() = runTest {
+        val h = Harness(this)
+        val data = StateSnapshot(sessionsByWorkspace = mapOf("ws" to listOf(SessionInfo("s", "session"))))
+        h.value = AppState(data = data)
+        val old = CompletableDeferred<Unit>()
+        val fresh = CompletableDeferred<Unit>()
+        h.api.gate = { if (it == "messages:ws") withContext(NonCancellable) { old.await() } }
+        val first = h.store.inbox()!!
+        runCurrent()
+        assertEquals(1, h.api.calls["messages:ws"])
+        h.store.reset()
+        assertTrue(first.isCancelled)
+        h.value = AppState(data = data)
+        h.api.gate = { if (it == "messages:ws") fresh.await() }
+        h.store.inbox(); runCurrent()
+        assertEquals(2, h.api.calls["messages:ws"])
+        old.complete(Unit); runCurrent()
+        assertTrue(h.value.workflow.chats.isEmpty())
+        assertTrue("inbox" in h.value.platform.busy)
+        h.api.messageLists = mapOf("ws" to listOf(ChatMessage("new", "ws", "bot", "Bot", "fresh", "now", true)))
+        fresh.complete(Unit); advanceUntilIdle()
+        assertEquals("new", h.value.workflow.chats.getValue("ws#agent:s").messages.single().id)
+        assertFalse("inbox" in h.value.platform.busy)
+        h.scope.cancel()
+    }
+
+    @Test fun inboxKeepsQuestionsEvenAfterHistoryAndTraceEvictionAndRejectsLateWrites() = runTest {
+        val h = Harness(this)
+        val sessions = (1..22).map { SessionInfo("s$it", "session") }
+        h.value = h.value.copy(data = StateSnapshot(sessionsByWorkspace = mapOf("ws" to sessions)))
+        h.api.messageLists = mapOf("ws" to listOf(ChatMessage("a", "ws", "bot", "Bot", "answer", "now", true, turnId = "t", hasTrace = true)))
+        h.store.inbox(); advanceUntilIdle()
+        assertEquals(SessionBudget().sessions, h.value.workflow.chats.size)
+        assertEquals(SessionBudget().sessions, h.value.workflow.traces.size)
+        assertEquals(22, h.value.inboxItems().count { it.kind == InboxKind.question })
+        val gate = CompletableDeferred<Unit>()
+        h.api.gate = { if (it == "trace") gate.await() }
+        h.store.inbox(true); runCurrent()
+        assertTrue("inbox" in h.value.platform.busy)
+        h.value = h.value.limitSessions(trim = true)
+        gate.complete(Unit); advanceUntilIdle()
+        assertTrue(h.value.workflow.chats.isEmpty())
+        assertTrue(h.value.workflow.traces.isEmpty())
+        assertFalse("inbox" in h.value.platform.busy)
+        assertEquals(22, h.value.inboxItems().count { it.kind == InboxKind.question })
+        h.scope.cancel()
+    }
+
     @Test fun commuteBriefingUsesDemoFixturesWithoutNetworkAndDoesNotReadFailuresAloudTwice() = runTest {
         val h = Harness(this, demo = true)
         h.value = h.value.copy(data = StateSnapshot(automations = HappyClawFixtures.automations))

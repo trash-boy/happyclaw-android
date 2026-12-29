@@ -47,5 +47,11 @@ class AppContainer(context: Context) {
 }
 
 class HappyClawApplication : Application() {
-    val container: AppContainer by lazy { AppContainer(this) }
+    private val lazyContainer = lazy { AppContainer(this) }
+    val container: AppContainer by lazyContainer
+
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        if (lazyContainer.isInitialized()) container.appStore.workflows.trimMemory()
+    }
 }
