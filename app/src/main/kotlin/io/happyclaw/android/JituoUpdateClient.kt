@@ -66,7 +66,7 @@ internal class JituoUpdateClient(
     private val json = Json { ignoreUnknownKeys = true }
 
     suspend fun check(url: String, localVersion: Int): JituoManifest? = withContext(Dispatchers.IO) {
-        fetch(requireNotNull(updateHttpsUrl(url)), timeoutMillis = 20_000) { body ->
+        fetch(requireNotNull(updateHttpsUrl(url)), timeoutMillis = 20_000) { body, _ ->
             // Bound memory even for an unknown-length or compressed response.
             val source = body.source()
             require(!source.request(256 * 1024L + 1))
@@ -93,7 +93,10 @@ internal class JituoUpdateClient(
                 if (available <= 0) throw InsufficientUpdateSpace()
                 val part = File.createTempFile("update-", ".part", directory)
                 try {
-                    fetch(url, totalTimeoutMillis) { body -> writePart(body, part, available, progress) }
+                    fetch(url, totalTimeoutMillis) { body, wireLength ->
+                        if (wireLength > maxBytes) throw ApkTooLarge()
+                        writePart(body, part, available, progress)
+                    }
                     verifyPart(part, manifest)
                     ensureActive()
                     val apk = File(directory, "${part.nameWithoutExtension}.apk")
@@ -171,7 +174,7 @@ internal class JituoUpdateClient(
     private suspend fun <T> fetch(
         url: HttpUrl,
         timeoutMillis: Long,
-        read: (ResponseBody) -> T,
+        read: (ResponseBody, Long) -> T,
     ): T = suspendCancellableCoroutine { pending ->
         val call = http.newCall(Request.Builder().url(url).build())
         call.timeout().timeout(timeoutMillis, TimeUnit.MILLISECONDS)
@@ -179,7 +182,9 @@ internal class JituoUpdateClient(
         val result = try {
             call.execute().use { response ->
                 if (!response.isSuccessful) throw IOException("HTTP ${response.code}")
-                read(response.body ?: throw IOException())
+                // Transparent gzip decoding removes Content-Length from the application response.
+                val wireLength = response.networkResponse?.header("Content-Length")?.toLongOrNull() ?: -1L
+                read(response.body ?: throw IOException(), wireLength)
             }
         } catch (failure: Exception) {
             // call.cancel() may surface as a socket error while execute/read is blocking.

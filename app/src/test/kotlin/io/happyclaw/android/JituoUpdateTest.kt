@@ -7,6 +7,7 @@ import java.io.File
 import java.io.IOException
 import java.security.MessageDigest
 import java.util.concurrent.TimeUnit
+import java.util.zip.GZIPOutputStream
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.flow.first
@@ -16,6 +17,7 @@ import okhttp3.OkHttpClient
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
 import okhttp3.mockwebserver.SocketPolicy
+import okio.Buffer
 import org.junit.Assert.*
 import org.junit.Rule
 import org.junit.Test
@@ -226,6 +228,31 @@ class JituoUpdateTest {
                 assertTrue(updatesDir.listFiles()!!.isEmpty())
             }
         }
+    }
+
+    @Test fun gzipContentLengthIsCheckedBeforeWritingDecodedApk() = runTest {
+        val bytes = "test-apk".toByteArray()
+        val encoded = Buffer()
+        GZIPOutputStream(encoded.outputStream()).use { it.write(bytes) }
+        val limit = bytes.size.toLong()
+        assertTrue(encoded.size > limit)
+        val hash = MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }
+        val smallApk = manifest.copy(sha256 = hash)
+        val limited = JituoUpdateClient(verifier, http, maxBytes = limit)
+        val response = MockResponse().setBody(encoded).setHeader("Content-Encoding", "gzip")
+        server.enqueue(response)
+        var received = 0L
+        try {
+            limited.download(smallApk, temp.root) { count, _ -> received = count }
+            fail("oversized gzip response was published")
+        } catch (_: ApkTooLarge) {
+            assertEquals(0L, received)
+            assertTrue(updatesDir.listFiles()!!.isEmpty())
+        }
+        server.enqueue(response)
+        val exact = JituoUpdateClient(verifier, http, maxBytes = encoded.size)
+        val apk = exact.download(smallApk, temp.root) { _, total -> assertEquals(-1L, total) }
+        assertArrayEquals(bytes, apk.readBytes())
     }
 
     @Test fun checksCacheSpaceBeforeWritingAndAcceptsExactLimitsWithThrottledProgress() = runTest {
