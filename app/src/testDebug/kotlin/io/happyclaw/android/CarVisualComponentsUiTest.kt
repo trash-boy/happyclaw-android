@@ -1,5 +1,7 @@
 package io.happyclaw.android
 
+import android.content.ContextWrapper
+import android.content.Intent
 import android.graphics.Canvas
 import android.view.View
 import android.view.ViewTreeObserver
@@ -18,6 +20,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.ClipboardManager
 import androidx.compose.ui.platform.ComposeView
 import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.ViewRootForTest
 import androidx.compose.ui.semantics.*
@@ -472,6 +475,52 @@ class CarVisualComponentsUiTest(private val car: Boolean, private val wide: Bool
             checks++
         }
         assertEquals(3, checks)
+    }
+
+    @Test fun navigationOnlyAppearsOnCarAssistantRepliesAndOpensTheSelectedPlace() {
+        val intents = mutableListOf<Intent>()
+        val context = object : ContextWrapper(paparazzi.context) {
+            override fun startActivity(intent: Intent) { intents += intent }
+        }
+        val speech = ReplySpeechController(kotlinx.coroutines.test.TestScope(), { error("Unexpected speech") }) { fail() }
+        val address = "滨江路 8 号 A+B 座 #1" + "地下停车场东侧".repeat(5)
+        var reply by mutableStateOf(HappyClawFixtures.initialMessages[1].copy(
+            content = "地址：$address\n[东站](geo:30.2,120.1)\n地点：第三站"))
+        val view = ComposeView(paparazzi.context).apply { setContent {
+            HappyClawTheme(preferences, carMode = car) {
+                CompositionLocalProvider(LocalContext provides context) {
+                    Column(Modifier.fillMaxSize()) {
+                        ReplyActions(HappyClawFixtures.initialMessages.first().copy(content = "地点：用户输入"), speech)
+                        ReplyActions(reply.copy(sourceKind = "provider_fallback_notice"), speech)
+                        ReplyActions(reply, speech)
+                    }
+                }
+            }
+        } }
+        var checks = 0
+        frames(view) { frame ->
+            if (frame != 4 && frame != 10) return@frames
+            val all = nodes(view)
+            val labels = all.flatMap { it.config.getOrNull(SemanticsProperties.Text).orEmpty() }
+                .map { it.text }.filter { it.startsWith("去这里") }
+            assertEquals(1, all.buttons("朗读").size)
+            if (car && frame == 4) {
+                assertEquals(listOf("去这里 · $address", "去这里 · 东站"), labels)
+                labels.forEach { label ->
+                    val button = all.buttons(label).single()
+                    assertTrue(button.boundsInRoot.height >= 64f)
+                    assertTrue(button.boundsInRoot.left >= 0f && button.boundsInRoot.right <= view.width)
+                    assertTrue(button.config[SemanticsActions.OnClick].action!!.invoke())
+                }
+                assertEquals(listOf(Intent.ACTION_VIEW, Intent.ACTION_VIEW), intents.map { it.action })
+                assertEquals(CarDestination(address, address).geoUri, intents.first().dataString)
+                assertEquals("geo:0,0?q=30.2%2C120.1", intents.last().dataString)
+            } else assertTrue(labels.isEmpty())
+            if (frame == 4) reply = reply.copy(content = "普通回复")
+            checks++
+        }
+        speech.dispose()
+        assertEquals(2, checks)
     }
 
     @Test fun onlyAssistantTextHasActionsAndPlaybackSelectionMovesBetweenReplies() {
