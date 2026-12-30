@@ -330,16 +330,19 @@ class Suite:
             self.step('restore light', None, lambda n: has(n, 'appearance.preview.light'))
         self.back()
         self.shortcut('settings')
-        version = re.search(r'\bversionName=(\S+)', self.phone.shell('dumpsys', 'package', PACKAGE))
-        require(version, 'Cannot determine installed version')
+        package = self.phone.shell('dumpsys', 'package', PACKAGE)
+        version = re.search(r'\bversionName=(\S+)', package)
+        code = re.search(r'\bversionCode=(\d+)\b', package)
+        require(version and code, 'Cannot determine installed version')
         self.report['version'] = version[1]
+        self.report['versionCode'] = int(code[1])
+        expected = f'{version[1]} ({code[1]})'
         self.scroll_to('settings.version')
-        if self.updates:
-            self.scroll_to('jituo_update_check')
-        else:
-            self.scroll_to('配对与退出')
-        self.step('version and update channel', None, lambda n: one(n, 'settings.version').text.strip() == version[1] and
-                  has(n, 'jituo_update_check') == self.updates and has(n, '检查更新') == self.updates)
+        self.scroll_to('jituo_update_check' if self.updates else 'jituo_update_unconfigured')
+        self.step('version and update channel', None, lambda n: one(n, 'settings.version').text.strip() == expected and
+                  has(n, 'jituo_update_check') == self.updates and has(n, '检查更新') == self.updates and
+                  has(n, 'jituo_update_unconfigured') == (not self.updates) and
+                  has(n, '本地构建未配置更新源') == (not self.updates))
         self.scroll_to('返回', False)
         self.back()
 

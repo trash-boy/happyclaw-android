@@ -654,10 +654,10 @@ class JituoUpdateTest {
         val httpUrl = server.url("/package.apk").toString()
         for (invalid in listOf(httpUrl, "", "https:/package.apk", "file:///package.apk",
             apkUrl.replace("https://", "https://user@"))) {
-            openUpdateInBrowser(invalid, opened::add)
+            assertFalse(openUpdateInBrowser(invalid, opened::add))
             assertTrue("Unexpected browser launch for $invalid", opened.isEmpty())
         }
-        openUpdateInBrowser(apkUrl, opened::add)
+        assertTrue(openUpdateInBrowser(apkUrl, opened::add))
         assertEquals(listOf(apkUrl), opened)
     }
 
@@ -675,9 +675,9 @@ class JituoUpdateTest {
             val blocked = updates.state.value as UpdateState.Blocked
             val invalid = blocked.copy(ready = ready.copy(apkUrl = server.url("/").toString()))
             assertNull(updateHttpsUrl(invalid.ready.apkUrl))
-            updates.downloadInBrowser(invalid) { fail("HTTP") }
+            updates.downloadInBrowser(invalid) { throw AssertionError("HTTP") }
             val stale = blocked.copy(ready = blocked.ready.copy(attempt = blocked.ready.attempt + 1))
-            updates.downloadInBrowser(stale) { fail("stale HTTPS action") }
+            updates.downloadInBrowser(stale) { throw AssertionError("stale HTTPS action") }
             assertEquals(blocked, updates.state.value)
             updates.downloadInBrowser(blocked, opened::add)
         }
@@ -702,7 +702,7 @@ class JituoUpdateTest {
         val retry = updates.state.value as UpdateState.Ready
         resume(initial, true)
         updates.postpone(blocked)
-        updates.downloadInBrowser(blocked) { fail("stale action") }
+        updates.downloadInBrowser(blocked) { throw AssertionError("stale action") }
         repeat(2) { resume(retry) }
         updates.onPermissionResult(initial)
         assertEquals(UpdateState.AwaitingPermission(retry), updates.state.value)
@@ -714,6 +714,76 @@ class JituoUpdateTest {
         assertEquals(listOf(initial.file), installs)
         assertEquals(UpdateState.Idle, updates.state.value)
         assertEquals(2, server.requestCount)
+    }
+
+    @Test fun browserFailureAfterDenialKeepsRetryAndInstallsTheSameApk() = runTest {
+        val updates = verifiedUpdate()
+        val initial = updates.state.value as UpdateState.Ready
+        var requests = 0
+        val installs = mutableListOf<File>()
+        fun resume(granted: Boolean) = updates.installWhenResumed(
+            updates.state.value as UpdateState.Ready, { granted }, { requests++ }, installs::add,
+        )
+        resume(false)
+        updates.onPermissionResult(initial)
+        resume(false)
+        val blocked = UpdateState.Blocked(initial.copy(permissionRequested = true), InstallBlock.PermissionDenied)
+        assertEquals(blocked, updates.state.value)
+        val failure = updates.downloadInBrowser(blocked) { url ->
+            assertEquals(apkUrl, url)
+            assertTrue(updates.state.value is UpdateState.Blocked)
+            updates.downloadInBrowser(blocked) { throw AssertionError("reentrant launch") }
+            false
+        }
+        assertEquals(UpdateState.Notice(R.string.car_update_no_browser), failure)
+        val recovery = blocked.copy(browserAttempt = 1)
+        assertEquals(recovery, updates.state.value)
+        updates.retryPermission(recovery)
+        val retry = initial.copy(attempt = 1)
+        assertEquals(retry, updates.state.value)
+        resume(false)
+        updates.onPermissionResult(initial)
+        assertEquals(UpdateState.AwaitingPermission(retry), updates.state.value)
+        updates.onPermissionResult(retry)
+        resume(true)
+        assertEquals(2, requests)
+        assertEquals(listOf(initial.file), installs)
+        assertEquals(payload, installs.single().readText())
+        assertEquals(2, server.requestCount)
+        assertEquals(UpdateState.Idle, updates.state.value)
+    }
+
+    @Test fun browserExceptionAllowsAnotherLaunchAndOnlySuccessClosesThePrompt() = runTest {
+        val updates = verifiedUpdate()
+        val ready = updates.state.value as UpdateState.Ready
+        updates.installWhenResumed(ready, { false }, { throw SecurityException() }, { fail() })
+        val blocked = updates.state.value as UpdateState.Blocked
+        val failure = updates.downloadInBrowser(blocked) { throw SecurityException() }
+        assertEquals(UpdateState.Notice(R.string.car_update_no_browser), failure)
+        val retry = blocked.copy(browserAttempt = 1)
+        assertEquals(retry, updates.state.value)
+        val opened = mutableListOf<String>()
+        assertNull(updates.downloadInBrowser(retry) { url ->
+            assertEquals(retry.copy(browserAttempt = 2), updates.state.value)
+            opened.add(url)
+        })
+        updates.downloadInBrowser(retry, opened::add)
+        assertEquals(listOf(apkUrl), opened)
+        assertEquals(UpdateState.Idle, updates.state.value)
+    }
+
+    @Test fun browserResultCannotOverwriteANewerPermissionAttempt() = runTest {
+        for (opened in listOf(true, false)) {
+            val updates = verifiedUpdate()
+            val ready = updates.state.value as UpdateState.Ready
+            updates.installWhenResumed(ready, { false }, { throw SecurityException() }, { fail() })
+            val blocked = updates.state.value as UpdateState.Blocked
+            assertNull(updates.downloadInBrowser(blocked) {
+                updates.retryPermission(updates.state.value as UpdateState.Blocked)
+                opened
+            })
+            assertEquals(ready.copy(attempt = 1), updates.state.value)
+        }
     }
 
     @Test fun browserCancellationPropagatesAndConsumesTheChoiceOnce() = runTest {
@@ -728,8 +798,11 @@ class JituoUpdateTest {
         } catch (cancelled: CancellationException) {
             assertSame(cancellation, cancelled)
         }
+        val recovery = blocked.copy(browserAttempt = 1)
+        assertEquals(recovery, updates.state.value)
+        updates.downloadInBrowser(blocked) { throw AssertionError("replayed browser choice") }
+        updates.postpone(recovery)
         assertEquals(UpdateState.Idle, updates.state.value)
-        updates.downloadInBrowser(blocked) { fail("replayed browser choice") }
     }
 
     @Test fun postponeMissingBrowserAndCancellationLeaveNoPendingPermission() = runTest {
@@ -743,9 +816,12 @@ class JituoUpdateTest {
                 }, { fail() })
                 val blocked = updates.state.value as UpdateState.Blocked
                 if (action == "later") updates.postpone(blocked) else {
-                    updates.downloadInBrowser(blocked) { throw IllegalStateException() }
-                    assertEquals(UpdateState.Notice(R.string.car_update_no_browser), updates.state.value)
+                    val notice = updates.downloadInBrowser(blocked) { throw IllegalStateException() }
+                    assertEquals(UpdateState.Notice(R.string.car_update_no_browser), notice)
                     updates.dismiss()
+                    val recovery = blocked.copy(browserAttempt = 1)
+                    assertEquals(recovery, updates.state.value)
+                    updates.postpone(recovery)
                 }
                 updates.retryPermission(blocked)
                 assertNotEquals("cancel", action)

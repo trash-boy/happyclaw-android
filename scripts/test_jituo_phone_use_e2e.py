@@ -371,15 +371,22 @@ class AcceptanceTest(unittest.TestCase):
         self.suite.mode, self.suite.switch = Mock(), Mock()
         self.suite.back, self.suite.scroll_to = Mock(), Mock()
         self.phone.shell.side_effect = lambda command, *args: {
-            'pidof': '42', 'date': '0630', 'dumpsys': 'versionName=1.2.3'}.get(command, '')
-        for version, enabled, present, valid in [('1.2.3', True, True, True), ('1.2.3', False, False, True),
-                                                  ('版本号 1.2.3', True, True, False), ('1.2.30', True, True, False),
-                                                  ('1.2.3', True, False, False), ('1.2.3', False, True, False)]:
+            'pidof': '42', 'date': '0630', 'dumpsys': 'versionCode=42 minSdk=28\nversionName=1.2.3'}.get(command, '')
+        check = [node('jituo_update_check', '检查更新')]
+        hint = [node('jituo_update_unconfigured', '本地构建未配置更新源')]
+        full = '1.2.3 (42)'
+        for version, enabled, rows, valid in [
+            (full, True, check, True), (full, False, hint, True),
+            ('版本号 ' + full, True, check, False), ('1.2.30 (42)', True, check, False),
+            ('1.2.3', True, check, False), ('1.2.3 (43)', False, hint, False),
+            (full, True, [], False), (full, False, check, False), (full, False, [], False),
+            (full, True, check + hint, False), (full, False, check + hint, False),
+        ]:
             self.suite.updates = enabled
-            self.phone.tree.return_value = appearance + [node('settings.version', version)] + (
-                [node('jituo_update_check', '检查更新')] if present else [])
+            self.phone.tree.return_value = appearance + [node('settings.version', version)] + rows
             if valid:
                 self.suite.tc08()
+                self.assertEqual(42, self.suite.report['versionCode'])
             else:
                 with patch('jituo_phone_use_e2e.time.monotonic', side_effect=[0, 0, 0, 0, 15]):
                     with self.assertRaisesRegex(RuntimeError, 'timed out at version'):
@@ -398,25 +405,25 @@ class AcceptanceTest(unittest.TestCase):
         self.suite.mode, self.suite.switch, self.suite.back = Mock(), Mock(), Mock()
         for resource_id in ('jituo_update_check', 'io.happyclaw.android:id/jituo_update_check'):
             swipes = []
-            xml = (f'<hierarchy><node resource-id="io.happyclaw.android:id/settings.version" text="1.2.3"/>'
+            xml = (f'<hierarchy><node resource-id="io.happyclaw.android:id/settings.version" text="1.2.3 (42)"/>'
                    f'<node resource-id="{resource_id}" text="检查更新"/><node text="返回"/></hierarchy>')
             self.phone.tree.side_effect = None
             self.phone.tree.return_value = appearance + elements(xml)
             self.phone.shell.side_effect = lambda command, *args, swipes=swipes: (
                 swipes.append((command, *args)) or '' if command == 'input' else
-                {'pidof': '42', 'date': '0630', 'dumpsys': 'versionName=1.2.3'}.get(command, ''))
+                {'pidof': '42', 'date': '0630', 'dumpsys': 'versionCode=42 minSdk=28\nversionName=1.2.3'}.get(command, ''))
             self.suite.tc08()
             self.assertEqual([], swipes)
         swipes = []
         before = tabs('chat') + elements(
-            '<hierarchy><node resource-id="io.happyclaw.android:id/settings.version" text="1.2.3"/></hierarchy>')
+            '<hierarchy><node resource-id="io.happyclaw.android:id/settings.version" text="1.2.3 (42)"/></hierarchy>')
         after = tabs('chat') + elements(
-            '<hierarchy><node resource-id="io.happyclaw.android:id/settings.version" text="1.2.3"/>'
+            '<hierarchy><node resource-id="io.happyclaw.android:id/settings.version" text="1.2.3 (42)"/>'
             '<node resource-id="io.happyclaw.android:id/jituo_update_check" text="检查更新"/>'
             '<node text="返回"/></hierarchy>')
         self.phone.shell.side_effect = lambda command, *args: (
             swipes.append((command, *args)) or '' if command == 'input' else
-            {'pidof': '42', 'date': '0630', 'dumpsys': 'versionName=1.2.3'}.get(command, ''))
+            {'pidof': '42', 'date': '0630', 'dumpsys': 'versionCode=42 minSdk=28\nversionName=1.2.3'}.get(command, ''))
         self.phone.tree.side_effect = lambda: appearance + (after if swipes else before)
         self.suite.tc08()
         self.assertEqual([('input', 'swipe', '1280', '1200', '1280', '480', '400')], swipes)

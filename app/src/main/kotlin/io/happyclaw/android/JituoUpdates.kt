@@ -26,15 +26,15 @@ internal sealed interface UpdateState {
         val attempt: Int = 0,
     ) : UpdateState
     data class AwaitingPermission(val ready: Ready, val hostPaused: Boolean = false) : UpdateState
-    data class Blocked(val ready: Ready, val reason: InstallBlock) : UpdateState
+    data class Blocked(val ready: Ready, val reason: InstallBlock, val browserAttempt: Int = 0) : UpdateState
     data class Notice(val message: Int) : UpdateState
 }
 
 internal enum class InstallBlock { PermissionDenied, SettingsUnavailable, InstallerUnavailable, CacheEvicted }
 
-internal fun openUpdateInBrowser(apkUrl: String, browse: (String) -> Unit) {
-    val target = updateHttpsUrl(apkUrl) ?: return
-    browse(target.toString())
+internal fun openUpdateInBrowser(apkUrl: String, browse: (String) -> Boolean): Boolean {
+    val target = updateHttpsUrl(apkUrl) ?: return false
+    return browse(target.toString())
 }
 
 /** One instance per application. Commands run on main, progress comes from the IO worker. */
@@ -170,15 +170,20 @@ internal class JituoUpdates private constructor(
         current.compareAndSet(blocked, UpdateState.Idle)
     }
 
-    fun downloadInBrowser(blocked: UpdateState.Blocked, browse: (String) -> Unit) {
-        if (!current.compareAndSet(blocked, UpdateState.Idle)) return
-        try {
+    fun downloadInBrowser(blocked: UpdateState.Blocked, browse: (String) -> Boolean): UpdateState.Notice? {
+        // Consume this click, but keep the verified APK and recovery actions even on cancellation.
+        val attempt = blocked.copy(browserAttempt = blocked.browserAttempt + 1)
+        if (!current.compareAndSet(blocked, attempt)) return null
+        val opened = try {
             openUpdateInBrowser(blocked.ready.apkUrl, browse)
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (_: Exception) {
-            current.value = UpdateState.Notice(R.string.car_update_no_browser)
+            false
         }
+        if (opened) current.compareAndSet(attempt, UpdateState.Idle)
+        // A one-shot toast must not replace the blocked dialog with a dismissible Notice state.
+        return if (!opened && current.value == attempt) UpdateState.Notice(R.string.car_update_no_browser) else null
     }
 
     override fun onPause(owner: LifecycleOwner) {

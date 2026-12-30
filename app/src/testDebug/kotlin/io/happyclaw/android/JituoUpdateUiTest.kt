@@ -170,6 +170,28 @@ class JituoUpdateUiTest(private val width: Int, private val height: Int, private
 
     @get:Rule val temp = TemporaryFolder()
 
+    private fun assertUpdateDiagnostics(nodes: List<SemanticsNode>, enabled: Boolean) {
+        val version = nodes.single { it.config.getOrNull(SemanticsProperties.TestTag) == "settings.version" }
+        val expected = if (BuildConfig.JITUO) "${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})" else BuildConfig.VERSION_NAME
+        assertEquals(expected, version.text())
+        val missing = BuildConfig.JITUO && !enabled
+        val hints = nodes.filter { it.config.getOrNull(SemanticsProperties.TestTag) == "jituo_update_unconfigured" }
+        assertEquals(if (missing) 1 else 0, hints.size)
+        assertEquals(missing, nodes.any { it.text() == "本地构建未配置更新源" })
+        if (missing) {
+            val hint = hints.single()
+            assertEquals("本地构建未配置更新源", hint.text())
+            assertFalse(hint.config.contains(SemanticsActions.OnClick))
+            val pane = nodes.single { it.config.contains(SemanticsProperties.VerticalScrollAxisRange) }
+            val range = pane.config[SemanticsProperties.VerticalScrollAxisRange]
+            for (node in listOf(version, hint)) {
+                assertTrue(node.size.width > 0 && node.size.height > 0)
+                assertTrue(node.positionInRoot.x >= 0 && node.positionInRoot.x + node.size.width <= width)
+                assertTrue(node.positionInRoot.y + node.size.height <= pane.boundsInRoot.bottom + range.maxValue())
+            }
+        }
+    }
+
     @Test fun accountUsesTheBuiltVariantsUpdateConfiguration() = runTest {
         // Use the same defaults as AppContainer. Intercept before DNS, even for a real release URL.
         val url = updateHttpsUrl(BuildConfig.JITUO_UPDATE_URL)
@@ -192,6 +214,7 @@ class JituoUpdateUiTest(private val width: Int, private val height: Int, private
         render({
             AccountContent(AppState(), {}, null, {}, {}, false, {}, checkUpdates = updates?.let { it::checkManually })
         }) { nodes ->
+            assertUpdateDiagnostics(nodes, enabled)
             val checks = nodes.filter { it.config.getOrNull(SemanticsProperties.TestTag) == "jituo_update_check" }
             assertEquals(if (enabled) 1 else 0, checks.size)
             if (enabled && !clicked) {
@@ -209,8 +232,11 @@ class JituoUpdateUiTest(private val width: Int, private val height: Int, private
     @Test fun settingsOnlyOffersManualCheckWhenConfigured() {
         val enabled = width == 1280
         render({
-            AccountContent(AppState(), {}, null, {}, {}, false, {}, checkUpdates = if (enabled) ({}) else null)
+            CompositionLocalProvider(LocalDensity provides ComposeDensity(LocalDensity.current.density, 2f)) {
+                AccountContent(AppState(), {}, null, {}, {}, false, {}, checkUpdates = if (enabled) ({}) else null)
+            }
         }) { nodes ->
+            assertUpdateDiagnostics(nodes, enabled)
             val checks = nodes.filter { it.text() == "检查更新" }
             assertEquals(if (enabled) 1 else 0, checks.size)
             if (enabled) assertAction(nodes, "jituo_update_check", "检查更新")

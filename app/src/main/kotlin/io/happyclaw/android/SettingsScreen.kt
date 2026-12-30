@@ -448,7 +448,10 @@ internal fun AccountContent(
                     )
                 }
                 state.platform.serverVersion?.display?.takeIf { it.isNotBlank() }?.let { AccountRow(R.string.server_version, it) }
-                AccountRow(R.string.version, BuildConfig.VERSION_NAME)
+                val version = if (BuildConfig.JITUO) {
+                    stringResource(R.string.car_settings_version, BuildConfig.VERSION_NAME, BuildConfig.VERSION_CODE.toString())
+                } else BuildConfig.VERSION_NAME
+                AccountRow(R.string.version, version)
                 if (checkUpdates != null) {
                     OutlinedButton(
                         onClick = checkUpdates,
@@ -456,6 +459,13 @@ internal fun AccountContent(
                     ) {
                         Text(stringResource(R.string.car_update_check), style = MaterialTheme.typography.titleMedium)
                     }
+                } else if (BuildConfig.JITUO) {
+                    Text(
+                        stringResource(R.string.car_update_unconfigured),
+                        modifier = Modifier.fillMaxWidth().testTag("jituo_update_unconfigured"),
+                        color = tokens.textSecondary,
+                        style = MaterialTheme.typography.bodyMedium,
+                    )
                 }
             }
             AccountSection(R.string.account_actions, Icons.Rounded.Link) {
