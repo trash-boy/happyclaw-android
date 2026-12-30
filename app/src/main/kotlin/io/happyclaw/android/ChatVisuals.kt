@@ -4,7 +4,6 @@ import android.app.Activity
 import android.content.Intent
 import android.net.Uri
 import android.widget.Toast
-import androidx.compose.animation.animateContentSize
 import androidx.compose.foundation.*
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.selection.selectable
@@ -266,13 +265,14 @@ internal fun FloatingComposer(chat: ChatSessionState, store: WorkflowStore, targ
     val hasDraft = editor.value.text.isNotBlank() || chat.images.isNotEmpty()
     val stopping = chat.streaming
     val canSendNow = hasTarget && canSend && hasDraft
+    val style = FloatingSurface.Composer.style(tokens, LocalCarLiteRender.current)
     Surface(
         modifier = Modifier.fillMaxWidth(),
         shape = RoundedCornerShape(24.dp),
         color = tokens.elevated,
         tonalElevation = 0.dp,
-        shadowElevation = if (tokens.isDark) 0.dp else 1.dp,
-        border = BorderStroke(1.dp, tokens.border.copy(alpha = 0.75f)),
+        shadowElevation = style.shadowElevation,
+        border = style.border,
     ) {
         BoxWithConstraints(Modifier.fillMaxWidth()) {
             // In narrow Jituo split-screen windows, place secondary controls on a bottom row
@@ -321,7 +321,7 @@ internal fun FloatingComposer(chat: ChatSessionState, store: WorkflowStore, targ
                     } else false
                 }
                 .semantics { contentDescription = inputLabel }
-            Column(Modifier.padding(horizontal = 8.dp, vertical = if (shortEditor) 2.dp else 8.dp).animateContentSize(), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            Column(Modifier.padding(horizontal = 8.dp, vertical = if (shortEditor) 2.dp else 8.dp).animateSizeIfEnabled(), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 Column(
                     modifier = Modifier.fillMaxWidth(),
                     verticalArrangement = Arrangement.spacedBy(4.dp),

@@ -16,6 +16,7 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import androidx.navigation.NavDestination.Companion.hierarchy
@@ -49,6 +50,7 @@ private fun NavDestination.isPlatform() = hierarchy.any { it.route == AppTab.pla
 internal fun MainShell(model: AppViewModel, state: AppState, appearance: AppearancePreferences, scan: () -> Unit,
     canScanQr: Boolean = true, checkUpdates: (() -> Unit)? = null, openRest: () -> Unit = {}) {
     val nav = rememberNavController()
+    val animatePlatform = !LocalReduceMotion.current
     val entry by nav.currentBackStackEntryAsState()
     val initialTab = remember { state.selectedTab }
     val tab = AppTab.entries.firstOrNull { tab -> entry?.destination?.hierarchy?.any { it.route == tab.name } == true } ?: initialTab
@@ -95,10 +97,15 @@ internal fun MainShell(model: AppViewModel, state: AppState, appearance: Appeara
                     // added twice. Resizing this viewport also keeps tablet sidebars above IME.
                     modifier = Modifier.padding(padding).consumeWindowInsets(padding).imePadding(),
                     // Tab switches are immediate, including when leaving a platform detail page.
-                    enterTransition = { if (initialState.destination.isPlatform() && targetState.destination.isPlatform()) fadeIn(tween(120)) else EnterTransition.None },
-                    exitTransition = { if (initialState.destination.isPlatform() && targetState.destination.isPlatform()) fadeOut(tween(120)) else ExitTransition.None },
-                    popEnterTransition = { if (initialState.destination.isPlatform() && targetState.destination.isPlatform()) fadeIn(tween(120)) else EnterTransition.None },
-                    popExitTransition = { if (initialState.destination.isPlatform() && targetState.destination.isPlatform()) fadeOut(tween(120)) else ExitTransition.None },
+                    // Pop transitions inherit these same forward transitions.
+                    enterTransition = {
+                        if (animatePlatform && initialState.destination.isPlatform() && targetState.destination.isPlatform())
+                            fadeIn(tween(120)) else EnterTransition.None
+                    },
+                    exitTransition = {
+                        if (animatePlatform && initialState.destination.isPlatform() && targetState.destination.isPlatform())
+                            fadeOut(tween(120)) else ExitTransition.None
+                    },
                 ) {
                     AppTab.entries.forEach { item ->
                         navigation(startDestination = "${item.name}/home", route = item.name) {
@@ -137,6 +144,13 @@ internal fun MainShell(model: AppViewModel, state: AppState, appearance: Appeara
             }
         }
     }
+}
+
+@Composable
+internal fun ColumnScope.RecoveryVisibility(visible: Boolean, content: @Composable () -> Unit) {
+    if (LocalReduceMotion.current) {
+        if (visible) content()
+    } else AnimatedVisibility(visible) { content() }
 }
 
 @Composable
@@ -185,10 +199,11 @@ private fun TabContent(tab: AppTab, state: AppState, model: AppViewModel, imeOpe
             if (tab == AppTab.platform) PlatformHub(state, model.platforms, open, imeOpen)
             else WorkflowContent(tab, state, model, selectSession)
         }
-        AnimatedVisibility(visible = recoveryVisible && state.showConnectionRecovery) {
+        RecoveryVisibility(visible = recoveryVisible && state.showConnectionRecovery) {
             Box(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp), contentAlignment = Alignment.Center) {
                 Surface(
                     onClick = model::reconnect,
+                    modifier = Modifier.testTag("shell.reconnect"),
                     shape = CircleShape,
                     color = MaterialTheme.colorScheme.surfaceContainerHigh,
                     tonalElevation = 2.dp,

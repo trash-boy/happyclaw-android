@@ -1,5 +1,6 @@
 package io.happyclaw.android
 
+import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.core.*
 import androidx.compose.foundation.*
 import androidx.compose.foundation.layout.*
@@ -57,6 +58,32 @@ internal fun PinAction(pinned: Boolean, onClick: () -> Unit) {
         stringResource(if (pinned) R.string.unpin else R.string.pin), selected = pinned) {
         haptic.performHapticFeedback(HapticFeedbackType.LongPress); onClick()
     }
+}
+
+/** Car layout previews can exercise either renderer independently of the build variant. */
+internal val LocalCarLiteRender = staticCompositionLocalOf { BuildConfig.JITUO }
+internal val LocalSystemReduceMotion = staticCompositionLocalOf { false }
+internal val LocalReduceMotion = compositionLocalWithComputedDefaultOf {
+    LocalCarLiteRender.currentValue || LocalSystemReduceMotion.currentValue
+}
+
+@Composable
+internal fun Modifier.animateSizeIfEnabled(): Modifier =
+    if (LocalReduceMotion.current) this else animateContentSize()
+
+internal data class FloatingSurfaceStyle(val shadowElevation: Dp, val border: BorderStroke?)
+
+internal enum class FloatingSurface(private val light: Dp, private val dark: Dp, private val borderAlpha: Float?) {
+    Banner(4.dp, 4.dp, null),
+    Composer(1.dp, 0.dp, .75f),
+    JumpToBottom(3.dp, 2.dp, .75f),
+    Autocomplete(2.dp, 0.dp, .7f);
+
+    fun style(tokens: HappyClawColorTokens, lite: Boolean): FloatingSurfaceStyle =
+        if (lite) FloatingSurfaceStyle(0.dp, BorderStroke(1.dp, tokens.border))
+        else FloatingSurfaceStyle(if (tokens.isDark) dark else light, borderAlpha?.let {
+            BorderStroke(1.dp, tokens.border.copy(alpha = it))
+        })
 }
 
 internal enum class PaperCardLevel { Elevated, Surface }
@@ -323,7 +350,8 @@ private fun SessionAvatar(
 internal fun ContextRing(context: ContextUsage, open: () -> Unit) {
     val carMode = LocalCarMode.current
     val tokens = LocalHappyClawTokens.current
-    val value by animateFloatAsState(((context.percentage ?: 0.0) / 100).toFloat().coerceIn(0f, 1f), label = "context")
+    val target = ((context.percentage ?: 0.0) / 100).toFloat().coerceIn(0f, 1f)
+    val value = if (LocalReduceMotion.current) target else animateFloatAsState(target, label = "context").value
     val description = stringResource(R.string.context_usage, context.usedTokens ?: 0, context.contextWindow ?: 0, context.percentage ?: 0.0)
     IconButton(open, Modifier.semantics { contentDescription = description }) {
         Box(contentAlignment = Alignment.Center) {
