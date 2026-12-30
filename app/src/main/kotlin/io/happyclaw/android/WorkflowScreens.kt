@@ -365,42 +365,45 @@ internal fun ColumnScope.ChatConversation(
     if (!showCommands) ChatBottomPositioning(key, listState, chat, itemCount, initialScroll, follow.isFollowing,
         freshPageReady = chat.latestPageLoaded || state.isDemo) { initialScroll = false }
     // Content padding scrolls away. Keep the top inset outside the viewport below the filters.
+    val markdownCache = remember(store, generation, key) { ChatMarkdownCache() }
     val timelineInset = 12.dp
     val filterGap = if (hasAutomations) timelineInset else 0.dp
     Box(Modifier.weight(1f).fillMaxWidth().padding(top = filterGap)) {
-        LazyColumn(
-            modifier = Modifier.fillMaxSize(),
-            state = listState,
-            verticalArrangement = Arrangement.spacedBy(10.dp),
-            contentPadding = PaddingValues(top = timelineInset - filterGap, bottom = timelineInset),
-        ) {
-            if (chat.hasMore) item(key = "load-older") { TextButton(onClick = {
-                // Anchor the first visible message, including when the pagination button disappears.
-                val ids = chat.messages.map { it.id }.toSet()
-                listState.layoutInfo.visibleItemsInfo.firstOrNull { it.key in ids }?.let { olderAnchor = (it.key as String) to it.offset }
-                follow = ChatScrollPolicy.FollowLatch(false)
-                initialScroll = false
-                store.loadSession(older = true)
-            }, enabled = !chat.loading) { Text(stringResource(R.string.load_older)) } }
-            if (chat.loading && chat.messages.isEmpty()) item { LoadingSkeleton() }
-            if (showEmpty) item {
-                if (showCommands) CarQuickCommands { store.fillQuickCommand(key, generation, it) }
-                else EmptyState(Icons.Rounded.AutoAwesome, stringResource(R.string.chat_empty), stringResource(R.string.choose_session), { sessions = true })
-            }
-            items(timelineRows, key = { it.id }) { row ->
-                val pauseFollowing = { follow = ChatScrollPolicy.FollowLatch(false); initialScroll = false }
-                if (row.automation) AutomationTurnCard(row, state, store, streamMessage?.id, speech, pauseFollowing)
-                else MessageCard(row.message, state, store, speech, pauseFollowing)
-            }
-            if (showStandaloneStream) item(key = "streaming") {
-                AssistantSurface(stringResource(R.string.app_name), stringResource(R.string.time_now)) {
-                    StepsDisclosure(chat.steps, initiallyExpanded = true) { composer.send(it) }
-                    MarkdownMediaContext(state.activeKey(), state, store) { SelectionContainer { ChatMarkdown(chat.partial) } }
+        CompositionLocalProvider(LocalChatMarkdownCache provides markdownCache) {
+            LazyColumn(
+                modifier = Modifier.fillMaxSize(),
+                state = listState,
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+                contentPadding = PaddingValues(top = timelineInset - filterGap, bottom = timelineInset),
+            ) {
+                if (chat.hasMore) item(key = "load-older") { TextButton(onClick = {
+                    // Anchor the first visible message, including when the pagination button disappears.
+                    val ids = chat.messages.map { it.id }.toSet()
+                    listState.layoutInfo.visibleItemsInfo.firstOrNull { it.key in ids }?.let { olderAnchor = (it.key as String) to it.offset }
+                    follow = ChatScrollPolicy.FollowLatch(false)
+                    initialScroll = false
+                    store.loadSession(older = true)
+                }, enabled = !chat.loading) { Text(stringResource(R.string.load_older)) } }
+                if (chat.loading && chat.messages.isEmpty()) item { LoadingSkeleton() }
+                if (showEmpty) item {
+                    if (showCommands) CarQuickCommands { store.fillQuickCommand(key, generation, it) }
+                    else EmptyState(Icons.Rounded.AutoAwesome, stringResource(R.string.chat_empty), stringResource(R.string.choose_session), { sessions = true })
                 }
-            }
+                items(timelineRows, key = { it.id }) { row ->
+                    val pauseFollowing = { follow = ChatScrollPolicy.FollowLatch(false); initialScroll = false }
+                    if (row.automation) AutomationTurnCard(row, state, store, streamMessage?.id, speech, pauseFollowing)
+                    else MessageCard(row.message, state, store, speech, pauseFollowing)
+                }
+                if (showStandaloneStream) item(key = "streaming") {
+                    AssistantSurface(stringResource(R.string.app_name), stringResource(R.string.time_now)) {
+                        StepsDisclosure(chat.steps, initiallyExpanded = true) { composer.send(it) }
+                        MarkdownMediaContext(state.activeKey(), state, store) { SelectionContainer { ChatMarkdown(chat.partial) } }
+                    }
+                }
 
-            chat.error?.let { error -> item { Text(error, color = MaterialTheme.colorScheme.error) } }
-            item(key = "conversation-bottom") { Spacer(Modifier.height(1.dp)) }
+                chat.error?.let { error -> item { Text(error, color = MaterialTheme.colorScheme.error) } }
+                item(key = "conversation-bottom") { Spacer(Modifier.height(1.dp)) }
+            }
         }
         if (listState.canScrollBackward) {
             Box(
