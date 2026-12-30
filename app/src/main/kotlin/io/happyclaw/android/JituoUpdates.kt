@@ -8,6 +8,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.MainScope
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
@@ -18,9 +19,22 @@ internal sealed interface UpdateState {
     data class Checking(val manual: Boolean) : UpdateState
     data class Available(val manifest: JituoManifest) : UpdateState
     data class Downloading(val bytes: Long = 0, val total: Long = -1) : UpdateState
-    data class Ready(val file: File, val apkUrl: String, val permissionRequested: Boolean = false) : UpdateState
+    data class Ready(
+        val file: File,
+        val apkUrl: String,
+        val permissionRequested: Boolean = false,
+        val attempt: Int = 0,
+    ) : UpdateState
     data class AwaitingPermission(val ready: Ready, val hostPaused: Boolean = false) : UpdateState
+    data class Blocked(val ready: Ready, val reason: InstallBlock) : UpdateState
     data class Notice(val message: Int) : UpdateState
+}
+
+internal enum class InstallBlock { PermissionDenied, SettingsUnavailable, InstallerUnavailable, CacheEvicted }
+
+internal fun openUpdateInBrowser(apkUrl: String, browse: (String) -> Unit) {
+    val target = updateHttpsUrl(apkUrl) ?: return
+    browse(target.toString())
 }
 
 /** One instance per application. Commands run on main, progress comes from the IO worker. */
@@ -37,7 +51,7 @@ internal class JituoUpdates private constructor(
             jituo: Boolean = BuildConfig.JITUO,
             url: String = BuildConfig.JITUO_UPDATE_URL,
             localVersion: Int = BuildConfig.VERSION_CODE,
-            client: () -> JituoUpdateClient = { JituoUpdateClient() },
+            client: () -> JituoUpdateClient,
             scope: () -> CoroutineScope = { MainScope() },
         ): JituoUpdates? {
             if (!jituo || updateHttpsUrl(url) == null) return null
@@ -85,6 +99,7 @@ internal class JituoUpdates private constructor(
         operation = scope.launch(start = CoroutineStart.UNDISPATCHED) {
             current.value = try {
                 val file = client.download(manifest, cacheDir) { bytes, total ->
+                    ensureActive()
                     current.update { if (it is UpdateState.Downloading) UpdateState.Downloading(bytes, total) else it }
                 }
                 UpdateState.Ready(file, manifest.apkUrl)
@@ -93,6 +108,12 @@ internal class JituoUpdates private constructor(
                 throw cancelled
             } catch (_: ApkChecksumMismatch) {
                 UpdateState.Notice(R.string.car_update_checksum_failed)
+            } catch (_: ApkIdentityMismatch) {
+                UpdateState.Notice(R.string.car_update_identity_failed)
+            } catch (_: ApkTooLarge) {
+                UpdateState.Notice(R.string.car_update_too_large)
+            } catch (_: InsufficientUpdateSpace) {
+                UpdateState.Notice(R.string.car_update_no_space)
             } catch (_: Exception) {
                 UpdateState.Notice(R.string.car_update_download_failed)
             }
@@ -114,25 +135,50 @@ internal class JituoUpdates private constructor(
         canInstall: () -> Boolean,
         requestPermission: () -> Unit,
         install: (File) -> Unit,
-        browse: (String) -> Unit,
     ) {
         if (!consume(ready)) return
-        launchVerifiedUpdate(ready.apkUrl, install = {
-            // Android can reclaim cache files while the app is in the background or Settings.
-            if (!ready.file.isFile) return@launchVerifiedUpdate false
+        // Android can reclaim cache files while the app is in the background or Settings.
+        if (!ready.file.isFile) {
+            current.value = UpdateState.Blocked(ready, InstallBlock.CacheEvicted)
+            return
+        }
+        var failure = InstallBlock.SettingsUnavailable
+        try {
             if (canInstall()) {
+                failure = InstallBlock.InstallerUnavailable
                 install(ready.file)
+            } else if (ready.permissionRequested) {
+                current.value = UpdateState.Blocked(ready, InstallBlock.PermissionDenied)
             } else {
-                if (ready.permissionRequested) return@launchVerifiedUpdate false
                 current.value = UpdateState.AwaitingPermission(ready)
                 requestPermission()
             }
-            true
-        }, browse = { url ->
-            // Launching Settings itself can fail on a minimal car ROM.
+        } catch (cancelled: CancellationException) {
             current.value = UpdateState.Idle
-            browse(url)
-        })
+            throw cancelled
+        } catch (_: Exception) {
+            current.value = UpdateState.Blocked(ready, failure)
+        }
+    }
+
+    fun retryPermission(blocked: UpdateState.Blocked) {
+        val ready = blocked.ready
+        current.compareAndSet(blocked, ready.copy(permissionRequested = false, attempt = ready.attempt + 1))
+    }
+
+    fun postpone(blocked: UpdateState.Blocked) {
+        current.compareAndSet(blocked, UpdateState.Idle)
+    }
+
+    fun downloadInBrowser(blocked: UpdateState.Blocked, browse: (String) -> Unit) {
+        if (!current.compareAndSet(blocked, UpdateState.Idle)) return
+        try {
+            openUpdateInBrowser(blocked.ready.apkUrl, browse)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            current.value = UpdateState.Notice(R.string.car_update_no_browser)
+        }
     }
 
     override fun onPause(owner: LifecycleOwner) {
@@ -144,18 +190,12 @@ internal class JituoUpdates private constructor(
         // Returning via the car dock can leave Settings open without delivering a result.
         // Only a pause during this request counts, including across Activity recreation.
         val pending = current.value as? UpdateState.AwaitingPermission ?: return
-        if (pending.hostPaused) onPermissionResult()
+        if (pending.hostPaused) onPermissionResult(pending.ready)
     }
 
-    fun onPermissionResult() {
+    fun onPermissionResult(request: UpdateState.Ready) {
         // Settings result codes vary by ROM. Recheck the actual grant once the host resumes.
         val pending = current.value as? UpdateState.AwaitingPermission ?: return
-        current.value = pending.ready.copy(permissionRequested = true)
+        if (pending.ready == request) current.value = request.copy(permissionRequested = true)
     }
-}
-
-internal fun launchVerifiedUpdate(apkUrl: String, install: () -> Boolean, browse: (String) -> Unit) {
-    val target = updateHttpsUrl(apkUrl) ?: return
-    val launched = try { install() } catch (_: Exception) { false }
-    if (!launched) browse(target.toString())
 }

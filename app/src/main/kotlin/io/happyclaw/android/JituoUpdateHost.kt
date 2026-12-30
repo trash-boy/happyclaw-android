@@ -13,9 +13,11 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalUriHandler
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import androidx.core.content.FileProvider
@@ -33,12 +35,16 @@ internal fun JituoUpdateHost(updates: JituoUpdates) {
         lifecycle.addObserver(updates)
         onDispose { lifecycle.removeObserver(updates) }
     }
-    val permissionLauncher = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) {
-        updates.onPermissionResult()
-    }
     val state by updates.state.collectAsStateWithLifecycle()
     when (val value = state) {
-        UpdateState.Idle, is UpdateState.AwaitingPermission -> Unit
+        UpdateState.Idle -> Unit
+        is UpdateState.Blocked -> {
+            val later = { updates.postpone(value) }
+            InsetDialog(later) {
+                UpdateBlockedPrompt(value.reason, retry = { updates.retryPermission(value) },
+                    browse = { updates.downloadInBrowser(value, browser::openUri) }, later = later)
+            }
+        }
         is UpdateState.Checking -> if (value.manual) InsetDialog(updates::dismiss) {
             UpdateProgress(null, updates::dismiss)
         }
@@ -53,26 +59,68 @@ internal fun JituoUpdateHost(updates: JituoUpdates) {
         is UpdateState.Downloading -> InsetDialog(updates::dismiss) {
             UpdateProgress(value, updates::dismiss)
         }
-        is UpdateState.Ready -> LifecycleResumeEffect(value) {
-            updates.installWhenResumed(
-                value,
-                canInstall = { context.packageManager.canRequestPackageInstalls() },
-                requestPermission = {
-                    permissionLauncher.launch(Intent(
-                        Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
-                        Uri.fromParts("package", context.packageName, null),
-                    ))
-                },
-                install = { file ->
-                    val uri = FileProvider.getUriForFile(context, "${context.packageName}.files", file)
-                    context.startActivity(Intent(Intent.ACTION_VIEW).apply {
-                        setDataAndType(uri, "application/vnd.android.package-archive")
-                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                    })
-                },
-                browse = browser::openUri,
-            )
-            onPauseOrDispose {}
+        is UpdateState.Ready, is UpdateState.AwaitingPermission -> {
+            val ready = if (value is UpdateState.AwaitingPermission) value.ready else value as UpdateState.Ready
+            // Keep the launcher registered while Settings is open, with a fresh key on retry.
+            key(ready.file, ready.attempt) {
+                val launcher = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) {
+                    updates.onPermissionResult(ready)
+                }
+                if (value is UpdateState.Ready) LifecycleResumeEffect(ready) {
+                    updates.installWhenResumed(
+                        ready,
+                        canInstall = { context.packageManager.canRequestPackageInstalls() },
+                        requestPermission = {
+                            launcher.launch(Intent(
+                                Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                                Uri.fromParts("package", context.packageName, null),
+                            ))
+                        },
+                        install = { file ->
+                            val uri = FileProvider.getUriForFile(context, "${context.packageName}.files", file)
+                            context.startActivity(Intent(Intent.ACTION_VIEW).apply {
+                                setDataAndType(uri, "application/vnd.android.package-archive")
+                                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                            })
+                        },
+                    )
+                    onPauseOrDispose {}
+                }
+            }
+        }
+    }
+}
+
+@Composable
+internal fun UpdateBlockedPrompt(reason: InstallBlock, retry: () -> Unit, browse: () -> Unit, later: () -> Unit) {
+    val message = when (reason) {
+        InstallBlock.PermissionDenied -> R.string.car_update_permission_denied
+        InstallBlock.SettingsUnavailable -> R.string.car_update_no_settings
+        InstallBlock.InstallerUnavailable -> R.string.car_update_no_installer
+        InstallBlock.CacheEvicted -> R.string.car_update_evicted
+    }
+    Surface(Modifier.widthIn(max = 560.dp), shape = MaterialTheme.shapes.extraLarge) {
+        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            Text(stringResource(message), modifier = Modifier.weight(1f, fill = false).verticalScroll(rememberScrollState()),
+                style = MaterialTheme.typography.titleLarge)
+            if (reason == InstallBlock.PermissionDenied || reason == InstallBlock.SettingsUnavailable) {
+                Button(
+                    onClick = retry,
+                    modifier = Modifier.fillMaxWidth().heightIn(min = 64.dp).testTag("jituo_update_retry_permission"),
+                ) {
+                    Text(stringResource(R.string.car_update_retry_permission), style = MaterialTheme.typography.titleLarge)
+                }
+            }
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                val button = Modifier.weight(1f).heightIn(min = 64.dp)
+                val padding = PaddingValues(horizontal = 4.dp, vertical = 8.dp)
+                OutlinedButton(onClick = browse, modifier = button.testTag("jituo_update_browser"), contentPadding = padding) {
+                    Text(stringResource(R.string.car_update_browser), style = MaterialTheme.typography.titleLarge)
+                }
+                OutlinedButton(onClick = later, modifier = button.testTag("jituo_update_postpone"), contentPadding = padding) {
+                    Text(stringResource(R.string.car_update_postpone), style = MaterialTheme.typography.titleLarge)
+                }
+            }
         }
     }
 }
@@ -91,10 +139,10 @@ internal fun UpdatePrompt(manifest: JituoManifest, download: () -> Unit, dismiss
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                 val button = Modifier.weight(1f).heightIn(min = 64.dp)
                 val padding = PaddingValues(horizontal = 4.dp, vertical = 8.dp)
-                OutlinedButton(onClick = dismiss, modifier = button, contentPadding = padding) {
+                OutlinedButton(onClick = dismiss, modifier = button.testTag("jituo_update_later"), contentPadding = padding) {
                     Text(stringResource(R.string.car_update_later), style = MaterialTheme.typography.titleLarge)
                 }
-                Button(onClick = download, modifier = button, contentPadding = padding) {
+                Button(onClick = download, modifier = button.testTag("jituo_update_download"), contentPadding = padding) {
                     Text(stringResource(R.string.car_update_now), style = MaterialTheme.typography.titleLarge)
                 }
             }
@@ -117,7 +165,10 @@ internal fun UpdateProgress(value: UpdateState.Downloading?, cancel: () -> Unit)
                 LinearProgressIndicator(Modifier.fillMaxWidth())
                 if (value != null) Text(stringResource(R.string.car_update_bytes, value.bytes / 1024))
             }
-            OutlinedButton(onClick = cancel, modifier = Modifier.fillMaxWidth().heightIn(min = 64.dp)) {
+            OutlinedButton(
+                onClick = cancel,
+                modifier = Modifier.fillMaxWidth().heightIn(min = 64.dp).testTag("jituo_update_cancel"),
+            ) {
                 Text(stringResource(R.string.cancel), style = MaterialTheme.typography.titleLarge)
             }
         }

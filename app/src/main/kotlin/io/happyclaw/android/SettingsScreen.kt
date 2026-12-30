@@ -19,6 +19,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.selected
@@ -447,7 +448,10 @@ internal fun AccountContent(
                 state.platform.serverVersion?.display?.takeIf { it.isNotBlank() }?.let { AccountRow(R.string.server_version, it) }
                 AccountRow(R.string.version, BuildConfig.VERSION_NAME)
                 if (checkUpdates != null) {
-                    OutlinedButton(onClick = checkUpdates, modifier = Modifier.fillMaxWidth().heightIn(min = 60.dp)) {
+                    OutlinedButton(
+                        onClick = checkUpdates,
+                        modifier = Modifier.fillMaxWidth().heightIn(min = 60.dp).testTag("jituo_update_check"),
+                    ) {
                         Text(stringResource(R.string.car_update_check), style = MaterialTheme.typography.titleMedium)
                     }
                 }

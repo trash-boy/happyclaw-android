@@ -34,7 +34,11 @@ class AppContainer(context: Context) {
     // Authenticated snapshots are account-scoped above. Avoid a shared HTTP disk cache across logins.
     private val http = HappyClawApiClient.defaultClient
     internal val vaultClipboard: VaultClipboard? by lazy { createVaultClipboard(context) }
-    internal val updates by lazy { JituoUpdates.create(context.cacheDir) }
+    internal val updates by lazy {
+        JituoUpdates.create(context.cacheDir, client = {
+            JituoUpdateClient(ApkArchiveVerifier.android(context.applicationContext))
+        })
+    }
     val credentials: CredentialStore = KeystoreCredentialStore(context.applicationContext)
     val appearance = AppearanceStore(context.applicationContext)
     val appStore = AppStore(credentials, appearance,
