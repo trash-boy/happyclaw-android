@@ -166,4 +166,21 @@ class SessionCacheTest {
         assertEquals(trimmed.workflow.chats, trimmed.limitSessions(trim = true).workflow.chats)
         assertEquals(chats, state.copy(isDemo = true).limitSessions(trim = true).workflow.chats)
     }
+
+    @Test fun tracesWithEmptyOrMismatchedTurnIdEvictWithSessionAndRemovedSessionDoesNotConsumeBudget() {
+        val a = "ws#agent:a"
+        val b = "ws#agent:b"
+        val state = AppState()
+            .cacheSession(a, chat, mapOf("$a:req-1" to TurnTraceData(""), "$a:req-2" to TurnTraceData("server-turn")))
+            .cacheSession(b, chat, mapOf("$b:t" to TurnTraceData("t")))
+        val evictedByLru = state.limitSessions(budget = SessionBudget(sessions = 1))
+        assertEquals(setOf(b), evictedByLru.workflow.chats.keys)
+        assertEquals(setOf("$b:t"), evictedByLru.workflow.traces.keys)
+        val afterRemove = state.limitSessions(budget = SessionBudget(sessions = 1), removed = b)
+        assertEquals(setOf(a), afterRemove.workflow.chats.keys)
+        assertEquals(setOf("$a:req-1", "$a:req-2"), afterRemove.workflow.traces.keys)
+        val afterRemoveA = state.limitSessions(budget = SessionBudget(sessions = 1), removed = a)
+        assertEquals(setOf(b), afterRemoveA.workflow.chats.keys)
+        assertEquals(setOf("$b:t"), afterRemoveA.workflow.traces.keys)
+    }
 }

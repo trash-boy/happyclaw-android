@@ -91,6 +91,12 @@ internal fun AppState.cacheSession(
     return updated.limitSessions(touched = key)
 }
 
+private fun traceSessionKey(traceKey: String, turnId: String): String {
+    val suffix = ":$turnId"
+    return if (turnId.isNotEmpty() && traceKey.endsWith(suffix)) traceKey.removeSuffix(suffix)
+    else traceKey.substringBeforeLast(':')
+}
+
 /** LRU is by session, so a trace access also keeps its timeline hot. Protected entries are
  * outside the inactive budget. Loading pages are checked again when their loading flag clears. */
 internal fun AppState.limitSessions(
@@ -100,7 +106,7 @@ internal fun AppState.limitSessions(
     removed: String? = null,
 ): AppState {
     val w = workflow
-    val traceGroups = w.traces.entries.groupBy { it.key.removeSuffix(":${it.value.turnId}") }
+    val traceGroups = w.traces.entries.groupBy { traceSessionKey(it.key, it.value.turnId) }
     val order = (w.sessionOrder + w.chats.keys + traceGroups.keys).toMutableSet()
     if (touched != null && touched in order) { order.remove(touched); order.add(touched) }
     order.retainAll(w.chats.keys + traceGroups.keys)
@@ -110,6 +116,7 @@ internal fun AppState.limitSessions(
     var chats = 0
     var traces = 0
     for (key in order.reversed()) {
+        if (key == removed) continue
         val chat = w.chats[key]
         if (isDemo || protectSession(key) || (!trim && chat?.loading == true)) continue
         val records = traceGroups[key].orEmpty()
