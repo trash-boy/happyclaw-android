@@ -36,6 +36,22 @@ data class ChatSessionState(
 internal fun ChatSessionState.canUseQuickCommands() =
     messages.isEmpty() && !hasMore && !loading && !sending && !streaming && partial.isEmpty()
 
+data class OriginalPreview(val sessionKey: String, val requestId: Long, val bytes: ByteArray) {
+    override fun equals(other: Any?): Boolean = this === other || (
+        other is OriginalPreview &&
+            sessionKey == other.sessionKey &&
+            requestId == other.requestId &&
+            bytes.contentEquals(other.bytes)
+        )
+
+    override fun hashCode(): Int {
+        var result = sessionKey.hashCode()
+        result = 31 * result + requestId.hashCode()
+        result = 31 * result + bytes.contentHashCode()
+        return result
+    }
+}
+
 data class WorkflowState(
     val unsupported: Set<ServerCapability> = emptySet(),
     val runnerStates: Map<String, String> = emptyMap(),
@@ -50,7 +66,9 @@ data class WorkflowState(
     val skills: List<SkillItem> = emptyList(),
     val busy: Set<String> = emptySet(),
     val error: String? = null,
-    val original: ByteArray? = null,
+    val selectionRevision: Long = 0,
+    val originalRequest: Long = 0,
+    val original: OriginalPreview? = null,
     // Runtime only. Both stores stamp reads before suspension, including inbox trace lookups.
     val deletionRevision: Long = 0,
     val deletedMessages: Map<String, Map<String, Long>> = emptyMap(),
@@ -62,6 +80,21 @@ data class WorkflowState(
 internal fun Map<String, List<SessionInfo>>.sessionKeys() = flatMapTo(mutableSetOf()) { (ws, sessions) ->
     sessions.map { SessionAddress.runtimeJid(ws, it.id) }
 }
+
+// Selection can also change through workspace reconciliation, creation or a socket removal.
+internal fun AppState.withSessionData(next: StateSnapshot): AppState {
+    val result = copy(data = next)
+    if (result.composerKey() == composerKey()) return result
+    return result.copy(workflow = workflow.copy(
+        selectionRevision = workflow.selectionRevision + 1,
+        originalRequest = workflow.originalRequest + 1, original = null,
+    ))
+}
+
+// A workspace header outside the selected workspace opens its first session.
+internal fun AppState.fileSessionId(ws: String): String? =
+    data.selectedSessionId?.takeIf { data.selectedWorkspaceJid == ws }
+        ?: data.sessionsByWorkspace[ws]?.firstOrNull()?.id
 
 internal fun AppState.activeKey(): String? = data.selectedWorkspaceJid?.let { ws -> data.selectedSessionId?.let { SessionAddress.runtimeJid(ws, it) } }
 internal fun AppState.composerKey(): String? = activeKey() ?: data.selectedWorkspaceJid?.let { "$it#draft" }
@@ -198,7 +231,6 @@ class WorkflowStore(
     private val finishRefreshes = mutableMapOf<String, Job>()
     private val sessionCommands = mutableMapOf<String, MutableMap<String, Job>>()
     private val retiredSessions = mutableMapOf<String, Long>()
-    private var originalSession: String? = null
 
     internal fun reconcileSessions(
         sessions: Map<String, List<SessionInfo>>, revision: Long, atRequest: Map<String, List<SessionInfo>>,
@@ -220,6 +252,7 @@ class WorkflowStore(
         retiredSessions.keys.removeAll(live)
         val known = current.data.sessionsByWorkspace.sessionKeys() + current.workflow.chats.keys +
             current.workflow.runnerStates.keys + current.workflow.autocompleteFiles.keys +
+            current.workflow.files.keys + current.workflow.filePaths.keys + fileLoads.keys +
             pendingDeltas.keys + reducers.keys + sessionCommands.keys + sessionLoads.keys + finishRefreshes.keys
         for (key in known - live) if (SessionAddress.split(key).second != null) retireSession(key)
         return fresh
@@ -240,18 +273,21 @@ class WorkflowStore(
         demoJobs.remove(key)?.cancel()
         val commands = sessionCommands.remove(key).orEmpty()
         commands.values.forEach { it.cancel() }
+        fileLoads.remove(key)?.second?.cancel()
+        fileRevisions.remove(key)
+        rootRevisions.remove(key)
         onSessionRetired(key)
-        val clearOriginal = originalSession == key
-        if (clearOriginal) originalSession = null
         work { current -> current.copy(
             chats = current.chats - key,
+            files = current.files - key,
+            filePaths = current.filePaths - key,
             runnerStates = current.runnerStates - key,
             autocompleteFiles = current.autocompleteFiles - key,
             traces = current.traces.filterKeys { !it.startsWith("$key:") },
             traceErrors = current.traceErrors.filterNotTo(mutableSetOf()) { it.startsWith("$key:") },
             loadingTraces = current.loadingTraces.filterNotTo(mutableSetOf()) { it.startsWith("$key:") },
-            busy = current.busy - commands.keys,
-            original = if (clearOriginal) null else current.original,
+            busy = current.busy - commands.keys - "files:$key",
+            original = current.original?.takeUnless { it.sessionKey == key },
             deletionRevision = revision,
             deletedMessages = current.deletedMessages - key,
         ) }
@@ -260,9 +296,13 @@ class WorkflowStore(
         private set
     fun reset() {
         generation++
+        fileLoads.values.toList().forEach { it.second.cancel() }
+        fileLoads.clear()
+        fileRevisions.clear()
+        rootRevisions.clear()
+        work { it.copy(original = null, originalRequest = it.originalRequest + 1, busy = emptySet()) }
         promotedDrafts.clear()
         retiredSessions.clear()
-        originalSession = null
         val commands = sessionCommands.values.flatMap { it.values }
         sessionCommands.clear()
         commands.forEach { it.cancel() }
@@ -297,21 +337,34 @@ class WorkflowStore(
         val r = reducer(key)
         edit(key) { it.withStream(r, clearRunId) }
     }
-    private fun command(id: String, session: String? = null, block: suspend () -> Unit): Job? {
+    private fun command(
+        id: String, session: String? = null, valid: () -> Boolean = { true }, block: suspend () -> Unit,
+    ): Job? {
         if (id in state().workflow.busy || session in retiredSessions) return null
         val identity = state().identity
         val requestGeneration = generation
+        fun current() = state().identity == identity && generation == requestGeneration
         return scope().launch(start = CoroutineStart.UNDISPATCHED) {
+            ensureActive()
             if (session != null) sessionCommands.getOrPut(session) { mutableMapOf() }[id] = coroutineContext.job
             work { it.copy(busy = it.busy + id, error = null) }
-            try { block(); ensureActive(); onMutation() }
-            catch (e: CancellationException) { throw e }
-            catch (e: HappyClawApiError.UnsupportedEndpoint) { ensureActive(); unsupported(e) }
-            catch (e: Exception) { e.rethrowIfCancellation(); ensureActive(); if (e is HappyClawApiError.Unauthorized) unauthorized() else work { it.copy(error = e.message ?: "") } }
-            finally {
+            try {
+                block()
+                ensureActive()
+                if (current() && valid()) onMutation()
+            } catch (e: CancellationException) { throw e }
+            catch (e: Exception) {
+                e.rethrowIfCancellation()
+                ensureActive()
+                if (current() && valid()) when (e) {
+                    is HappyClawApiError.UnsupportedEndpoint -> unsupported(e)
+                    is HappyClawApiError.Unauthorized -> unauthorized()
+                    else -> work { it.copy(error = e.message ?: "") }
+                }
+            } finally {
                 val owned = session == null || sessionCommands[session]?.remove(id, coroutineContext.job) == true
                 if (session != null && sessionCommands[session]?.isEmpty() == true) sessionCommands.remove(session)
-                if (owned && state().identity == identity && generation == requestGeneration) work { it.copy(busy = it.busy - id) }
+                if (owned && current()) work { it.copy(busy = it.busy - id) }
             }
         }
     }
@@ -494,7 +547,7 @@ class WorkflowStore(
             update { current ->
                 val data = current.data
                 val remaining = SessionOrdering.sort(data.sessionsByWorkspace[event.workspaceJid].orEmpty().filterNot { it.id == event.sessionId })
-                current.copy(data = data.copy(
+                current.withSessionData(data.copy(
                     sessionsByWorkspace = data.sessionsByWorkspace + (event.workspaceJid to remaining),
                     selectedSessionId = if (selected) remaining.firstOrNull()?.id else data.selectedSessionId,
                 ))
@@ -857,15 +910,16 @@ class WorkflowStore(
                     if (historyOnly) return
                     part {
                         // Session root files power @ autocomplete independently of the file browser's active subdirectory;
-                        // only mirror into the file browser listing while it is still at the workspace root.
+                        // a slow metadata read must not overwrite a newer navigation or upload.
+                        val root = rootRevisions[key]
                         val files = guarded { api.files(ws, sid, "") }
                         work { current ->
-                            val atRoot = current.filePaths[ws].isNullOrEmpty()
-                            current.copy(
-                                autocompleteFiles = current.autocompleteFiles + (key to files),
-                                files = if (atRoot) current.files + (ws to files) else current.files,
-                                filePaths = if (atRoot) current.filePaths + (ws to "") else current.filePaths,
-                            )
+                            when {
+                                root !== rootRevisions[key] -> current
+                                !current.filePaths[key].isNullOrEmpty() -> current.copy(autocompleteFiles = current.autocompleteFiles + (key to files))
+                                "files:$key" in current.busy || "upload:$key" in current.busy -> current
+                                else -> current.withFiles(key, "", files)
+                            }
                         }
                     }
                     part { val skills = guarded { api.skills() }; work { it.copy(skills = skills) } }
@@ -916,7 +970,42 @@ class WorkflowStore(
         }
     }
     internal fun currentDraft(target: String?): String? = target?.let { state().workflow.chats[it]?.draft }
-    fun draft(text: String) { state().composerKey()?.let { key -> editComposer(key) { it.copy(draft = text) } } }
+
+    private fun currentComposer(target: String?, expectedGeneration: Long): String? =
+        target?.takeIf { generation == expectedGeneration && it == state().composerKey() }
+
+    // Bind once when rendering. Even a delayed IME event must use the editor that produced it.
+    internal inner class Composer(private val targetKey: String?, private val expectedGeneration: Long) {
+        private val selection = state().workflow.selectionRevision
+        private fun current() = currentComposer(targetKey, expectedGeneration)?.takeIf { state().workflow.selectionRevision == selection }
+
+        fun draft(text: String) {
+            val key = current() ?: return
+            editComposer(key) { it.copy(draft = text) }
+        }
+
+        fun complete(source: String, replacement: String): Boolean {
+            val key = current() ?: return false
+            if (chat(key).draft != source) return false
+            editComposer(key) { it.copy(draft = replacement) }
+            return true
+        }
+
+        fun removeImage(id: String) {
+            val key = current() ?: return
+            editComposer(key) { it.copy(images = it.images.filterNot { image -> image.id == id }) }
+        }
+
+        fun mode(mode: FollowUpMode) {
+            val key = current() ?: return
+            editComposer(key) { it.copy(mode = mode) }
+        }
+
+        fun send(override: String? = null): Job? = current()?.let { sendTo(it, override) }
+        fun stop(): Job? = current()?.let { this@WorkflowStore.stop() }
+    }
+
+    internal fun composer(targetKey: String? = state().composerKey()) = Composer(targetKey, generation)
 
     private fun resolveComposerTarget(target: String): String {
         val promoted = promotedDrafts[target] ?: return target
@@ -930,12 +1019,13 @@ class WorkflowStore(
         val key = resolveComposerTarget(target)
         // Compose may still display the draft for one frame after the store selects its session.
         if (visibleTarget != target && visibleTarget != key) return null
-        return key.takeIf { it == state().composerKey() }
+        return currentComposer(key, startedAtGeneration)
     }
 
     internal fun fillQuickCommand(target: String?, expectedGeneration: Long, prompt: String) {
-        if (target == null || target != state().composerKey() || expectedGeneration != generation || prompt.isBlank()) return
-        editComposer(target) { chat ->
+        val key = currentComposer(target, expectedGeneration) ?: return
+        if (prompt.isBlank()) return
+        editComposer(key) { chat ->
             if (!chat.canUseQuickCommands() || chat.draft.substringAfterLast('\n') == prompt) chat
             else chat.copy(draft = if (chat.draft.isBlank()) prompt else "${chat.draft}\n$prompt")
         }
@@ -1002,7 +1092,6 @@ class WorkflowStore(
             throw e
         }
     }
-    fun mode(mode: FollowUpMode) { state().composerKey()?.let { key -> editComposer(key) { it.copy(mode = mode) } } }
     private val imageImports = Mutex()
 
     private fun remainingImageBytes(key: String): Int {
@@ -1055,7 +1144,6 @@ class WorkflowStore(
         }
         warning
     }
-    fun removeImage(id: String) { state().composerKey()?.let { key -> editComposer(key) { it.copy(images = it.images.filterNot { a -> a.id == id }) } } }
 
     private fun cancelSend(key: String) {
         unconfirmed.remove(SendSlot(key, fromDraft = true))
@@ -1125,14 +1213,13 @@ class WorkflowStore(
         }
     }
 
-    fun send(override: String? = null): Job? {
+    private fun sendTo(targetKey: String, override: String?): Job? {
         val current = state()
-        val ws = current.data.selectedWorkspaceJid ?: current.data.workspaces.firstOrNull()?.jid ?: return null
+        val ws = current.data.selectedWorkspaceJid ?: return null
         val draftKey = "$ws#draft"
         // A socket announcement can populate the list without changing the visible workspace draft.
-        val sid = current.data.selectedSessionId ?: current.data.sessionsByWorkspace[ws]?.firstOrNull()?.id
-            ?.takeUnless { draftKey in current.workflow.chats }
-        val composer = chat(sid?.let { SessionAddress.runtimeJid(ws, it) } ?: draftKey)
+        val sid = current.data.selectedSessionId
+        val composer = chat(targetKey)
         val demo = current.isDemo
         if (composer.sending && (!demo || sid == null)) return null
         val fromDraft = override == null
@@ -1324,40 +1411,176 @@ class WorkflowStore(
             edit(key) { it.copy(model = result) }
         }
     }
-    fun files(ws: String, sid: String, path: String = "") = command("files:$ws", SessionAddress.runtimeJid(ws, sid)) {
-        val entries = if (state().isDemo) HappyClawFixtures.files.filter { path.isEmpty() || it.path.startsWith(path) } else guarded { service()!!.files(ws, sid, path) }
-        work { it.copy(files = it.files + (ws to entries), filePaths = it.filePaths + (ws to path)) }
-    }
-    fun upload(ws: String, sid: String, name: String, bytes: ByteArray, mime: String, targetPath: String? = null) = command("upload:$ws", SessionAddress.runtimeJid(ws, sid)) {
-        require(bytes.size <= AttachmentLimits.FILE_BYTES) { text(R.string.file_too_large) }
-        val path = targetPath ?: state().workflow.filePaths[ws].orEmpty()
-        val results = try {
-            if (state().isDemo) listOf(UploadedFileResult(name, listOf(path, name).filter { it.isNotEmpty() }.joinToString("/"), bytes.size))
-            else guarded { service()!!.upload(ws, name, bytes, mime, path, sid) }
-        } catch (_: OutOfMemoryError) {
-            error(text(R.string.file_memory_low))
+
+    private val fileRevisions = mutableMapOf<String, Any>()
+    // A metadata request can start during an upload. Invalidate it when the new root is published,
+    // independently of navigation so fresh root completions still work inside a subdirectory.
+    private val rootRevisions = mutableMapOf<String, Any>()
+    private val fileLoads = mutableMapOf<String, Pair<Directory, Job>>()
+
+    private fun WorkflowState.withFiles(key: String, path: String, entries: List<WorkspaceFileEntry>) = copy(
+        files = files + (key to entries), filePaths = filePaths + (key to path),
+        autocompleteFiles = if (path.isEmpty()) autocompleteFiles + (key to entries) else autocompleteFiles,
+    )
+
+    // The browser can target a different workspace from chat. Track the actual sheet destination
+    // and invalidate work on selection changes, including a quick switch away and back.
+    private inner class Directory(val ws: String, val sid: String) {
+        val key = SessionAddress.runtimeJid(ws, sid)
+        val path = state().workflow.filePaths[key].orEmpty()
+        private val selection = state().workflow.selectionRevision
+        private val started = generation
+        private val previous = fileRevisions.getOrPut(key) { Any() }
+        private val revision = Any()
+
+        private fun selected() = key !in retiredSessions && generation == started && state().workflow.selectionRevision == selection &&
+            state().fileSessionId(ws) == sid && state().workflow.filePaths[key].orEmpty() == path
+
+        fun unchanged() = selected() && fileRevisions[key] === previous
+
+        fun begin(): Boolean {
+            if (!unchanged()) return false
+            fileRevisions[key] = revision
+            return true
         }
-        if (state().isDemo) {
-            if (state().workflow.filePaths[ws].orEmpty() == path) {
-                work { it.copy(files = it.files + (ws to (it.files[ws].orEmpty() + results.map { f -> WorkspaceFileEntry(f.name, f.path, "file", f.size) }))) }
-            }
-        } else {
-            val entries = guarded { service()!!.files(ws, sid, path) }
-            // Only publish refreshed listing if the user is still viewing the upload's target directory.
-            if (state().workflow.filePaths[ws].orEmpty() == path) {
-                work { it.copy(files = it.files + (ws to entries)) }
+
+        fun current() = selected() && fileRevisions[key] === revision
+
+        fun publish(destination: String, entries: List<WorkspaceFileEntry>) {
+            if (!current()) return
+            if (destination.isEmpty()) rootRevisions[key] = Any()
+            work { it.withFiles(key, destination, entries) }
+        }
+    }
+
+    fun files(
+        ws: String,
+        sid: String,
+        path: String = "",
+        expectedPath: String? = null,
+        expectedGeneration: Long = generation,
+        expectedSelection: Long = state().workflow.selectionRevision,
+    ): Job? {
+        if (expectedGeneration != generation || expectedSelection != state().workflow.selectionRevision) return null
+        val source = Directory(ws, sid)
+        if ((expectedPath != null && source.path != expectedPath) || !source.unchanged()) return null
+        val key = source.key
+        val busyId = "files:$key"
+        val active = fileLoads[key]?.takeIf { it.second.isActive }
+        if (active != null) {
+            if (active.first.current()) return null
+            active.second.cancel()
+        } else if (busyId in state().workflow.busy) {
+            return null
+        }
+        val identity = state().identity
+        val requestGeneration = generation
+        fun current() = state().identity == identity && generation == requestGeneration
+        return scope().launch(start = CoroutineStart.UNDISPATCHED) {
+            ensureActive()
+            val job = coroutineContext.job
+            fileLoads[key] = source to job
+            work { it.copy(busy = it.busy + busyId, error = null) }
+            try {
+                if (!source.begin()) return@launch
+                val entries = if (state().isDemo) HappyClawFixtures.files.filter { path.isEmpty() || it.path.startsWith(path) }
+                    else guarded { service()!!.files(ws, sid, path) }
+                source.publish(path, entries)
+                ensureActive()
+                if (current() && source.current()) onMutation()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                e.rethrowIfCancellation()
+                ensureActive()
+                if (current() && source.current()) when (e) {
+                    is HappyClawApiError.UnsupportedEndpoint -> unsupported(e)
+                    is HappyClawApiError.Unauthorized -> unauthorized()
+                    else -> work { it.copy(error = e.message ?: "") }
+                }
+            } finally {
+                if (fileLoads[key]?.second === job) {
+                    fileLoads.remove(key)
+                    if (current()) work { it.copy(busy = it.busy - busyId) }
+                }
             }
         }
     }
-    fun original(message: ChatMessage, index: Int) = command("original", message.chatJid) {
-        val image = message.attachments?.getOrNull(index) ?: return@command
-        val bytes = if (image.hasOriginal == true && !state().isDemo) guarded { service()!!.original(message.chatJid, message.id, index) } else image.decodedData
-        originalSession = message.chatJid
-        work { it.copy(original = bytes) }
+
+    internal fun uploadTarget(
+        ws: String, sid: String, path: String? = null,
+        expectedGeneration: Long = generation, selection: Long = state().workflow.selectionRevision,
+    ): UploadTarget? {
+        if (expectedGeneration != generation || selection != state().workflow.selectionRevision) return null
+        return UploadTarget(ws, sid).takeIf { (path == null || path == it.path) && it.current() }
     }
-    fun dismissOriginal() {
-        originalSession = null
-        work { it.copy(original = null) }
+
+    // Keep this exact destination from the picker launch through the asynchronous document read.
+    internal inner class UploadTarget(ws: String, sid: String) {
+        private val directory = Directory(ws, sid)
+        val path = directory.path
+
+        fun current() = directory.unchanged() &&
+            "files:${directory.key}" !in state().workflow.busy && "upload:${directory.key}" !in state().workflow.busy
+
+        suspend fun readAndUpload(read: suspend () -> PickedFile): Job? {
+            if (!current()) return null
+            return upload(guarded(read))
+        }
+
+        fun upload(file: PickedFile): Job? = if (current()) upload(directory, file) else null
+    }
+
+    fun upload(ws: String, sid: String, name: String, bytes: ByteArray, mime: String, targetPath: String? = null): Job? {
+        return uploadTarget(ws, sid, targetPath)?.upload(PickedFile(name, bytes, mime))
+    }
+
+    private fun upload(target: Directory, file: PickedFile): Job? {
+        val (name, bytes, mime) = file
+        val key = target.key
+        val path = target.path
+        return command("upload:$key", key, target::current) {
+            if (!target.begin()) return@command
+            require(bytes.size <= AttachmentLimits.FILE_BYTES) { text(R.string.file_too_large) }
+            val entries = if (state().isDemo) {
+                val file = WorkspaceFileEntry(name, listOf(path, name).filter { it.isNotEmpty() }.joinToString("/"), "file", bytes.size)
+                state().workflow.files[key].orEmpty() + file
+            } else {
+                val api = service()!!
+                try {
+                    guarded { api.upload(target.ws, name, bytes, mime, path, target.sid) }
+                } catch (_: OutOfMemoryError) {
+                    error(text(R.string.file_memory_low))
+                }
+                if (!target.current()) return@command
+                guarded { api.files(target.ws, target.sid, path) }
+            }
+            target.publish(path, entries)
+        }
+    }
+
+    fun original(
+        message: ChatMessage,
+        index: Int,
+        expectedGeneration: Long = generation,
+        expectedSelection: Long = state().workflow.selectionRevision,
+    ): Job? {
+        val image = message.attachments?.getOrNull(index) ?: return null
+        val key = message.chatJid
+        if (expectedGeneration != generation || expectedSelection != state().workflow.selectionRevision || state().activeKey() != key) return null
+        val request = state().workflow.originalRequest + 1
+        work { it.copy(originalRequest = request, original = null) }
+        fun current() = expectedGeneration == generation && state().workflow.selectionRevision == expectedSelection &&
+            state().activeKey() == key && state().workflow.originalRequest == request
+        return command("original:$request", key, ::current) {
+            val bytes = if (image.hasOriginal == true && !state().isDemo) guarded { service()!!.original(key, message.id, index) }
+                else image.decodedData
+            if (bytes != null && current()) work { it.copy(original = OriginalPreview(key, request, bytes)) }
+        }
+    }
+
+    fun dismissOriginal(request: Long = state().workflow.originalRequest) {
+        work { if (it.originalRequest == request) it.copy(originalRequest = request + 1, original = null) else it }
     }
     fun pin(ws: WorkspaceGroup) = command("pin:${ws.jid}") {
         val at = if (state().isDemo) if (ws.isPinned) null else Instant.now().toString() else guarded { service()!!.pinWorkspace(ws.jid, !ws.isPinned) }
@@ -1418,7 +1641,7 @@ class WorkflowStore(
                 )
                 workflow.copy(chats = chats - draftKey + (key to composer))
             }
-            current.copy(workflow = moved, data = data.copy(
+            current.copy(workflow = moved).withSessionData(data.copy(
                 sessionsByWorkspace = data.sessionsByWorkspace + (ws to SessionOrdering.sort(sessions)),
                 selectedWorkspaceJid = if (select) ws else data.selectedWorkspaceJid,
                 selectedSessionId = if (select) session.id else data.selectedSessionId,
@@ -1463,6 +1686,8 @@ class WorkflowStore(
             }.map { it.copy(chatJid = key) }
             edit(key) { it.copy(messages = messages, context = ContextUsage(48200, 200000, 24.1), model = HappyClawFixtures.demoModelSelectionState) }
         } }
-        work { it.copy(files = state().data.workspaces.associate { w -> w.jid to HappyClawFixtures.files }, skills = HappyClawFixtures.skills, workItems = HappyClawFixtures.workItems) }
+        val roots = state().workflow.chats.keys.associateWith { HappyClawFixtures.files }
+        work { it.copy(files = roots, filePaths = roots.keys.associateWith { "" }, autocompleteFiles = roots,
+            skills = HappyClawFixtures.skills, workItems = HappyClawFixtures.workItems) }
     }
 }

@@ -37,6 +37,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.*
 import androidx.compose.ui.text.TextRange
@@ -260,7 +261,7 @@ internal fun FloatingComposer(chat: ChatSessionState, store: WorkflowStore, targ
     val inputLabel = stringResource(R.string.car_message)
     val tokens = LocalHappyClawTokens.current
     val haptics = LocalHapticFeedback.current
-    val editor = remember(target) { ComposerDraftState(chat.draft) }
+    val editor = remember(store, target, store.generation) { ComposerDraftState(chat.draft) }
     SideEffect { editor.observeDraft(chat.draft) { store.currentDraft(target) } }
     val hasDraft = editor.value.text.isNotBlank() || chat.images.isNotEmpty()
     val stopping = chat.streaming
@@ -327,7 +328,11 @@ internal fun FloatingComposer(chat: ChatSessionState, store: WorkflowStore, targ
                     verticalArrangement = Arrangement.spacedBy(4.dp),
                 ) {
                     if (chat.images.isNotEmpty()) Row(Modifier.horizontalScroll(rememberScrollState())) {
-                        chat.images.forEachIndexed { index, image -> InputChip(true, { removeImage(image.id) }, label = { Text("${stringResource(R.string.attach_image)} ${index + 1}") }, trailingIcon = { Icon(Icons.Rounded.Close, stringResource(R.string.remove_image), Modifier.size(16.dp)) }) }
+                        chat.images.forEachIndexed { index, image ->
+                            InputChip(true, { removeImage(image.id) }, modifier = Modifier.testTag("composer.removeImage.$index"),
+                                label = { Text("${stringResource(R.string.attach_image)} ${index + 1}") },
+                                trailingIcon = { Icon(Icons.Rounded.Close, stringResource(R.string.remove_image), Modifier.size(16.dp)) })
+                        }
                     }
                     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                         if (!stackedCarActions) {
@@ -358,9 +363,9 @@ internal fun FloatingComposer(chat: ChatSessionState, store: WorkflowStore, targ
                                 Icon(Icons.Rounded.ArrowUpward, stringResource(if (chat.mode == FollowUpMode.queue) R.string.queue else R.string.steer), Modifier.size(18.dp))
                             }
                             if (carMode) {
-                                Button(onClick = action, enabled = actionEnabled, modifier = Modifier.heightIn(min = 48.dp), contentPadding = PaddingValues(horizontal = 16.dp)) { Text(actionLabel) }
+                                Button(onClick = action, enabled = actionEnabled, modifier = Modifier.testTag("composer.action").heightIn(min = 48.dp), contentPadding = PaddingValues(horizontal = 16.dp)) { Text(actionLabel) }
                             } else {
-                                FilledIconButton(onClick = action, enabled = actionEnabled, modifier = Modifier.size(44.dp), shape = CircleShape) {
+                                FilledIconButton(onClick = action, enabled = actionEnabled, modifier = Modifier.testTag("composer.action").size(44.dp), shape = CircleShape) {
                                     Icon(if (stopping) Icons.Rounded.Stop else Icons.Rounded.ArrowUpward, actionLabel)
                                 }
                             }
@@ -389,7 +394,7 @@ internal fun FloatingComposer(chat: ChatSessionState, store: WorkflowStore, targ
                         }, enabled = hasTarget && canSend, modifier = Modifier.size(48.dp)) {
                             Icon(Icons.Rounded.ArrowUpward, stringResource(if (chat.mode == FollowUpMode.queue) R.string.queue else R.string.steer), Modifier.size(18.dp))
                         }
-                        Button(onClick = action, enabled = actionEnabled, modifier = Modifier.heightIn(min = 48.dp), contentPadding = PaddingValues(horizontal = 16.dp)) { Text(actionLabel) }
+                        Button(onClick = action, enabled = actionEnabled, modifier = Modifier.testTag("composer.action").heightIn(min = 48.dp), contentPadding = PaddingValues(horizontal = 16.dp)) { Text(actionLabel) }
                     }
                 }
                 if (chat.streaming && followUpsSupported) {

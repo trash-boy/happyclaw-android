@@ -17,6 +17,12 @@ import org.junit.After
 import org.junit.Assert.*
 import org.junit.Test
 
+// Synchronous test actions simulate a fresh render. Delayed callback tests retain the bound composer.
+internal fun WorkflowStore.draft(text: String) = composer().draft(text)
+internal fun WorkflowStore.removeImage(id: String) = composer().removeImage(id)
+internal fun WorkflowStore.mode(mode: FollowUpMode) = composer().mode(mode)
+internal fun WorkflowStore.send(override: String? = null) = composer().send(override)
+
 /** Ports the Apple AppStore chat/follow-up/pagination race cases through the real Android store. */
 @OptIn(ExperimentalCoroutinesApi::class)
 class WorkflowStoreTest {
@@ -982,6 +988,65 @@ class WorkflowStoreTest {
         assertEquals("same", s.chat().messages.single().content)
     }
 
+    @Test fun delayedComposerCallbacksCannotEditRemoveCompleteOrSendInAnotherSession() = runTest {
+        val s = live()
+        val editor = s.workflows.composer(key)
+        val edit = editor::draft
+        val remove = editor::removeImage
+        val image = OutgoingImageAttachment(data = "YQ==")
+        edit("/fr")
+        s.workflows.addImage(image)
+        val first = s.chat()
+        s.selectSession(ws, "s2")
+        val other = SessionAddress.runtimeJid(ws, "s2")
+        val fresh = s.workflows.composer(other)
+        fresh.draft("/fr")
+        s.workflows.addImage(image)
+        val before = s.chat(other)
+        assertFalse(editor.complete("/fr", "/fresh "))
+        edit("late")
+        remove(image.id)
+        editor.mode(FollowUpMode.steer)
+        assertNull(editor.send())
+        assertNull(editor.send("answer"))
+        assertTrue(api.clientIds.isEmpty())
+        assertEquals(first, s.chat())
+        assertEquals(before, s.chat(other))
+
+        fresh.draft("/fres")
+        assertFalse(fresh.complete("/fr", "/fresh "))
+        assertTrue(fresh.complete("/fres", "/fresh "))
+        fresh.removeImage(image.id)
+        fresh.send()!!.join()
+        assertEquals("s2", api.sentSid)
+        assertEquals("/fresh", api.sentText)
+        assertTrue(api.sentImages.isEmpty())
+        s.selectSession(ws, "s1")
+        edit("late after return")
+        assertEquals("/fr", s.chat().draft)
+    }
+
+    @Test fun sameKeyAfterResetRejectsOldAndMissingComposerTargets() = runTest {
+        val s = live()
+        val old = s.workflows.composer(key)
+        s.workflows.reset()
+        val fresh = s.workflows.composer(key)
+        fresh.draft("keep")
+        val image = OutgoingImageAttachment(data = "YQ==")
+        s.workflows.addImage(image)
+        val before = s.chat()
+        for (stale in listOf(old, s.workflows.composer(null))) {
+            stale.draft("lost")
+            assertFalse(stale.complete("keep", "lost"))
+            stale.removeImage(image.id)
+            assertNull(stale.send())
+        }
+        assertEquals(before, s.chat())
+        assertTrue(api.clientIds.isEmpty())
+        fresh.send()!!.join()
+        assertEquals(listOf(image), api.sentImages)
+    }
+
     @Test fun switchingSessionsPreservesDraftAndImagesInEachSession() = runTest {
         val s = live(); s.workflows.draft("first"); s.workflows.addImage(OutgoingImageAttachment(data = "a"))
         s.selectSession(ws, "s2"); s.workflows.draft("second"); advanceUntilIdle()
@@ -1331,10 +1396,327 @@ class WorkflowStoreTest {
         s.workflows.pin(ws, s.state.value.data.sessionsByWorkspace[ws]!!.last()); advanceUntilIdle(); assertEquals("s2", s.state.value.data.sessionsByWorkspace[ws]!!.first().id)
         s.workflows.createSession(ws, "new"); advanceUntilIdle(); assertEquals("created", s.state.value.data.selectedSessionId)
     }
+    @Test fun worktreesKeepSeparateDirectoriesRootCompletionsAndUploadPaths() = runTest {
+        api.listing = { sid, path -> listOf(WorkspaceFileEntry("$sid-$path", "$sid-$path", "file")) }
+        val s = live()
+        val other = SessionAddress.runtimeJid(ws, "s2")
+        s.workflows.files(ws, "s1", "src")!!.join()
+        s.selectSession(ws, "s2")
+        assertEquals("s2", s.state.value.fileSessionId(ws))
+        assertNull(s.workflows.upload(ws, "s1", "stale", byteArrayOf(1), "text/plain", "src"))
+        s.workflows.upload(ws, "s2", "root", byteArrayOf(1), "text/plain")!!.join()
+        s.workflows.files(ws, "s2", "logs")!!.join()
+        s.workflows.upload(ws, "s2", "b", byteArrayOf(2), "text/plain")!!.join()
+        s.selectSession(ws, "s1")
+        s.workflows.upload(ws, "s1", "a", byteArrayOf(3), "text/plain")!!.join()
+        assertEquals(listOf("s2" to "", "s2" to "logs", "s1" to "src"), api.uploadRequests)
+        val workflow = s.state.value.workflow
+        assertEquals(mapOf(key to "src", other to "logs"), workflow.filePaths)
+        assertEquals(mapOf(key to "s1-src", other to "s2-logs"), workflow.files.mapValues { it.value.single().name })
+        assertEquals(mapOf(key to "s1-", other to "s2-"), workflow.autocompleteFiles.mapValues { it.value.single().name })
+        assertEquals("s1-", autocompleteMatches("@s1", s.state.value)?.second?.single()?.first)
+        assertNull(autocompleteMatches("@s2", s.state.value))
+    }
+
+    @Test fun busyWorktreeCannotBlockAnotherSessionOrPublishItsLateFiles() = runTest {
+        val s = live()
+        val other = SessionAddress.runtimeJid(ws, "s2")
+        val gate = CompletableDeferred<Unit>()
+        api.beforeFiles = { gate.await() }
+        val first = s.workflows.files(ws, "s1", "slow")!!
+        assertNull(s.workflows.files(ws, "s1", "duplicate"))
+        s.selectSession(ws, "s2")
+        val second = s.workflows.files(ws, "s2", "current")!!
+        assertEquals(setOf("files:$key", "files:$other"), s.state.value.workflow.busy)
+        gate.complete(Unit)
+        first.join(); second.join(); advanceUntilIdle()
+        assertEquals(mapOf(key to "", other to "current"), s.state.value.workflow.filePaths)
+        assertTrue(s.state.value.workflow.busy.isEmpty())
+        api.beforeFiles = { awaitCancellation() }
+        s.workflows.files(ws, "s2", "cancelled")!!.cancelAndJoin()
+        assertTrue(s.state.value.workflow.busy.isEmpty())
+        api.beforeFiles = { throw IOException("failed listing") }
+        s.workflows.files(ws, "s2", "failed")!!.join()
+        assertEquals("current", s.state.value.workflow.filePaths[other])
+        assertEquals("failed listing", s.state.value.workflow.error)
+        assertTrue(s.state.value.workflow.busy.isEmpty())
+    }
+
+    @Test fun concurrentUploadsRefreshOnlyTheStillSelectedWorktree() = runTest {
+        val s = live()
+        val other = SessionAddress.runtimeJid(ws, "s2")
+        val gate = CompletableDeferred<Unit>()
+        api.beforeUpload = { gate.await() }
+        val first = s.workflows.upload(ws, "s1", "a", byteArrayOf(1), "text/plain")!!
+        s.selectSession(ws, "s2")
+        val second = s.workflows.upload(ws, "s2", "b", byteArrayOf(2), "text/plain")!!
+        assertEquals(setOf("upload:$key", "upload:$other"), s.state.value.workflow.busy)
+        api.fileRequests.clear()
+        gate.complete(Unit)
+        first.join(); second.join()
+        assertEquals(listOf("s2" to ""), api.fileRequests)
+        assertTrue(s.state.value.workflow.busy.isEmpty())
+    }
+
+    @Test fun workspaceSwitchDuringDocumentReadRejectsEvenTheFallbackSession() = runTest {
+        val other = "web:other"
+        api.workspaceList += WorkspaceGroup(other, "Other", "other")
+        val s = live()
+        val selection = s.state.value.workflow.selectionRevision
+        val target = s.workflows.uploadTarget(ws, "s1", "")!!
+        val read = CompletableDeferred<PickedFile>()
+        val pending = async(start = CoroutineStart.UNDISPATCHED) { target.readAndUpload { read.await() } }
+        assertTrue(pending.isActive)
+        s.selectSession(other, "s1")
+        assertEquals(other, s.state.value.data.selectedWorkspaceJid)
+        assertEquals("s1", s.state.value.fileSessionId(ws))
+        read.complete(PickedFile("late", byteArrayOf(1), "text/plain"))
+        assertNull(pending.await())
+        assertNull(s.workflows.uploadTarget(ws, "s1", "", s.workflows.generation, selection))
+        s.selectSession(ws, "s1")
+        assertNull(target.readAndUpload { error("stale picker must not read the document") })
+        assertTrue(api.uploadRequests.isEmpty())
+        assertTrue(s.state.value.workflow.busy.isEmpty())
+    }
+
+    @Test fun documentReadRetainsItsDirectoryRevisionAcrossNavigationAndReset() = runTest {
+        val s = live()
+        val file = PickedFile("fresh", byteArrayOf(1), "text/plain")
+        for (change in listOf("round trip", "reset")) {
+            val target = s.workflows.uploadTarget(ws, "s1", "")!!
+            val gate = CompletableDeferred<Unit>()
+            val pending = async(start = CoroutineStart.UNDISPATCHED) { target.readAndUpload { gate.await(); file } }
+            assertTrue(pending.isActive)
+            if (change == "reset") s.workflows.reset() else {
+                s.workflows.files(ws, "s1", "src")!!.join()
+                s.workflows.files(ws, "s1", "")!!.join()
+            }
+            gate.complete(Unit)
+            assertNull(change, pending.await())
+            assertTrue(api.uploadRequests.isEmpty())
+            assertTrue(s.state.value.workflow.busy.isEmpty())
+        }
+        s.workflows.files(ws, "s1", "src")!!.join()
+        val fresh = s.workflows.uploadTarget(ws, "s1", "src")!!
+        fresh.readAndUpload { yield(); file }!!.join()
+        assertEquals(listOf("s1" to "src"), api.uploadRequests)
+        assertNull(fresh.readAndUpload { error("consumed target") })
+    }
+
+    @Test fun cancelledDocumentReadCannotStartUploadEvenIfProviderReturnsBytes() = runTest {
+        val s = live()
+        val target = s.workflows.uploadTarget(ws, "s1")!!
+        val gate = CompletableDeferred<Unit>()
+        val pending = launch(start = CoroutineStart.UNDISPATCHED) {
+            target.readAndUpload {
+                withContext(NonCancellable) { gate.await() }
+                PickedFile("cancelled", byteArrayOf(1), "text/plain")
+            }
+        }
+        pending.cancel()
+        gate.complete(Unit)
+        pending.join()
+        assertTrue(pending.isCancelled)
+        assertTrue(api.uploadRequests.isEmpty())
+        assertTrue(s.state.value.workflow.busy.isEmpty())
+        assertNotNull(s.workflows.uploadTarget(ws, "s1"))
+    }
+
+    @Test fun changingDirectoriesInvalidatesPickerAndInFlightUploadRefreshEvenAfterReturn() = runTest {
+        val s = live()
+        val gate = CompletableDeferred<Unit>()
+        api.beforeFiles = { gate.await() }
+        val upload = s.workflows.upload(ws, "s1", "new", byteArrayOf(1), "text/plain", "")!!
+        assertTrue(upload.isActive)
+        api.beforeFiles = {}
+        s.workflows.files(ws, "s1", "sub")!!.join()
+        assertNull(s.workflows.upload(ws, "s1", "stale", byteArrayOf(1), "text/plain", ""))
+        s.workflows.files(ws, "s1", "")!!.join()
+        val latest = s.state.value.workflow.files[key]
+        api.fileList = emptyList()
+        gate.complete(Unit)
+        upload.join()
+        assertEquals(latest, s.state.value.workflow.files[key])
+        assertEquals(latest, s.state.value.workflow.autocompleteFiles[key])
+        assertTrue(s.state.value.workflow.busy.isEmpty())
+    }
+
+    @Test fun metadataStartedDuringUploadCannotUndoCompletedRootRefresh() = runTest {
+        val s = live()
+        val write = CompletableDeferred<Unit>()
+        api.beforeUpload = { write.await() }
+        val upload = s.workflows.upload(ws, "s1", "added.kt", byteArrayOf(1), "text/plain")!!
+        val response = CompletableDeferred<Unit>()
+        api.listing = { _, _ ->
+            val beforeWrite = api.fileList
+            response.await()
+            beforeWrite
+        }
+        val metadata = s.workflows.loadSession()!!
+        assertTrue(metadata.isActive)
+        api.listing = { _, _ -> api.fileList }
+        write.complete(Unit)
+        upload.join()
+        assertTrue(s.state.value.workflow.busy.isEmpty())
+        assertEquals("added.kt", api.fileList.last().name)
+        response.complete(Unit)
+        metadata.join()
+        assertEquals(api.fileList, s.state.value.workflow.files[key])
+        assertEquals(api.fileList, s.state.value.workflow.autocompleteFiles[key])
+        assertEquals("added.kt", autocompleteMatches("@added", s.state.value)?.second?.single()?.first)
+    }
+
+    @Test fun metadataStartedDuringRootRefreshCannotReplaceCompletionsAfterNavigation() = runTest {
+        val s = live()
+        val refresh = CompletableDeferred<List<WorkspaceFileEntry>>()
+        api.listing = { _, _ -> refresh.await() }
+        val browser = s.workflows.files(ws, "s1")!!
+        val stale = CompletableDeferred<List<WorkspaceFileEntry>>()
+        api.listing = { _, _ -> stale.await() }
+        val metadata = s.workflows.loadSession()!!
+        assertTrue(metadata.isActive)
+        val root = listOf(WorkspaceFileEntry("root.kt", "root.kt", "file"))
+        refresh.complete(root)
+        browser.join()
+        val inside = listOf(WorkspaceFileEntry("inside.kt", "src/inside.kt", "file"))
+        api.listing = { _, _ -> inside }
+        s.workflows.files(ws, "s1", "src")!!.join()
+        stale.complete(emptyList())
+        metadata.join()
+        assertEquals("src", s.state.value.workflow.filePaths[key])
+        assertEquals(inside, s.state.value.workflow.files[key])
+        assertEquals(root, s.state.value.workflow.autocompleteFiles[key])
+
+        // A subsequent root query should still update completions without replacing the subdirectory.
+        api.listing = { _, _ -> emptyList() }
+        s.workflows.loadSession()!!.join()
+        assertEquals(emptyList<WorkspaceFileEntry>(), s.state.value.workflow.autocompleteFiles[key])
+        assertEquals(inside, s.state.value.workflow.files[key])
+    }
+
+    @Test fun slowMetadataCannotReplaceNewRootAndRemovalRetiresPendingNavigation() = runTest {
+        val s = live()
+        val gate = CompletableDeferred<Unit>()
+        api.beforeFiles = { gate.await() }
+        val metadata = s.workflows.loadSession()!!
+        api.beforeFiles = {}
+        s.workflows.files(ws, "s1")!!.join()
+        val fresh = api.fileList
+        api.fileList = emptyList()
+        gate.complete(Unit)
+        metadata.join()
+        assertEquals(fresh, s.state.value.workflow.files[key])
+        assertEquals(fresh, s.state.value.workflow.autocompleteFiles[key])
+        val pending = CompletableDeferred<Unit>()
+        api.beforeFiles = { pending.await() }
+        val navigation = s.workflows.files(ws, "s1", "deleted")!!
+        s.event(HappyClawSocketEvent.SessionUpdated(ws, "s1", "one", "idle", "conversation", true))
+        pending.complete(Unit)
+        navigation.join()
+        assertNull(s.state.value.workflow.files[key])
+        assertNull(s.state.value.workflow.filePaths[key])
+        assertNull(s.state.value.workflow.autocompleteFiles[key])
+        assertTrue(s.state.value.workflow.busy.isEmpty())
+    }
+
+    @Test fun restoredSessionRejectsRetiredComposerPreviewAndUploadEvenWhenTransportIgnoresCancellation() = runTest {
+        val s = live()
+        val oldComposer = s.workflows.composer()
+        val retired = CompletableDeferred<Unit>()
+        api.beforeOriginal = { withContext(NonCancellable) { retired.await() } }
+        api.beforeUpload = { withContext(NonCancellable) { retired.await() } }
+        val preview = s.workflows.original(photo(), 0)!!
+        val upload = s.workflows.upload(ws, "s1", "old", byteArrayOf(1), "text/plain")!!
+        s.event(HappyClawSocketEvent.SessionUpdated(ws, "s1", "one", "idle", "conversation", true))
+        assertTrue(preview.isCancelled && upload.isCancelled)
+        assertTrue(s.state.value.workflow.busy.isEmpty())
+        assertEquals(SessionAddress.runtimeJid(ws, "s2"), s.state.value.activeKey())
+
+        s.event(HappyClawSocketEvent.SessionUpdated(ws, "s1", "one", "idle", "conversation", false))
+        s.selectSession(ws, "s1")
+        s.workflows.composer().draft("new")
+        oldComposer.draft("stale")
+        assertEquals("new", s.chat().draft)
+        val fresh = CompletableDeferred<Unit>()
+        api.beforeUpload = { fresh.await() }
+        val replacement = s.workflows.upload(ws, "s1", "new", byteArrayOf(2), "text/plain")!!
+        val files = s.state.value.workflow.files[key]
+        retired.complete(Unit)
+        preview.join(); upload.join()
+        assertNull(s.state.value.workflow.original)
+        assertEquals(files, s.state.value.workflow.files[key])
+        assertEquals(setOf("upload:$key"), s.state.value.workflow.busy)
+        fresh.complete(Unit)
+        replacement.join()
+        assertTrue(s.state.value.workflow.busy.isEmpty())
+        assertEquals("new", s.state.value.workflow.files.getValue(key).last().name)
+    }
+
+    @Test fun returningToSessionSupersedesInvalidatedSlowFileRefresh() = runTest {
+        api.listing = { sid, path -> listOf(WorkspaceFileEntry("$sid-$path", "$sid-$path", "file")) }
+        val s = live()
+        s.workflows.files(ws, "s1", "sub")!!.join()
+        val staleGate = CompletableDeferred<Unit>()
+        var first = true
+        api.beforeFiles = {
+            if (first) {
+                first = false
+                staleGate.await()
+            }
+        }
+        val stale = s.workflows.files(ws, "s1", "sub")!!
+        s.selectSession(ws, "s2")
+        s.selectSession(ws, "s1")
+        val fresh = s.workflows.files(ws, "s1", "fresh")!!
+        fresh.join()
+        staleGate.complete(Unit)
+        stale.join()
+        assertEquals("fresh", s.state.value.workflow.filePaths[key])
+        assertEquals("s1-fresh", s.state.value.workflow.files[key]!!.single().name)
+        assertTrue(s.state.value.workflow.busy.isEmpty())
+    }
+
+    @Test fun staleDirectoryNavigationAndOriginalCallbacksAreRejected() = runTest {
+        api.listing = { sid, path -> listOf(WorkspaceFileEntry("$sid-$path", "$sid-$path", "file")) }
+        val s = live()
+        s.workflows.files(ws, "s1", "src")!!.join()
+        val renderedGeneration = s.workflows.generation
+        val renderedSelection = s.state.value.workflow.selectionRevision
+        s.workflows.files(ws, "s1", "src/lib", "src", renderedGeneration, renderedSelection)!!.join()
+        assertEquals("src/lib", s.state.value.workflow.filePaths[key])
+        api.fileRequests.clear()
+
+        // Delayed parent/subdir callback from the pre-recomposition "src" frame must be rejected.
+        assertNull(s.workflows.files(ws, "s1", "", "src", renderedGeneration, renderedSelection))
+        assertNull(s.workflows.files(ws, "s1", "src/other", "src", renderedGeneration, renderedSelection))
+        assertTrue(api.fileRequests.isEmpty())
+
+        // After switching away and back to s1, callbacks carrying the older selectionRevision are rejected.
+        val beforeRoundTrip = s.state.value.workflow.selectionRevision
+        s.selectSession(ws, "s2")
+        s.selectSession(ws, "s1")
+        advanceUntilIdle()
+        api.fileRequests.clear()
+        assertEquals("src/lib", s.state.value.workflow.filePaths[key])
+        assertNull(s.workflows.files(ws, "s1", "src", "src/lib", renderedGeneration, beforeRoundTrip))
+        assertNull(s.workflows.original(photo(), 0, renderedGeneration, beforeRoundTrip))
+        assertNull(s.state.value.workflow.original)
+        assertTrue(api.fileRequests.isEmpty())
+    }
+
+    @Test fun originalPreviewUsesByteContentEquality() {
+        val a = OriginalPreview(key, 1L, byteArrayOf(1, 2, 3))
+        val b = OriginalPreview(key, 1L, byteArrayOf(1, 2, 3))
+        val c = OriginalPreview(key, 1L, byteArrayOf(1, 2, 4))
+        assertEquals(a, b)
+        assertEquals(a.hashCode(), b.hashCode())
+        assertNotEquals(a, c)
+    }
+
     @Test fun filesBrowseAndUploadRefreshAuthoritativeFiles() = runTest {
-        val s = live(); s.workflows.files(ws, "s1", "src"); advanceUntilIdle(); assertEquals("src", s.state.value.workflow.filePaths[ws])
+        val s = live(); s.workflows.files(ws, "s1", "src"); advanceUntilIdle(); assertEquals("src", s.state.value.workflow.filePaths[key])
         s.workflows.upload(ws, "s1", "new.kt", byteArrayOf(1, 2), "text/plain"); advanceUntilIdle()
-        assertEquals("src", api.uploadPath); assertTrue(s.state.value.workflow.files[ws]!!.any { it.name == "new.kt" })
+        assertEquals("src", api.uploadPath); assertTrue(s.state.value.workflow.files[key]!!.any { it.name == "new.kt" })
     }
     @Test fun agentsLoadAllFourPromptSectionsAndFailureCanRetry() = runTest {
         val s = live(); api.agentError = IOException("offline"); s.selectTab(AppTab.agents); advanceUntilIdle(); assertNotNull(s.state.value.banner)
@@ -1404,7 +1786,72 @@ class WorkflowStoreTest {
         val s = live(); api.modelValue = HappyClawFixtures.demoModelSelectionState; s.workflows.loadSession(); advanceUntilIdle()
         s.workflows.setModel("config", "model", "high"); advanceUntilIdle(); assertEquals("model", s.chat().model!!.selectedModel)
         s.workflows.setModel(null, null, null); advanceUntilIdle(); assertNull(s.chat().model!!.selectedModelConfigId)
-        s.workflows.original(msg("m", 1).copy(attachments = listOf(MessageAttachment(data = "YQ==", hasOriginal = true))), 0); advanceUntilIdle(); assertArrayEquals(byteArrayOf(9), s.state.value.workflow.original)
+        s.workflows.original(photo(), 0)!!.join()
+        val preview = requireNotNull(s.state.value.workflow.original)
+        assertArrayEquals(byteArrayOf(9), preview.bytes)
+        assertEquals(key, preview.sessionKey)
+        assertEquals(s.state.value.workflow.originalRequest, preview.requestId)
+        s.selectSession(ws, "s2")
+        assertNull(s.state.value.workflow.original)
+        assertNull(s.workflows.original(photo(), 0))
+    }
+
+    private fun photo() = msg("m", 1).copy(attachments = listOf(MessageAttachment(data = "YQ==", hasOriginal = true)))
+
+    @Test fun originalCannotReappearAfterSwitchReturnDismissOrReset() = runTest {
+        val s = live()
+        for (scenario in listOf("switch", "return", "dismiss", "reset")) {
+            val gate = CompletableDeferred<Unit>()
+            api.beforeOriginal = { gate.await() }
+            val request = s.workflows.original(photo(), 0)!!
+            assertTrue(request.isActive)
+            when (scenario) {
+                "switch" -> s.selectSession(ws, "s2")
+                "return" -> { s.selectSession(ws, "s2"); s.selectSession(ws, "s1") }
+                "dismiss" -> s.workflows.dismissOriginal()
+                "reset" -> s.workflows.reset()
+            }
+            gate.complete(Unit)
+            request.join()
+            assertNull(scenario, s.state.value.workflow.original)
+            assertTrue(s.state.value.workflow.busy.isEmpty())
+            s.selectSession(ws, "s1")
+        }
+    }
+
+    @Test fun originalLatestRequestWinsAndStaleDismissCannotCloseIt() = runTest {
+        val s = live()
+        val gate = CompletableDeferred<Unit>()
+        api.beforeOriginal = { gate.await() }
+        val old = s.workflows.original(photo(), 0)!!
+        val oldId = s.state.value.workflow.originalRequest
+        val inline = photo().copy(attachments = listOf(MessageAttachment(data = "Yg==")))
+        s.workflows.original(inline, 0)!!.join()
+        s.workflows.dismissOriginal(oldId)
+        gate.complete(Unit)
+        old.join()
+        assertArrayEquals(byteArrayOf(98), s.state.value.workflow.original?.bytes)
+        assertNull(s.workflows.original(photo(), 1))
+        s.workflows.dismissOriginal()
+        assertNull(s.state.value.workflow.original)
+    }
+
+    @Test fun cancelledOrFailedOriginalReleasesBusyAndCanRetry() = runTest {
+        val s = live()
+        api.beforeOriginal = { awaitCancellation() }
+        s.workflows.original(photo(), 0)!!.cancelAndJoin()
+        assertNull(s.state.value.workflow.error)
+        assertTrue(s.state.value.workflow.busy.isEmpty())
+        api.beforeOriginal = { throw IOException("image failed") }
+        s.workflows.original(photo(), 0)!!.join()
+        assertEquals("image failed", s.state.value.workflow.error)
+        assertNull(s.state.value.workflow.original)
+        assertTrue(s.state.value.workflow.busy.isEmpty())
+        api.beforeOriginal = {}
+        s.workflows.original(photo(), 0)!!.join()
+        assertNotNull(s.state.value.workflow.original)
+        s.event(HappyClawSocketEvent.SessionUpdated(ws, "s1", "one", "idle", "conversation", true))
+        assertNull(s.state.value.workflow.original)
     }
     @Test fun offlineRestoreWithoutCacheKeepsShellAndRetriesWhenNetworkReturns() = runTest {
         credentials.value = ServerCredentials("https://claw.example", "alice", "token"); api.meError = IOException("offline")
@@ -1609,13 +2056,21 @@ class WorkflowStoreTest {
     @Test fun transientSessionListFailureKeepsCacheButForbiddenWorkspaceRetiresIt() = runTest {
         val s = live()
         s.event(HappyClawSocketEvent.NewMessage(key, msg("private", 1)))
+        s.workflows.files(ws, "s1", "private")!!.join()
+        s.workflows.original(photo(), 0)!!.join()
         api.bundled = false
         api.sessionError = ws
         s.refresh(AppTab.workspaces)!!.join()
         assertEquals("private", s.chat().messages.single().id)
+        assertEquals("private", s.state.value.workflow.filePaths[key])
+        assertEquals(key, s.state.value.workflow.original?.sessionKey)
         api.sessionFailure = HappyClawApiError.ServerError(403, "forbidden")
         s.refresh(AppTab.workspaces)!!.join()
         assertNull(s.state.value.activeKey())
+        assertNull(s.state.value.workflow.original)
+        assertFalse(key in s.state.value.workflow.files)
+        assertFalse(key in s.state.value.workflow.filePaths)
+        assertFalse(key in s.state.value.workflow.autocompleteFiles)
         assertTrue(s.state.value.workflow.chats.isEmpty())
         assertTrue(s.state.value.data.sessionsByWorkspace.getValue(ws).isEmpty())
     }
@@ -1761,7 +2216,7 @@ class WorkflowStoreTest {
     }
     @Test fun missingContextEndpointDoesNotBlockModelsOrFiles() = runTest {
         api.contextError = HappyClawApiError.UnsupportedEndpoint(ServerCapability.contextUsage); api.modelValue = SessionModelSelectionState(options = emptyList())
-        val s = live(); assertNotNull(s.chat().model); assertEquals(api.fileList, s.state.value.workflow.files[ws]); assertNull(s.chat().error); assertTrue(ServerCapability.contextUsage in s.state.value.workflow.unsupported)
+        val s = live(); assertNotNull(s.chat().model); assertEquals(api.fileList, s.state.value.workflow.files[key]); assertNull(s.chat().error); assertTrue(ServerCapability.contextUsage in s.state.value.workflow.unsupported)
     }
     @Test fun absentSessionBundleFetchesEveryWorkspaceAndLoadsActiveChat() = runTest {
         api.bundled = false
@@ -1784,7 +2239,7 @@ class WorkflowStoreTest {
         s.workflows.trace(msg("history", 1, turn = "turn")); advanceUntilIdle()
         assertEquals(setOf(ServerCapability.contextUsage, ServerCapability.modelSelection, ServerCapability.followUps, ServerCapability.turnTraces), s.state.value.workflow.unsupported)
         assertEquals("history", s.chat().messages.single().id)
-        assertEquals(api.fileList, s.state.value.workflow.files[ws])
+        assertEquals(api.fileList, s.state.value.workflow.files[key])
         assertNull(s.chat().error); assertNull(s.state.value.workflow.error); assertNull(s.state.value.banner)
         assertTrue(s.state.value.workflow.traceErrors.isEmpty()); assertTrue(s.state.value.workflow.loadingTraces.isEmpty())
         assertNull(s.workflows.trace(msg("history", 1, turn = "turn"), force = true)); assertEquals(1, api.traceCalls)
@@ -1936,7 +2391,7 @@ class WorkflowStoreTest {
         assertNull(upload())
         pending.cancelAndJoin()
         assertTrue(released)
-        assertFalse("upload:$ws" in s.state.value.workflow.busy)
+        assertFalse("upload:$key" in s.state.value.workflow.busy)
         assertNull(s.state.value.workflow.error)
         api.beforeUpload = { throw OutOfMemoryError("simulated allocation failure") }
         requireNotNull(upload()).join()
@@ -1946,7 +2401,7 @@ class WorkflowStoreTest {
         api.beforeUpload = {}
         requireNotNull(upload()).join()
         assertNotNull(api.uploadPath)
-        assertFalse("upload:$ws" in s.state.value.workflow.busy)
+        assertFalse("upload:$key" in s.state.value.workflow.busy)
         assertEquals(before, s.chat())
     }
 
@@ -1957,8 +2412,11 @@ class WorkflowStoreTest {
         s.workflows.upload(ws, "s1", "big.log", ByteArray(AttachmentLimits.FILE_BYTES + 1), "text/plain")!!.join()
         assertNull(api.uploadPath)
         assertNotNull(s.state.value.workflow.error)
-        assertFalse("upload:$ws" in s.state.value.workflow.busy)
+        assertFalse("upload:$key" in s.state.value.workflow.busy)
         val bytes = readPickedBytes(AttachmentLimits.FILE_BYTES, { null }) { byteArrayOf(1, 2).inputStream() }
+        assertNull(s.workflows.upload(ws, "s1", "ok.log", bytes, "text/plain", "logs"))
+        assertNull(api.uploadPath)
+        s.workflows.files(ws, "s1", "logs")!!.join()
         s.workflows.upload(ws, "s1", "ok.log", bytes, "text/plain", "logs")!!.join()
         assertEquals("logs", api.uploadPath)
         assertEquals(2, api.fileList.last().size)
@@ -2596,22 +3054,31 @@ class WorkflowStoreTest {
             beforeCreate()
             return SessionInfo(createdId, name, createdAt = "2026-12-06T00:00:00Z")
         }
+        val fileRequests = mutableListOf<Pair<String, String>>()
+        var listing: suspend (String, String) -> List<WorkspaceFileEntry> = { _, _ -> fileList }
         override suspend fun files(ws: String, sid: String, path: String): List<WorkspaceFileEntry> {
+            fileRequests += sid to path
             beforeFiles()
-            return fileList
+            return listing(sid, path)
         }
         override suspend fun skills(): List<SkillItem> {
             beforeSkills()
             return emptyList()
         }
         var beforeUpload: suspend () -> Unit = {}
+        val uploadRequests = mutableListOf<Pair<String, String>>()
         override suspend fun upload(ws: String, name: String, data: ByteArray, mime: String, path: String, sid: String): List<UploadedFileResult> {
+            uploadRequests += sid to path
             beforeUpload()
             uploadPath = path
             fileList = fileList + WorkspaceFileEntry(name, "$path/$name", "file", data.size)
             return listOf(UploadedFileResult(name, "$path/$name", data.size))
         }
-        override suspend fun original(key: String, id: String, index: Int) = byteArrayOf(9)
+        var beforeOriginal: suspend () -> Unit = {}
+        override suspend fun original(key: String, id: String, index: Int): ByteArray {
+            beforeOriginal()
+            return byteArrayOf(9)
+        }
         override suspend fun agents(): List<AgentProfile> { agentError?.let { throw it }; return listOf(AgentProfile("agent", "Agent", identityPrompt = "identity", soulPrompt = "soul", agentsPrompt = "agents", toolsPrompt = "tools")) }
         override suspend fun automations() = listOf(AutomationItem("auto", "Auto", schedule = AutomationSchedule("cron", cronExpr = "0 9 * * *"), workspaceJid = ws))
         override suspend fun workItems(): List<WorkItem> { workItemsError?.let { throw it }; return listOf(WorkItem("work", "Work", "waiting_human")) }

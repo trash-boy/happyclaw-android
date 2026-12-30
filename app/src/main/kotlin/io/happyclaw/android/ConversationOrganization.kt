@@ -163,8 +163,9 @@ internal fun recencyLabel(bucket: RecencyBucket): String = stringResource(when (
 
 @Composable
 private fun AutomationStreamingReply(message: ChatMessage, state: AppState, store: WorkflowStore) {
+    val composer = store.composer(message.chatJid)
     AssistantSurface(message.senderName, stringResource(R.string.time_now)) {
-        StepsDisclosure(message.steps.orEmpty(), initiallyExpanded = true) { store.send(it) }
+        StepsDisclosure(message.steps.orEmpty(), initiallyExpanded = true) { composer.send(it) }
         MarkdownMediaContext(message.chatJid, state, store) { SelectionContainer { ChatMarkdown(message.content) } }
     }
 }
