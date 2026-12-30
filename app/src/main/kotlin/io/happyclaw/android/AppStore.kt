@@ -420,7 +420,9 @@ class AppStore(
 
     fun selectSession(workspace: String, session: String) {
         if (state.value.data.sessionsByWorkspace[workspace]?.none { it.id == session } != false) return
-        mutableState.update { it.copy(selectedTab = AppTab.chat, data = it.data.copy(selectedWorkspaceJid = workspace, selectedSessionId = session)) }
+        mutableState.update {
+            it.copy(selectedTab = AppTab.chat).withSessionData(it.data.copy(selectedWorkspaceJid = workspace, selectedSessionId = session))
+        }
         persistSnapshot()
         workflows.loadSession()
     }
@@ -502,8 +504,9 @@ class AppStore(
                         mutableState.update { old ->
                             val ws = result.workspaces.firstOrNull { it.jid == old.data.selectedWorkspaceJid } ?: result.workspaces.firstOrNull()
                             val sid = sessions[ws?.jid]?.firstOrNull { it.id == old.data.selectedSessionId } ?: sessions[ws?.jid]?.firstOrNull()
-                            old.copy(refreshFailed = sessionError != null, banner = sessionError?.let { errorMessage(it) }, data = old.data.copy(workspaces = result.workspaces, sessionsByWorkspace = sessions,
-                                selectedWorkspaceJid = ws?.jid, selectedSessionId = sid?.id))
+                            old.copy(refreshFailed = sessionError != null, banner = sessionError?.let { errorMessage(it) })
+                                .withSessionData(old.data.copy(workspaces = result.workspaces, sessionsByWorkspace = sessions,
+                                    selectedWorkspaceJid = ws?.jid, selectedSessionId = sid?.id))
                         }
                     }
                     AppTab.agents -> { val items = client.agents(); ensureActive(); mutableState.update { it.copy(refreshFailed = false, banner = null, data = it.data.copy(agents = items)) } }

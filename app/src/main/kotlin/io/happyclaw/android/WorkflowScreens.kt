@@ -217,6 +217,7 @@ internal fun ColumnScope.ChatConversation(
     var conversationFilter by rememberSaveable(key) { mutableStateOf(ConversationFilter.All) }
     val speech = rememberReplySpeech(store, key)
     val generation = store.generation
+    val composer = remember(store, key, generation, state.workflow.selectionRevision) { store.composer(key) }
     val showCommands = LocalCarMode.current && key != null && chat.canUseQuickCommands()
     val automationStream = (chat.streaming || chat.partial.isNotEmpty()) && chat.runId != null &&
         (chat.runId.startsWith("automation-run-") || chat.messages.any { chat.runId in it.automationTurnKeys() })
@@ -396,7 +397,7 @@ internal fun ColumnScope.ChatConversation(
             }
             if (showStandaloneStream) item(key = "streaming") {
                 AssistantSurface(stringResource(R.string.app_name), stringResource(R.string.time_now)) {
-                    StepsDisclosure(chat.steps, initiallyExpanded = true) { store.send(it) }
+                    StepsDisclosure(chat.steps, initiallyExpanded = true) { composer.send(it) }
                     MarkdownMediaContext(state.activeKey(), state, store) { SelectionContainer { ChatMarkdown(chat.partial) } }
                 }
             }
@@ -455,20 +456,22 @@ internal fun ColumnScope.ChatConversation(
         val completionMatch = remember(chat.draft, state.workflow.skills, state.workflow.autocompleteFiles, state.workflow.files, state.data.selectedWorkspaceJid, state.data.selectedSessionId) {
             autocompleteMatches(chat.draft, state)
         }
-        Autocomplete(completionMatch, chat.draft) { store.draft(it) }
+        Autocomplete(completionMatch, chat.draft) { composer.complete(chat.draft, it) }
         FloatingComposer(chat, store, key, !state.offline && (!chat.sending || state.isDemo && chat.streaming),
-            ServerCapability.followUps !in state.workflow.unsupported, store::draft,
+            ServerCapability.followUps !in state.workflow.unsupported, composer::draft,
             attach,
-            { clearPickError(); store.send() }, { store.stop() }, { store.mode(it) }, { clearPickError(); store.removeImage(it) },
+            { clearPickError(); composer.send() }, { composer.stop() }, composer::mode, { clearPickError(); composer.removeImage(it) },
             compactHeight = compactIme,
             applyCompletion = completionMatch?.let { (trigger, options) ->
                 options.firstOrNull()?.let { (_, replacement) ->
-                    { store.draft(chat.draft.take(trigger.start) + replacement); true }
+                    { composer.complete(chat.draft, chat.draft.take(trigger.start) + replacement) }
                 }
             })
     }
-    state.workflow.original?.let { bytes ->
-        OriginalImagePreviewDialog(bytes = bytes, dismiss = store::dismissOriginal)
+    state.workflow.original?.takeIf { it.sessionKey == key && it.requestId == state.workflow.originalRequest }?.let { preview ->
+        key(preview.requestId) {
+            OriginalImagePreviewDialog(bytes = preview.bytes) { store.dismissOriginal(preview.requestId) }
+        }
     }
 }
 
@@ -540,23 +543,30 @@ internal fun OriginalImagePreviewContent(bytes: ByteArray, dismiss: () -> Unit) 
 
 @Composable
 internal fun MessageCard(message: ChatMessage, state: AppState, store: WorkflowStore, speech: ReplySpeechController, onExpand: () -> Unit = {}) {
-    var details by remember(message.id) { mutableStateOf(false) }
+    val generation = store.generation
+    val selection = state.workflow.selectionRevision
+    val composer = remember(store, message.chatJid, generation, selection) { store.composer(message.chatJid) }
+    var details by remember(message.chatJid, message.id) { mutableStateOf(false) }
     val traceKey = "${message.chatJid}:${message.turnId}"
     MarkdownMediaContext(message.chatJid, state, store) {
         MessageSurface(message) {
             if (message.messageKind() == MessageKind.Human) CollapsibleUserText(message, onExpand)
             else SelectionContainer { ChatMarkdown(message.content) }
             message.attachments.orEmpty().forEachIndexed { index, attachment ->
-                val bitmap by produceState<androidx.compose.ui.graphics.ImageBitmap?>(null, attachment.id) {
-                    value = withContext(Dispatchers.Default) { attachment.decodedData?.let { ChatImageCodec.preview(it, thumbnail = true) } }
+                key(generation, message.chatJid, message.id, attachment.id) {
+                    val bitmap by produceState<androidx.compose.ui.graphics.ImageBitmap?>(null, attachment.id) {
+                        value = withContext(Dispatchers.Default) { attachment.decodedData?.let { ChatImageCodec.preview(it, thumbnail = true) } }
+                    }
+                    bitmap?.let { Image(it, attachment.name ?: stringResource(R.string.original_image),
+                        Modifier.heightIn(max = 240.dp).fillMaxWidth().testTag("message.original.${message.id}.$index")
+                            .clickable { store.original(message, index, generation, selection) }) }
                 }
-                bitmap?.let { Image(it, attachment.name ?: stringResource(R.string.original_image), Modifier.heightIn(max = 240.dp).fillMaxWidth().clickable { store.original(message, index) }) }
             }
             if (message.messageKind() == MessageKind.Assistant && (!message.steps.isNullOrEmpty() || message.hasTrace == true || message.turnId != null)) {
                 TraceHeader(message.steps.orEmpty().size, details) { details = !details; if (details && message.turnId != null) store.trace(message) }
                 if (details) {
                     val steps = state.workflow.traces[traceKey]?.resolvedSteps ?: message.steps.orEmpty()
-                    Steps(steps, { store.send(it) })
+                    Steps(steps, { composer.send(it) })
                     if (ServerCapability.turnTraces in state.workflow.unsupported) Text(stringResource(R.string.server_unsupported))
                     if (traceKey in state.workflow.loadingTraces) LinearProgressIndicator()
                     if (traceKey in state.workflow.traceErrors && ServerCapability.turnTraces !in state.workflow.unsupported) TextButton(onClick = { store.trace(message, true) }) { Text(stringResource(R.string.trace_retry)) }
@@ -917,8 +927,7 @@ internal fun autocompleteMatches(text: String, state: AppState): Pair<ComposerTr
         }
         commands.filter { it.first.contains(trigger.query, true) }
     } else {
-        val sessionFiles = state.activeKey()?.let { state.workflow.autocompleteFiles[it] }
-            ?: state.workflow.files[state.data.selectedWorkspaceJid].orEmpty()
+        val sessionFiles = state.activeKey()?.let { state.workflow.autocompleteFiles[it] ?: state.workflow.files[it] }.orEmpty()
         sessionFiles.filter { !it.isDirectory && (it.name.contains(trigger.query, true) || it.path.contains(trigger.query, true)) }
             .map { it.name to "@\"${it.path}\" " }
     }.distinctBy { it.second }.take(8)
@@ -1087,7 +1096,7 @@ private fun WorkspaceList(
     editSession: (String, SessionInfo?) -> Unit,
 ) {
     var search by rememberSaveable { mutableStateOf("") }
-    var files by remember { mutableStateOf<Pair<String, String>?>(null) }
+    var files by remember(store, store.generation, state.workflow.selectionRevision) { mutableStateOf<Pair<String, String>?>(null) }
     var menu by remember { mutableStateOf(false) }
     var filter by rememberSaveable { mutableStateOf(ConversationFilter.All) }
     val visualTime = LocalVisualTime.current
@@ -1142,7 +1151,16 @@ private fun WorkspaceList(
                             Text(ws.agentProfileAvatarEmoji?.takeUnless { it == "" } ?: "✦", color = MaterialTheme.colorScheme.primary)
                             Text(ws.name, Modifier.weight(1f), style = MaterialTheme.typography.titleSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
                             if (!compact && multipleWorkspaces) PinAction(ws.isPinned) { store.pin(ws) }
-                            if (!compact) firstSession?.let { sid -> ActionIcon(Icons.Rounded.FolderOpen, stringResource(R.string.files)) { files = ws.jid to sid.id; store.files(ws.jid, sid.id) } }
+                            if (!compact && firstSession != null) state.fileSessionId(ws.jid)?.let { sid ->
+                                val sessionKey = SessionAddress.runtimeJid(ws.jid, sid)
+                                val openGeneration = store.generation
+                                val openSelection = state.workflow.selectionRevision
+                                val openPath = state.workflow.filePaths[sessionKey].orEmpty()
+                                ActionIcon(Icons.Rounded.FolderOpen, stringResource(R.string.files)) {
+                                    files = ws.jid to sid
+                                    store.files(ws.jid, sid, openPath, openPath, openGeneration, openSelection)
+                                }
+                            }
                             ActionIcon(Icons.Rounded.Add, stringResource(R.string.new_session), enabled = ws.readOnly != true) { editSession(ws.jid, null) }
                         }
                     }
@@ -1165,7 +1183,11 @@ private fun WorkspaceList(
             }
         }
     }
-    files?.let { (ws, sid) -> InsetBottomSheet(onDismissRequest = { files = null }) { FilesBrowser(ws, sid, state, store) { files = null } } }
+    files?.takeIf { (ws, sid) -> state.fileSessionId(ws) == sid }?.let { (ws, sid) ->
+        key(ws, sid, store.generation, state.workflow.selectionRevision) {
+            InsetBottomSheet(onDismissRequest = { files = null }) { FilesBrowser(ws, sid, state, store) { files = null } }
+        }
+    }
 }
 
 @Composable
@@ -1174,20 +1196,22 @@ private fun FilesBrowser(ws: String, sid: String, state: AppState, store: Workfl
     val scope = rememberCoroutineScope()
     var fileError by remember(ws, sid) { mutableStateOf<Int?>(null) }
     var reading by remember(ws, sid) { mutableStateOf(false) }
-    val generation = remember { store.generation }
-    // Capture destination directory before launching the document picker so foreground reconnects cannot redirect uploads.
-    val uploadTargetPath = rememberSaveable(ws) { mutableStateOf<String?>(null) }
+    val generation = store.generation
+    val selection = state.workflow.selectionRevision
+    val sessionKey = SessionAddress.runtimeJid(ws, sid)
+    val path = state.workflow.filePaths[sessionKey].orEmpty()
+    // A pending picker belongs to this sheet and store, even if the visible path changes and returns.
+    val uploadTarget = remember(store, sessionKey, generation) { mutableStateOf<WorkflowStore.UploadTarget?>(null) }
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
-        val destination = uploadTargetPath.consumePickerTarget() ?: return@rememberLauncherForActivityResult
-        if (uri == null || reading || generation != store.generation) return@rememberLauncherForActivityResult
+        val destination = uploadTarget.consumePickerTarget() ?: return@rememberLauncherForActivityResult
+        if (uri == null || reading || !destination.current()) return@rememberLauncherForActivityResult
         reading = true
         fileError = null
         scope.launch {
             try {
-                val file = context.contentResolver.readPickedFile(uri, AttachmentLimits.FILE_BYTES)
-                ensureActive()
-                if (generation != store.generation) return@launch
-                val upload = store.upload(ws, sid, file.name, file.bytes, file.mime, destination) ?: return@launch
+                val upload = destination.readAndUpload {
+                    context.contentResolver.readPickedFile(uri, AttachmentLimits.FILE_BYTES)
+                } ?: return@launch
                 try {
                     upload.join()
                 } finally {
@@ -1196,12 +1220,12 @@ private fun FilesBrowser(ws: String, sid: String, state: AppState, store: Workfl
             } catch (e: CancellationException) {
                 throw e
             } catch (_: InputTooLarge) {
-                fileError = R.string.file_too_large
+                if (destination.current()) fileError = R.string.file_too_large
             } catch (_: OutOfMemoryError) {
-                fileError = R.string.file_memory_low
+                if (destination.current()) fileError = R.string.file_memory_low
             } catch (e: Exception) {
                 e.rethrowIfCancellation()
-                fileError = R.string.file_failed
+                if (destination.current()) fileError = R.string.file_failed
             } finally {
                 reading = false
             }
@@ -1213,23 +1237,23 @@ private fun FilesBrowser(ws: String, sid: String, state: AppState, store: Workfl
         if (MarkdownAsset.isImage(asset.path)) MarkdownImageViewer(asset, mediaLoader) { preview = null }
         else WorkspaceFilePreview(asset, mediaLoader) { preview = null }
     }
-    val path = state.workflow.filePaths[ws].orEmpty()
     FilesBrowserContent(
         path = path,
-        entries = state.workflow.files[ws].orEmpty(),
-        uploading = reading || "upload:$ws" in state.workflow.busy,
+        entries = state.workflow.files[sessionKey].orEmpty(),
+        uploading = reading || "upload:$sessionKey" in state.workflow.busy || "files:$sessionKey" in state.workflow.busy,
         failed = fileError != null,
         failureMessage = fileError ?: R.string.file_failed,
-        onNavigateParent = { store.files(ws, sid, path.substringBeforeLast('/', "")) },
-        onUpload = {
-            uploadTargetPath.launchPickerSafely(path, onUnavailable = {
+        onNavigateParent = { store.files(ws, sid, path.substringBeforeLast('/', ""), path, generation, selection) },
+        onUpload = upload@{
+            val target = store.uploadTarget(ws, sid, path, generation, selection) ?: return@upload
+            uploadTarget.launchPickerSafely(target, onUnavailable = {
                 Toast.makeText(context, R.string.file_picker_unavailable, Toast.LENGTH_SHORT).show()
             }) {
                 picker.launch(arrayOf("*/*"))
             }
         },
         onOpenEntry = { file ->
-            if (file.isDirectory) store.files(ws, sid, file.path)
+            if (file.isDirectory) store.files(ws, sid, file.path, path, generation, selection)
             else preview = MarkdownAsset.Workspace(ws, sid, file.path)
         },
         onDismiss = dismiss,
@@ -1304,6 +1328,7 @@ internal fun FilesBrowserContent(
             ) {
                 OutlinedButton(
                     onClick = onNavigateParent,
+                    modifier = Modifier.testTag("files.parent"),
                     enabled = path.isNotEmpty(),
                     contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
                 ) {
@@ -1313,6 +1338,7 @@ internal fun FilesBrowserContent(
                 }
                 FilledTonalButton(
                     onClick = onUpload,
+                    modifier = Modifier.testTag("files.upload"),
                     enabled = !uploading,
                     contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
                 ) {
@@ -1352,6 +1378,7 @@ internal fun FilesBrowserContent(
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
+                        .testTag("files.entry.${file.path}")
                         .clickable { onOpenEntry(file) }
                         .padding(horizontal = 12.dp, vertical = 10.dp),
                     verticalAlignment = Alignment.CenterVertically,
