@@ -147,6 +147,23 @@ class CarBriefingPlayerTest {
         player.dispose()
     }
 
+    @Test fun splitScreenLossWhileStoppingPreviousSpeechCancelsPendingHandoff() = runTest {
+        val focus = FakeSpeechFocus()
+        val audio = CarAudioCoordinator(focus)
+        val voice = Voice()
+        val player = CarBriefingPlayer(cards, this, audio) { voice }
+        assertTrue(audio.startPlayback(Any()) { player.onWindowFocusLost() })
+        player.startAutomatically(); runCurrent()
+        assertEquals(BriefingPlayback(), player.state.value)
+        assertEquals(1, focus.requests)
+        assertEquals(1, focus.releases)
+        assertTrue(voice.spoken.isEmpty())
+        player.toggle(); runCurrent()
+        assertEquals(listOf("晨报"), voice.spoken)
+        player.dispose()
+        assertEquals(2, focus.releases)
+    }
+
     @Test fun splitScreenLossDuringEngineStartupReleasesFocusAndRequiresManualRetry() = runTest {
         val focus = FakeSpeechFocus()
         val routes = FakeRoutes()

@@ -177,6 +177,35 @@ class CarAudioCoordinatorTest {
         assertEquals(1, routes.removed)
     }
 
+    @Test fun cancellationDuringPreviousOwnerCleanupPreventsNewPlaybackAndAllowsRetry() {
+        val next = Any()
+        assertTrue(audio.startPlayback(Any()) { audio.cancelAll() })
+        assertFalse(audio.startPlayback(next) { fail() })
+        assertEquals(1, focus.requests)
+        assertEquals(1, focus.releases)
+        assertEquals(1, routes.removed)
+        assertTrue(audio.startPlayback(next) {})
+        audio.cancelAll()
+        assertEquals(2, focus.requests)
+        assertEquals(2, focus.releases)
+        assertEquals(2, routes.removed)
+    }
+
+    @Test fun outgoingInterruptAndSelfReleaseDoNotCancelIncomingRecording() {
+        val owner = Any()
+        assertTrue(audio.startPlayback(owner) {
+            focus.lost()
+            routes.listeners.single().invoke()
+            audio.release(owner)
+        })
+        assertTrue(audio.startRecording(owner) {})
+        assertTrue(audio.recordingActive)
+        assertEquals(1, focus.releases)
+        assertEquals(1, routes.removed)
+        audio.cancelAll()
+        assertFalse(audio.recordingActive)
+    }
+
     @Test fun cancellationDuringFocusRequestDiscardsTheGrantBeforeRouteRegistration() {
         lateinit var coordinator: CarAudioCoordinator
         val owner = Any()

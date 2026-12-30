@@ -196,6 +196,36 @@ class CarDictationTest {
         assertEquals(1, voice.shutdowns)
     }
 
+    @Test fun signOutWhileReleasingPlaybackFocusPreventsBothDictationLaunches() = runTest {
+        for (systemSpeech in listOf(false, true)) {
+            val focus = FakeSpeechFocus()
+            lateinit var store: AppStore
+            val audio = CarAudioCoordinator(object : SpeechAudioFocus by focus {
+                override fun abandon() {
+                    focus.abandon()
+                    store.signOut()
+                }
+            })
+            store = signedInStore(audio)
+            val recorder = FakeCarAudioRecorder()
+            val controller = interruptionController(store, recorder, mutableListOf())
+            val voice = PendingSpeech()
+            val reply = ReplySpeechController(this, { voice }, audio) { fail() }
+            reply.toggle("id", "回复"); runCurrent()
+            assertTrue(voice.started)
+            controller.onVoiceInputTriggered(systemSpeech, false,
+                { _, _ -> fail("Signed-out session launched system speech") }, controller::requestRecording)
+            assertNull(reply.activeId.value)
+            assertEquals(1, voice.shutdowns)
+            assertEquals(1, focus.releases)
+            assertFalse(audio.recordingActive)
+            assertEquals(CarDictationUiState(), controller.uiState.value)
+            controller.onDialogFocusChanged(true)
+            assertEquals(0, recorder.startCalls)
+            runCurrent()
+        }
+    }
+
     @Test fun signOutDuringRouteRegistrationPreventsPendingBriefingFromStarting() = runTest {
         val focus = FakeSpeechFocus()
         val routes = FakeRoutes()
