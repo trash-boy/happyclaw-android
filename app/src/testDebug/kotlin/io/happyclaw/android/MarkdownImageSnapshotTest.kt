@@ -57,9 +57,13 @@ class MarkdownImageSnapshotTest {
     private class FakeLoader(private val image: LoadedMarkdownImage? = null) : MarkdownImageLoader {
         var calls = 0
         val requested = mutableListOf<MarkdownAsset>()
-        override fun cached(asset: MarkdownAsset) = image
+        override fun cached(asset: MarkdownAsset): LoadedMarkdownImage? {
+            requested += asset
+            return image
+        }
         override suspend fun load(asset: MarkdownAsset, retry: Boolean): LoadedMarkdownImage {
-            calls++; requested += asset
+            calls++
+            assertEquals(requested.single(), asset)
             return image ?: error("Not found")
         }
         override suspend fun bytes(asset: MarkdownAsset) = byteArrayOf(1)
@@ -71,6 +75,7 @@ class MarkdownImageSnapshotTest {
             assertTrue(nodes(view).any { it.config.getOrNull(SemanticsProperties.ContentDescription)?.contains("停车俯视图") == true })
         }
         assertEquals(MarkdownAsset.Workspace("web:main", "wt-1", source), loader.requested.single())
+        assertEquals("A warm image must never enter the loading coroutine", 0, loader.calls)
     }
     @Test fun messageWithFailedWorkspaceImage() {
         val loader = FakeLoader()

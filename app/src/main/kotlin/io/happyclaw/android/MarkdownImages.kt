@@ -10,11 +10,12 @@ import android.util.LruCache
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.rememberTransformableState
 import androidx.compose.foundation.gestures.transformable
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.*
 import androidx.compose.material3.*
@@ -26,6 +27,13 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.onClick
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.platform.UriHandler
@@ -211,13 +219,21 @@ internal fun MarkdownImage(source: String, alt: String) {
 @Composable
 private fun rememberMarkdownImage(asset: MarkdownAsset?, loader: MarkdownImageLoader?): Pair<MarkdownImageState, () -> Unit> {
     var attempt by remember(asset, loader) { mutableIntStateOf(0) }
-    val state by produceState<MarkdownImageState>(
-        asset?.let { loader?.cached(it) }?.let { MarkdownImageState.Loaded(it) } ?: MarkdownImageState.Loading, asset, loader, attempt) {
-        value = MarkdownImageState.Loading
-        value = try {
-            requireNotNull(asset); requireNotNull(loader)
-            MarkdownImageState.Loaded(loader.load(asset, attempt > 0))
-        } catch (e: CancellationException) { throw e } catch (_: Exception) { MarkdownImageState.Failed }
+    val request = attempt
+    var state by remember(asset, loader, request) {
+        val cached = if (request == 0 && asset != null) loader?.cached(asset) else null
+        mutableStateOf<MarkdownImageState>(when {
+            cached != null -> MarkdownImageState.Loaded(cached)
+            asset == null || loader == null -> MarkdownImageState.Failed
+            else -> MarkdownImageState.Loading
+        })
+    }
+    if (state == MarkdownImageState.Loading && asset != null && loader != null) {
+        LaunchedEffect(asset, loader, request) {
+            state = try {
+                MarkdownImageState.Loaded(loader.load(asset, retry = request > 0))
+            } catch (e: CancellationException) { throw e } catch (_: Exception) { MarkdownImageState.Failed }
+        }
     }
     return state to { attempt++ }
 }
@@ -278,56 +294,122 @@ internal fun MarkdownImageViewer(asset: MarkdownAsset, loader: MarkdownImageLoad
             result?.let { Text(stringResource(it), Modifier.padding(12.dp)) }
             Box(Modifier.weight(1f).fillMaxWidth().clipToBounds(), contentAlignment = Alignment.Center) {
                 if (state is MarkdownImageState.Loaded) {
-                    var scale by remember { mutableFloatStateOf(1f) }
-                    var offset by remember { mutableStateOf(Offset.Zero) }
-                    val transform = rememberTransformableState { zoom, pan, _ ->
-                        scale = (scale * zoom).coerceIn(1f, 8f)
-                        offset = if (scale == 1f) Offset.Zero else offset + pan
-                    }
-                    Image(state.image.bitmap, stringResource(R.string.original_image), Modifier.fillMaxSize()
-                        .graphicsLayer { scaleX = scale; scaleY = scale; translationX = offset.x; translationY = offset.y }.transformable(transform))
+                    key(asset, loader) { ZoomableMarkdownImage(state.image.bitmap) }
                 } else MarkdownImageContent(state, stringResource(R.string.original_image), retry, {})
             }
         } }
     }
 }
 
+internal data class MarkdownImageTransform(val scale: Float = 1f, val offset: Offset = Offset.Zero) {
+    fun toggleZoom() = if (scale > 1f) MarkdownImageTransform() else MarkdownImageTransform(scale = 2f)
+
+    fun change(viewport: IntSize, image: IntSize, zoom: Float = 1f, pan: Offset = Offset.Zero): MarkdownImageTransform {
+        val next = (scale * zoom).coerceIn(1f, 8f)
+        if (next == 1f || viewport.width <= 0 || viewport.height <= 0 || image.width <= 0 || image.height <= 0) {
+            return MarkdownImageTransform(next)
+        }
+        // Image uses ContentScale.Fit. Letterboxed axes stay centered until the bitmap overflows.
+        val fit = minOf(viewport.width.toFloat() / image.width, viewport.height.toFloat() / image.height)
+        fun clamp(value: Float, pixels: Int, available: Int): Float {
+            val limit = (pixels * fit * next - available) / 2f
+            return if (limit > 0f) value.coerceIn(-limit, limit) else 0f
+        }
+        val moved = offset + pan
+        return MarkdownImageTransform(next, Offset(
+            clamp(moved.x, image.width, viewport.width),
+            clamp(moved.y, image.height, viewport.height),
+        ))
+    }
+}
+
+@Composable
+internal fun ZoomableMarkdownImage(bitmap: ImageBitmap) {
+    val image = IntSize(bitmap.width, bitmap.height)
+    var viewport by remember { mutableStateOf(IntSize.Zero) }
+    var pose by remember(bitmap) { mutableStateOf(MarkdownImageTransform()) }
+    val transform = rememberTransformableState { zoom, pan, _ -> pose = pose.change(viewport, image, zoom, pan) }
+    val action = stringResource(if (pose.scale > 1f) R.string.markdown_image_reset else R.string.markdown_image_zoom)
+    Image(bitmap, stringResource(R.string.original_image), Modifier.fillMaxSize()
+        .testTag("markdown.image.viewer")
+        .onSizeChanged { viewport = it; pose = pose.change(it, image) }
+        .semantics { onClick(action) { pose = pose.toggleZoom(); true } }
+        .pointerInput(bitmap) { detectTapGestures(onDoubleTap = { pose = pose.toggleZoom() }) }
+        .transformable(transform)
+        .graphicsLayer {
+            scaleX = pose.scale
+            scaleY = pose.scale
+            translationX = pose.offset.x
+            translationY = pose.offset.y
+        })
+}
+
 /** Same authenticated preview used by Markdown links and the workspace file browser. */
 @Composable
 internal fun WorkspaceFilePreview(asset: MarkdownAsset.Workspace, loader: MarkdownImageLoader?, dismiss: () -> Unit) {
-    val context = LocalContext.current
-    val scope = rememberCoroutineScope()
-    var attempt by remember { mutableIntStateOf(0) }
-    var failed by remember(asset) { mutableStateOf(false) }
-    val bytes by produceState<ByteArray?>(null, asset, loader, attempt) {
-        failed = false
-        try { value = loader?.bytes(asset) ?: error("Offline") }
-        catch (e: CancellationException) { throw e } catch (_: Exception) { failed = true }
+    var attempt by remember(asset, loader) { mutableIntStateOf(0) }
+    InsetDialog(onDismissRequest = dismiss) {
+        key(asset, loader, attempt) {
+            val context = LocalContext.current
+            val scope = rememberCoroutineScope()
+            var preview by remember { mutableStateOf<WorkspacePreview>(WorkspacePreview.Loading) }
+            var opening by remember { mutableStateOf(false) }
+            LaunchedEffect(Unit) { preview = loadWorkspacePreview(asset, loader) }
+            WorkspacePreviewContent(asset.path.substringAfterLast('/'), preview, opening, dismiss, { attempt++ }) { file ->
+                if (!opening) scope.launch {
+                    opening = true
+                    try {
+                        val mime = android.webkit.MimeTypeMap.getSingleton().getMimeTypeFromExtension(file.extension)
+                            ?: "application/octet-stream"
+                        val exported = withContext(Dispatchers.IO) { exportFile(context, file.bytes, asset.path.substringAfterLast('/'), mime) }
+                        val uri = FileProvider.getUriForFile(context, "${context.packageName}.files", exported)
+                        val intent = Intent(Intent.ACTION_VIEW).setDataAndType(uri, mime).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                        if (context !is android.app.Activity) intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                        context.startActivity(intent)
+                    } catch (e: CancellationException) { throw e } catch (_: Exception) {
+                        preview = WorkspacePreview.Failed
+                    } finally { opening = false }
+                }
+            }
+        }
     }
-    InsetDialog(onDismissRequest = dismiss) { Surface { Column(Modifier.fillMaxWidth().heightIn(max = 600.dp).padding(16.dp)) {
-        Text(asset.path.substringAfterLast('/'), style = MaterialTheme.typography.titleMedium)
-        if (failed) {
-            Text(stringResource(R.string.file_failed), color = MaterialTheme.colorScheme.error)
-            TextButton(onClick = { attempt++ }) { Text(stringResource(R.string.markdown_image_retry)) }
+}
+
+@Composable
+internal fun WorkspacePreviewContent(
+    name: String, preview: WorkspacePreview, opening: Boolean, dismiss: () -> Unit, retry: () -> Unit,
+    open: (WorkspacePreview.External) -> Unit,
+) {
+    Surface {
+        Column(Modifier.fillMaxWidth().heightIn(max = 600.dp).padding(16.dp)) {
+            LazyColumn(Modifier.weight(1f, fill = false).fillMaxWidth().testTag("workspace.preview")) {
+                item { Text(name, style = MaterialTheme.typography.titleMedium, maxLines = 2, overflow = TextOverflow.Ellipsis) }
+                when (preview) {
+                    WorkspacePreview.Loading -> item { CircularProgressIndicator() }
+                    WorkspacePreview.Failed -> item {
+                        Text(stringResource(R.string.file_failed), color = MaterialTheme.colorScheme.error)
+                        TextButton(onClick = retry, modifier = Modifier.testTag("workspace.preview.retry")) {
+                            Text(stringResource(R.string.markdown_image_retry))
+                        }
+                    }
+                    is WorkspacePreview.Text -> {
+                        if (preview.truncated) item {
+                            Text(stringResource(R.string.markdown_file_truncated, WORKSPACE_PREVIEW_BYTES / 1024),
+                                color = MaterialTheme.colorScheme.primary, style = MaterialTheme.typography.bodyMedium)
+                        }
+                        if (preview.blocks.isEmpty()) item { Text(stringResource(R.string.markdown_file_empty)) }
+                        items(preview.blocks) { Text(it) }
+                    }
+                    is WorkspacePreview.External -> item {
+                        TextButton(onClick = { open(preview) }, enabled = !opening, modifier = Modifier.testTag("workspace.preview.open")) {
+                            Text(stringResource(R.string.markdown_file_open))
+                        }
+                    }
+                }
+            }
+            TextButton(onClick = dismiss, modifier = Modifier.testTag("workspace.preview.dismiss")) { Text(stringResource(R.string.dismiss)) }
         }
-        else if (bytes == null) CircularProgressIndicator()
-        else {
-            val extension = asset.path.substringAfterLast('.').lowercase()
-            if (extension in setOf("txt", "md", "json", "csv", "kt", "ts", "js", "py", "log", "yaml", "yml", "xml", "html", "css")) {
-                Box(Modifier.weight(1f, fill = false).verticalScroll(rememberScrollState())) { Text(bytes!!.decodeToString()) }
-            } else TextButton(onClick = { scope.launch {
-                try {
-                    val mime = android.webkit.MimeTypeMap.getSingleton().getMimeTypeFromExtension(extension) ?: "application/octet-stream"
-                    val file = withContext(Dispatchers.IO) { exportFile(context, bytes!!, asset.path.substringAfterLast('/'), mime) }
-                    val uri = FileProvider.getUriForFile(context, "${context.packageName}.files", file)
-                    val intent = Intent(Intent.ACTION_VIEW).setDataAndType(uri, mime).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                    if (context !is android.app.Activity) intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                    context.startActivity(intent)
-                } catch (e: CancellationException) { throw e } catch (_: Exception) { failed = true }
-            } }) { Text(stringResource(R.string.markdown_file_open)) }
-        }
-        TextButton(onClick = dismiss) { Text(stringResource(R.string.dismiss)) }
-    } } }
+    }
 }
 
 private fun imageMime(bytes: ByteArray): String = BitmapFactory.Options().apply {

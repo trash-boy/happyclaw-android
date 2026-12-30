@@ -22,6 +22,10 @@ import com.mikepenz.markdown.compose.elements.MarkdownCodeBlock
 import com.mikepenz.markdown.compose.elements.MarkdownCodeFence
 import io.happyclaw.design.LocalHappyClawTokens
 import io.happyclaw.domain.AppearancePreferences
+import io.happyclaw.kit.cjkFriendlyMarkdown
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import org.intellij.markdown.ast.ASTNode
 import org.intellij.markdown.ast.CompositeASTNode
 import org.intellij.markdown.IElementType
@@ -71,12 +75,42 @@ internal fun ChatMarkdown(content: String) {
             codeFence = { MarkdownCodeFence(it.content, it.node, renderCode) },
         )
     }
+    val markdown = rememberChatMarkdown(content)
     MarkdownMediaHost {
-        Markdown(remember(content) { io.happyclaw.kit.cjkFriendlyMarkdown(content) }, modifier = Modifier.fillMaxWidth(),
+        Markdown(markdown, modifier = Modifier.fillMaxWidth(),
             colors = markdownColor(text = tokens.textPrimary, codeBackground = tokens.codeBackground, linkText = tokens.accent),
             typography = markdownTypography(text = bodyStyle, code = codeStyle),
             components = components)
     }
+}
+
+// Scoped to one timeline, so recycling a LazyColumn row does not discard its prepared text.
+internal class ChatMarkdownCache : android.util.LruCache<String, String>(256 * 1024) {
+    override fun sizeOf(key: String, value: String) = key.length + value.length + 1
+
+    fun putIfFits(source: String, text: String) {
+        // LruCache evicts older rows before discarding an oversized entry itself.
+        if (sizeOf(source, text) <= maxSize()) put(source, text)
+    }
+}
+internal val LocalChatMarkdownCache = staticCompositionLocalOf<ChatMarkdownCache?> { null }
+
+@Composable
+internal fun rememberChatMarkdown(content: String, dispatcher: CoroutineDispatcher = Dispatchers.Default): String {
+    if (remember(content) { '*' !in content }) return content
+    val media = LocalMarkdownMedia.current
+    val cache = LocalChatMarkdownCache.current
+    // A stream may advance faster than parsing. Each revision starts with its own raw text
+    // and only accepts a prepared result for that exact source and session.
+    var prepared by remember(media, cache, content) { mutableStateOf(cache?.get(content)) }
+    if (prepared == null) {
+        LaunchedEffect(media, cache, content, dispatcher) {
+            val text = withContext(dispatcher) { cjkFriendlyMarkdown(content) }
+            cache?.putIfFits(content, text)
+            prepared = text
+        }
+    }
+    return prepared ?: content
 }
 
 private fun ASTNode.markdownChild(type: IElementType): ASTNode? =

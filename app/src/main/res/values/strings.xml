@@ -622,5 +622,9 @@
     <string name="markdown_image_saved">已保存到相册</string>
     <string name="markdown_image_save_failed">保存失败，请重试</string>
     <string name="markdown_image_share_failed">分享失败，请重试</string>
+    <string name="markdown_image_zoom">放大图片</string>
+    <string name="markdown_image_reset">还原图片</string>
     <string name="markdown_file_open">打开文件预览</string>
+    <string name="markdown_file_truncated">预览已截断，仅显示前 %1$d KB</string>
+    <string name="markdown_file_empty">文件内容为空</string>
 </resources>
