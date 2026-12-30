@@ -22,6 +22,10 @@ import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.ResponseBody
+import okhttp3.ResponseBody.Companion.asResponseBody
+import okio.Buffer
+import okio.ForwardingSource
+import okio.buffer
 
 // OkHttp accepts some malformed input (such as a missing authority separator) as a URL.
 internal fun updateHttpsUrl(raw: String): HttpUrl? {
@@ -61,9 +65,34 @@ internal class JituoUpdateClient(
 ) {
     init { require(maxBytes > 0 && totalTimeoutMillis > 0 && idleTimeoutMillis > 0) }
 
+    private class WireLimit(val maxBytes: Long)
+
     // Same-scheme redirects support CDNs without permitting a downgrade to cleartext.
     private val http = client.newBuilder().followSslRedirects(false)
-        .readTimeout(idleTimeoutMillis, TimeUnit.MILLISECONDS).build()
+        .readTimeout(idleTimeoutMillis, TimeUnit.MILLISECONDS)
+        .addNetworkInterceptor { chain ->
+            val response = chain.proceed(chain.request())
+            val limit = chain.request().tag(WireLimit::class.java) ?: return@addNetworkInterceptor response
+            val body = response.body ?: return@addNetworkInterceptor response
+            if (!response.isSuccessful) return@addNetworkInterceptor response
+            // Bound raw wire bytes before OkHttp's BridgeInterceptor applies transparent gzip decoding.
+            val bounded = object : ForwardingSource(body.source()) {
+                private var wireBytes = 0L
+                override fun read(sink: Buffer, byteCount: Long): Long {
+                    val remaining = limit.maxBytes - wireBytes
+                    val cap = if (remaining < Long.MAX_VALUE) remaining + 1 else Long.MAX_VALUE
+                    val count = super.read(sink, minOf(byteCount, cap))
+                    if (count == -1L) return -1L
+                    if (count > remaining) throw ApkTooLarge()
+                    wireBytes += count
+                    return count
+                }
+            }
+            response.newBuilder()
+                .body(bounded.buffer().asResponseBody(body.contentType(), body.contentLength()))
+                .build()
+        }
+        .build()
     private val json = Json { ignoreUnknownKeys = true }
 
     suspend fun check(url: String, localVersion: Int): JituoManifest? = withContext(Dispatchers.IO) {
@@ -94,7 +123,7 @@ internal class JituoUpdateClient(
                 if (available <= 0) throw InsufficientUpdateSpace()
                 val part = File.createTempFile("update-", ".part", directory)
                 try {
-                    fetch(url, totalTimeoutMillis) { body, wireLength ->
+                    fetch(url, totalTimeoutMillis, maxWireBytes = maxBytes) { body, wireLength ->
                         if (wireLength > maxBytes) throw ApkTooLarge()
                         writePart(body, part, available, progress)
                     }
@@ -177,9 +206,13 @@ internal class JituoUpdateClient(
     private suspend fun <T> fetch(
         url: HttpUrl,
         timeoutMillis: Long,
+        maxWireBytes: Long? = null,
         read: (ResponseBody, Long) -> T,
     ): T = suspendCancellableCoroutine { pending ->
-        val call = http.newCall(Request.Builder().url(url).build())
+        val request = Request.Builder().url(url).apply {
+            if (maxWireBytes != null) tag(WireLimit::class.java, WireLimit(maxWireBytes))
+        }.build()
+        val call = http.newCall(request)
         call.timeout().timeout(timeoutMillis, TimeUnit.MILLISECONDS)
         pending.invokeOnCancellation { call.cancel() }
         val result = try {

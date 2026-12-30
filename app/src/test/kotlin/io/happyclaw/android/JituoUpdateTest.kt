@@ -260,6 +260,48 @@ class JituoUpdateTest {
         assertArrayEquals(bytes, apk.readBytes())
     }
 
+    @Test fun chunkedGzipResponseEnforcesBothWireAndDecodedSizeLimits() = runTest {
+        val bytes = "test-apk".toByteArray()
+        val encoded = Buffer()
+        GZIPOutputStream(encoded.outputStream()).use { it.write(bytes) }
+        val limit = bytes.size.toLong()
+        assertTrue(encoded.size > limit)
+        val hash = MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }
+        val smallApk = manifest.copy(sha256 = hash)
+        for ((maxWire, chunkSize) in listOf(limit to 1024, (encoded.size - 1) to 8)) {
+            val limited = JituoUpdateClient(verifier, http, maxBytes = maxWire)
+            server.enqueue(MockResponse().setChunkedBody(encoded.clone(), chunkSize).setHeader("Content-Encoding", "gzip"))
+            var received = 0L
+            try {
+                limited.download(smallApk, temp.root) { count, _ -> received = count }
+                fail("oversized chunked gzip response was published (limit=$maxWire)")
+            } catch (_: ApkTooLarge) {
+                if (maxWire == limit) assertEquals(0L, received)
+                assertTrue(updatesDir.listFiles()!!.isEmpty())
+            }
+        }
+        server.enqueue(MockResponse().setChunkedBody(encoded.clone(), 8).setHeader("Content-Encoding", "gzip"))
+        val exact = JituoUpdateClient(verifier, http, maxBytes = encoded.size)
+        val apk = exact.download(smallApk, temp.root) { _, total -> assertEquals(-1L, total) }
+        assertArrayEquals(bytes, apk.readBytes())
+
+        // Also keep enforcing the decoded size limit when compressed wire bytes stay within maxBytes.
+        val expanded = "a".repeat(2048).toByteArray()
+        val compressed = Buffer()
+        GZIPOutputStream(compressed.outputStream()).use { it.write(expanded) }
+        val decodedLimit = compressed.size * 2
+        assertTrue(compressed.size <= decodedLimit && expanded.size > decodedLimit)
+        val expandedHash = MessageDigest.getInstance("SHA-256").digest(expanded).joinToString("") { "%02x".format(it) }
+        server.enqueue(MockResponse().setChunkedBody(compressed.clone(), 1024).setHeader("Content-Encoding", "gzip"))
+        try {
+            JituoUpdateClient(verifier, http, maxBytes = decodedLimit)
+                .download(manifest.copy(sha256 = expandedHash), temp.root) { _, _ -> }
+            fail("oversized decoded chunked gzip response was published")
+        } catch (_: ApkTooLarge) {
+            assertTrue(updatesDir.listFiles()!!.isEmpty())
+        }
+    }
+
     @Test fun checksCacheSpaceBeforeWritingAndAcceptsExactLimitsWithThrottledProgress() = runTest {
         val limit = payload.length.toLong()
         var space = 0L
