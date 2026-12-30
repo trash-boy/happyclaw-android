@@ -256,40 +256,68 @@ internal fun VaultEntryEditor(entry: CredentialEntry?, dismiss: () -> Unit, save
         if (!CredentialInput.validEnvName(env)) Text(stringResource(R.string.vault_env_invalid), color = MaterialTheme.colorScheme.error)
     }
 }
+/** Invalidate a rendered Save or Confirm action as soon as the draft changes. */
+internal class VaultBulkDraft(private val app: CredentialApp) {
+    var text by mutableStateOf("")
+        private set
+    var update by mutableStateOf<VaultBulkUpdate?>(null)
+        private set
+    var confirming by mutableStateOf(false)
+        private set
+
+    fun edit(value: String) {
+        confirming = false
+        text = value
+        update = VaultBulkUpdate.parse(app, value)
+    }
+
+    fun cancelDeletion() { confirming = false }
+
+    fun submit(reviewed: VaultBulkUpdate?, confirmed: Boolean, save: (VaultBulkUpdate, Boolean) -> Unit) {
+        // An IME edit or a second tap can arrive before the next composition.
+        if (reviewed == null || reviewed !== update || confirmed != confirming) return
+        if (reviewed.requiresConfirmation && !confirmed) {
+            confirming = true
+            return
+        }
+        update = null
+        confirming = false
+        text = ""
+        save(reviewed, confirmed)
+    }
+}
+
 @Composable
 private fun VaultBulkEditor(app: CredentialApp, dismiss: () -> Unit, save: (VaultBulkUpdate, Boolean) -> Unit) {
-    var text by remember { mutableStateOf("") }
-    val update = remember(app, text) { VaultBulkUpdate.parse(app, text) }
-    var confirming by remember(update) { mutableStateOf(false) }
+    val draft = remember(app) { VaultBulkDraft(app) }
+    val update = draft.update
     val summary = update?.let { stringResource(R.string.vault_bulk_summary, it.added, it.modified, it.deleted) }
-    if (confirming && update != null) {
-        AppAlertDialog(secure = true, onDismissRequest = { confirming = false },
+    if (draft.confirming && update != null) {
+        AppAlertDialog(secure = true, onDismissRequest = draft::cancelDeletion,
             title = { VaultDialogTitle(R.string.vault_bulk_confirm_title) },
             text = {
                 Text(stringResource(R.string.vault_bulk_confirm_message, app.name, summary.orEmpty(), update.deleted),
                     Modifier.verticalScroll(rememberScrollState()))
             },
             confirmButton = {
-                TextButton(onClick = { if (confirming) save(update, true) }, modifier = Modifier.testTag("vault_bulk_confirm")) {
+                TextButton(onClick = { draft.submit(update, confirmed = true, save = save) }, modifier = Modifier.testTag("vault_bulk_confirm")) {
                     Text(stringResource(R.string.vault_bulk_confirm), color = MaterialTheme.colorScheme.error)
                 }
             },
             dismissButton = {
-                TextButton(onClick = { confirming = false }, modifier = Modifier.testTag("vault_bulk_cancel_deletion")) {
+                TextButton(onClick = draft::cancelDeletion, modifier = Modifier.testTag("vault_bulk_cancel_deletion")) {
                     Text(stringResource(R.string.cancel))
                 }
             })
         return
     }
     VaultDialog(R.string.vault_bulk, dismiss, update != null, {
-        if (update != null) {
-            if (update.requiresConfirmation) confirming = true else save(update, false)
-        }
+        draft.submit(update, confirmed = false, save = save)
     }) {
         Text(stringResource(R.string.vault_bulk_warning), color = MaterialTheme.colorScheme.error)
         if (summary != null) Text(summary, style = MaterialTheme.typography.titleMedium)
-        val invalid = text.isNotBlank() && update == null
-        VaultBulkField(text, invalid) { text = it }
+        val invalid = draft.text.isNotBlank() && update == null
+        VaultBulkField(draft.text, invalid, draft::edit)
         if (invalid) Text(stringResource(R.string.vault_bulk_invalid), color = MaterialTheme.colorScheme.error)
     }
 }
@@ -297,7 +325,7 @@ private fun VaultBulkEditor(app: CredentialApp, dismiss: () -> Unit, save: (Vaul
 @Composable
 internal fun VaultBulkField(text: String, invalid: Boolean, change: (String) -> Unit) {
     OutlinedTextField(text, change, label = { Text(stringResource(R.string.vault_bulk_format)) },
-        visualTransformation = sensitiveTransformation(sensitiveWindowFocused()),
+        visualTransformation = sensitiveTransformation(rememberSensitiveWindowFocus().value),
         keyboardOptions = androidx.compose.foundation.text.KeyboardOptions(autoCorrectEnabled = false),
         modifier = Modifier.testTag("vault_bulk_input").fillMaxWidth().heightIn(min = 180.dp), isError = invalid)
 }

@@ -400,6 +400,34 @@ class CarVisualComponentsUiTest(private val car: Boolean, private val wide: Bool
         assertEquals(3, checks)
     }
 
+    @Test fun loginPasswordIgnoresAQueuedRevealBetweenFocusLossAndRedraw() {
+        val activity = View(paparazzi.context)
+        val view = ComposeView(paparazzi.context).apply { setContent {
+            HappyClawTheme(preferences.copy(textSize = HCTextSizeScale.extraLarge), carMode = car) {
+                CompositionLocalProvider(LocalView provides activity) {
+                    LoginContent(AppState(), {}, {}, { _, _, _ -> }, {}, {}, {})
+                }
+            }
+        } }
+        var checks = 0
+        frames(view) { frame ->
+            if (frame == 2) dispatchFocus(activity, true)
+            if (frame !in listOf(5, 8, 11)) return@frames
+            val all = nodes(view)
+            val field = all.single { it.config.getOrNull(SemanticsProperties.TestTag) == "login_password" }
+            assertEquals(frame != 11, field.config.contains(SemanticsProperties.Password))
+            if (frame != 11) {
+                val icon = all.single { it.config.getOrNull(SemanticsProperties.ContentDescription)?.contains("显示密码") == true }
+                val button = generateSequence(icon) { it.parent }.first { it.config.contains(SemanticsActions.OnClick) }
+                if (frame == 5) dispatchFocus(activity, false)
+                assertTrue(button.config[SemanticsActions.OnClick].action!!.invoke())
+                if (frame == 5) dispatchFocus(activity, true)
+            }
+            checks++
+        }
+        assertEquals(3, checks)
+    }
+
     @Test fun vaultLoginMasksCodeOnBlurAndNeverRevealsCookieOrReusesASessionDraft() {
         val prompt = io.happyclaw.kit.CredentialLoginEvent("prompt", 1, id = "sms_code", label = "验证码", kind = "code")
         var login by mutableStateOf(VaultLoginState("a", "first", prompts = listOf(prompt)))

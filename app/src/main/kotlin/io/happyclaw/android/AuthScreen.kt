@@ -55,7 +55,7 @@ internal fun LoginContent(state: AppState, scan: () -> Unit, openAppearance: () 
     }
     LaunchedEffect(state.serverURL) { if (server.isBlank()) server = state.serverURL }
     var passwordVisible by remember(state.mfaChallenge) { mutableStateOf(false) }
-    val focused = sensitiveWindowFocused { passwordVisible = false }
+    val focused by rememberSensitiveWindowFocus { passwordVisible = false }
     val carMode = LocalCarMode.current
     val pairingAvailable = state.mfaChallenge == null && (ServerCapability.pairing !in state.workflow.unsupported ||
         runCatching { ServerUrl.normalize(server) }.getOrNull() != state.serverURL)
@@ -152,7 +152,7 @@ internal fun PairLinkField(draft: String, change: (String) -> Unit) {
     OutlinedTextField(
         value = draft, onValueChange = change, modifier = Modifier.testTag("pair_link_input").fillMaxWidth(),
         label = { Text(stringResource(R.string.paste_pair_hint)) }, singleLine = true,
-        visualTransformation = sensitiveTransformation(sensitiveWindowFocused()),
+        visualTransformation = sensitiveTransformation(rememberSensitiveWindowFocus().value),
         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri, autoCorrectEnabled = false),
     )
 }

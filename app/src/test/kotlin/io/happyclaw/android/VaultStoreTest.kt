@@ -228,6 +228,57 @@ class VaultStoreTest {
         store.close()
     }
 
+    @Test fun bulkSaveIgnoresTapsFromBeforeAnEditAndConsumesTheCurrentDraftOnce() {
+        val draft = VaultBulkDraft(app)
+        val writes = mutableListOf<Pair<VaultBulkUpdate, Boolean>>()
+        fun save(update: VaultBulkUpdate, confirmed: Boolean) { writes += update to confirmed }
+        assertNull(draft.update)
+        draft.submit(null, false, ::save)
+        draft.edit("KEY=old")
+        val old = checkNotNull(draft.update)
+        for (changed in listOf("", "  ", "# comment", "KEY", "KEY=new")) {
+            draft.edit(changed)
+            draft.submit(old, false, ::save)
+            assertTrue(writes.isEmpty())
+            assertFalse(draft.confirming)
+        }
+        val current = checkNotNull(draft.update)
+        assertEquals(mapOf("KEY" to "new"), current.values)
+        repeat(2) { draft.submit(current, false, ::save) }
+        assertEquals(listOf(current to false), writes)
+        assertNull(draft.update)
+        assertEquals("", draft.text)
+    }
+
+    @Test fun bulkConfirmationCannotSurviveCancelOrAnInterveningEdit() {
+        val draft = VaultBulkDraft(app)
+        val writes = mutableListOf<Pair<VaultBulkUpdate, Boolean>>()
+        fun save(update: VaultBulkUpdate, confirmed: Boolean) { writes += update to confirmed }
+        draft.edit("NEW=value")
+        val original = checkNotNull(draft.update)
+        draft.submit(original, true, ::save)
+        repeat(2) { draft.submit(original, false, ::save) }
+        assertTrue(draft.confirming)
+        draft.cancelDeletion()
+        draft.submit(original, true, ::save)
+        assertFalse(draft.confirming)
+        assertEquals("NEW=value", draft.text)
+        draft.submit(original, false, ::save)
+        draft.edit("")
+        assertFalse(draft.confirming)
+        draft.submit(original, true, ::save)
+        draft.edit("NEW=value")
+        val current = checkNotNull(draft.update)
+        draft.submit(current, false, ::save)
+        draft.submit(original, true, ::save)
+        assertTrue(writes.isEmpty())
+        assertTrue(draft.confirming)
+        repeat(2) { draft.submit(current, true, ::save) }
+        assertEquals(listOf(current to true), writes)
+        assertFalse(draft.confirming)
+        assertNull(draft.update)
+    }
+
     @Test fun bulkDeletionRequiresConfirmationOfTheCurrentAppAndKeySet() = runTest {
         var current = app.copy(entries = listOf(entry, CredentialEntry("b", "DROP"), CredentialEntry("c", "OLD")))
         val submitted = mutableListOf<Map<String, String>>()

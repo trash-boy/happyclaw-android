@@ -20,13 +20,14 @@ internal fun View.observeWindowFocus(onFocus: (Boolean) -> Unit): () -> Unit {
 
 /** Call inside the field's window, including inside a dialog's content slot. */
 @Composable
-internal fun sensitiveWindowFocused(onLoss: () -> Unit = {}): Boolean {
+internal fun rememberSensitiveWindowFocus(onLoss: () -> Unit = {}): State<Boolean> {
     val view = LocalView.current
     val reset by rememberUpdatedState(onLoss)
-    var focused by remember(view) { mutableStateOf(view.hasWindowFocus()) }
+    val focused = remember(view) { mutableStateOf(view.hasWindowFocus()) }
     DisposableEffect(view) {
         fun update(active: Boolean) {
-            focused = active
+            // Click handlers must see a loss immediately, before Compose redraws.
+            focused.value = active
             // Reset toggles even when focus returns before the next composition.
             if (!active) reset()
         }
