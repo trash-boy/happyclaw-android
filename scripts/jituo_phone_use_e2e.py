@@ -305,7 +305,15 @@ class Suite:
         require(self.disposable, 'TC07 requires --disposable-pending and one synthetic queue entry')
         self.step('one disposable pending item', None, lambda n: has(n, '有 1 条离线语音待转写') and
                   one(n, 'pending_dictation.retry').flag('enabled') and one(n, 'pending_dictation.clear').flag('enabled'))
-        self.tap('pending_dictation.clear', lambda n: not has(n, 'pending_dictation.retry') and
+        def clear_prompt(nodes):
+            return (has(nodes, '清除 1 条暂存语音？') and has(nodes, 'pending_dictation.clear.cancel') and
+                    has(nodes, 'pending_dictation.clear.confirm'))
+
+        self.tap('pending_dictation.clear', clear_prompt)
+        self.tap('pending_dictation.clear.cancel', lambda n: has(n, '有 1 条离线语音待转写') and
+                 has(n, 'pending_dictation.clear') and not has(n, 'pending_dictation.clear.confirm'))
+        self.tap('pending_dictation.clear', clear_prompt)
+        self.tap('pending_dictation.clear.confirm', lambda n: not has(n, 'pending_dictation.retry') and
                  not has(n, 'pending_dictation.clear') and has(n, 'composer.input'))
 
     def tc08(self):

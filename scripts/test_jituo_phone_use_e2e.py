@@ -352,16 +352,19 @@ class AcceptanceTest(unittest.TestCase):
             self.suite.restore_voice = Mock()
             self.suite.back = Mock()
             self.phone.tap.reset_mock()
+            pending = [node('', '有 1 条离线语音待转写'), node('pending_dictation.retry', enabled=True),
+                       node('pending_dictation.clear', enabled=True)]
+            prompt = [node('', '清除 1 条暂存语音？'), node('pending_dictation.clear.confirm'), node('pending_dictation.clear.cancel')]
             self.phone.tree.side_effect = [[node('dictation.confirm'), node('dictation.cancel'), node('', '最长 60 秒，超时 45 秒')],
-                                           chat(FULL), [node('', '有 1 条离线语音待转写'), node('pending_dictation.retry', enabled=True),
-                                                        node('pending_dictation.clear', enabled=True)], chat(FULL)]
+                                           chat(FULL), pending, prompt, pending, prompt, chat(FULL)]
             if consent:
                 self.suite.tc07()
             else:
                 with self.assertRaisesRegex(RuntimeError, 'synthetic'):
                     self.suite.tc07()
             self.suite.restore_voice.assert_called_once_with(False)
-            expected = ['composer.voice', 'dictation.cancel'] + (['pending_dictation.clear'] if consent else [])
+            clear = 'pending_dictation.clear'
+            expected = ['composer.voice', 'dictation.cancel'] + ([clear, clear + '.cancel', clear, clear + '.confirm'] if consent else [])
             self.assertEqual(expected, [call.args[0] for call in self.phone.tap.call_args_list])
 
     def test_tc08_exact_version_and_update_channel(self):

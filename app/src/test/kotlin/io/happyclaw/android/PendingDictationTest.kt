@@ -42,12 +42,19 @@ class PendingDictationTest {
         writeBytes(Pcm16WavCodec.encodeWav(ByteArray(3200) { value.toByte() }))
     }
 
-    private fun TestScope.record(file: File): CarDictationSessionController {
+    private val firstKey = SessionAddress.runtimeJid("web:main", "s1")
+    private suspend fun PendingDictationQueue.enqueue(file: File) = enqueue(file, firstKey)
+
+    private fun TestScope.record(file: File, waitForTimeout: Boolean = false): CarDictationSessionController {
         val controller = CarDictationSessionController(store, CarDictationTest.FakeCarAudioRecorder(file),
             backgroundScope, { app.state.value.composerKey() }, { "zh" }, {}, { notices += it }, {},
             ioDispatcher = StandardTestDispatcher(testScheduler))
         val needsDisclosure = !store.dictationUploadConfirmed
         controller.requestRecording(target, store.generation)
+        if (waitForTimeout) {
+            advanceTimeBy(5_000)
+            assertEquals(CarDictationPhase.Checking, controller.uiState.value.phase)
+        }
         runCurrent()
         if (needsDisclosure) {
             assertEquals(CarDictationPhase.Disclosure, controller.uiState.value.phase)
@@ -190,6 +197,94 @@ class PendingDictationTest {
         assertEquals(0, restored.count.value)
         assertTrue(directory.listFiles()!!.isEmpty())
         assertTrue(other.isFile)
+    }
+
+    @Test fun preflightTimeoutAndIoFailureSaveWithoutUploadingEvenWhileNetworkStillLooksOnline() = runTest {
+        open()
+        assertFalse(store.isOffline)
+        api.status = { awaitCancellation() }
+        val controller = record(wav(1), waitForTimeout = true)
+        assertEquals(CarDictationPhase.Idle, controller.uiState.value.phase)
+        assertEquals(TranscriptionCapability.TemporarilyUnavailable, store.transcriptionCapability)
+        api.status = { throw IOException("tunnel") }
+        record(separateVolumeWav())
+        assertEquals(2, api.statusCalls)
+        assertEquals(List(2) { R.string.car_voice_saved }, notices)
+        assertEquals(2, queue.count.value)
+        assertNull(api.lastAudioBytes)
+        assertEquals("", app.state.value.activeChat().draft)
+        assertNull(retry())
+        assertEquals("默认转写 默认转写", app.state.value.activeChat().draft)
+        assertEquals(0, queue.count.value)
+    }
+
+    @Test fun permissionRoundTripPreservesLocalDisclosureEvenWhenNetworkRecovers() = runTest {
+        open()
+        api.status = { throw SocketTimeoutException() }
+        val recorder = CarDictationTest.FakeCarAudioRecorder(wav(1))
+        val controller = CarDictationSessionController(store, recorder, backgroundScope, { target }, { "zh" },
+            { fail() }, { notices += it }, { fail(it) }, ioDispatcher = StandardTestDispatcher(testScheduler))
+        var localOnly = false
+        controller.requestRecording(target, store.generation) { localOnly = it }
+        runCurrent()
+        assertTrue(controller.uiState.value.saveLocally)
+        assertEquals(CarDictationPhase.Disclosure, controller.uiState.value.phase)
+        controller.confirmUpload()
+        assertTrue(localOnly)
+        assertEquals(0, recorder.startCalls)
+        api.status = { AudioTranscribeStatus(true) }
+        controller.requestRecording(target, store.generation, localOnly = localOnly)
+        runCurrent()
+        controller.onDialogFocusChanged(true)
+        advanceTimeBy(2_001)
+        assertTrue(controller.uiState.value.saveLocally)
+        controller.stopAndTranscribe()
+        runCurrent()
+        assertEquals(CarDictationUiState(), controller.uiState.value)
+        assertNull(api.lastAudioBytes)
+        assertEquals(1, queue.count.value)
+        assertEquals(listOf(R.string.car_voice_saved), notices)
+    }
+
+    @Test fun explicitUnsupportedPreflightBlocksLocalRecordingAndDelayedSaves() = runTest {
+        open()
+        api.status = { throw HappyClawApiError.UnsupportedEndpoint(ServerCapability.audioTranscribe) }
+        val file = wav(1)
+        val recorder = CarDictationTest.FakeCarAudioRecorder(file)
+        val controller = CarDictationSessionController(store, recorder, backgroundScope, { target }, { "zh" },
+            {}, { notices += it }, { fail(it) }, ioDispatcher = StandardTestDispatcher(testScheduler))
+        controller.requestRecording(target, store.generation) { fail() }
+        runCurrent()
+        assertTrue(store.isAudioTranscribeUnsupported)
+        assertEquals(CarDictationPhase.Idle, controller.uiState.value.phase)
+        assertEquals(0, recorder.startCalls)
+        assertEquals(listOf(R.string.car_voice_server_unsupported), notices)
+        assertFalse(store.savePendingDictation(file, target, store.generation))
+        assertEquals(0, queue.count.value)
+    }
+
+    @Test fun clearRequiresConfirmationForExactlyTheDisplayedBatchAndRejectsReentry() = runTest {
+        open()
+        assertNull(queue.requestClear())
+        repeat(5) { queue.enqueue(wav(it)) }
+        val cancelled = requireNotNull(queue.requestClear())
+        assertEquals(5, cancelled.count)
+        assertEquals(5, directory.listFiles()!!.size)
+        queue.enqueue(wav(5))
+        assertFalse(cancelled.confirm())
+        val pending = requireNotNull(queue.requestClear())
+        api.beforeTranscribe = { awaitCancellation() }
+        val job = launch { retry() }
+        runCurrent()
+        assertNull(queue.requestClear())
+        assertFalse(pending.confirm())
+        job.cancelAndJoin()
+        assertEquals(5, queue.count.value)
+        val confirmed = requireNotNull(queue.requestClear())
+        assertTrue(confirmed.confirm())
+        assertFalse(confirmed.confirm())
+        assertEquals(0, queue.count.value)
+        assertTrue(directory.listFiles()!!.isEmpty())
     }
 
     @Test fun onlineUploadWithQueueRetainsWavOnlyUntilSuccessOrCancellation() = runTest {
@@ -348,7 +443,8 @@ class PendingDictationTest {
 
     @Test fun failedAndEmptyRetriesPreserveUnfinishedFilesWithoutDuplicatingSuccessfulText() = runTest {
         open()
-        repeat(3) { queue.enqueue(wav(it)) }
+        // Successful, blank, interrupted, and not yet attempted. Only the last two survive.
+        repeat(4) { queue.enqueue(wav(it)) }
         var calls = 0
         api.beforeTranscribe = {
             when (++calls) {
@@ -357,13 +453,102 @@ class PendingDictationTest {
                 3 -> throw SocketTimeoutException()
             }
         }
-        assertEquals(R.string.car_voice_retry_failed, retry())
+        var blanks = 0
+        assertEquals(R.string.car_voice_retry_failed, queue.retry(store, target, store.generation, "zh",
+            onBlankDiscarded = { blanks++ }))
+        assertEquals(1, blanks)
+        assertEquals(listOf(2, 3), directory.listFiles()!!.map { it.readBytes().last().toInt() }.sorted())
         assertEquals(2, queue.count.value)
         assertEquals("第一条", app.state.value.activeChat().draft)
         api.transcribeResponse = AudioTranscribeResponse("补录")
         assertNull(retry())
         assertEquals("第一条 补录 补录", app.state.value.activeChat().draft)
         assertEquals(0, queue.count.value)
+    }
+
+    @Test fun restoredMixedBatchDropsBlankAndAppendsEachResultToItsOwnDraftWithoutSwitching() = runTest {
+        open()
+        api.status = { throw IOException("offline") }
+        record(wav(1))
+        record(wav(2))
+        app.selectSession("web:main", "s2")
+        api.status = { AudioTranscribeStatus(true) }
+        api.transcribeError = SocketTimeoutException()
+        record(wav(3))
+        assertEquals(3, queue.count.value)
+        app.restoreSavedSession().join()
+        app.selectSession("web:main", "s1")
+        store.draft("原文")
+        app.selectSession("web:main", "s2")
+        store.draft("当前")
+        api.transcribeError = null
+        api.beforeTranscribe = {
+            val number = api.lastAudioBytes!!.last().toInt()
+            api.transcribeResponse = AudioTranscribeResponse(if (number == 1) " \t\n" else " 第$number 条 ")
+        }
+        var discarded = 0
+        assertNull(queue.retry(store, target, store.generation, "zh", onBlankDiscarded = { discarded++ },
+            confirmCurrent = { error("Both sessions still exist") }))
+        assertEquals(1, discarded)
+        assertEquals("原文 第2 条", store.currentDraft(firstKey))
+        assertEquals("s2", app.state.value.data.selectedSessionId)
+        assertEquals("当前 第3 条", app.state.value.activeChat().draft)
+        assertTrue(directory.listFiles()!!.isEmpty())
+        assertEquals(0, queue.count.value)
+        assertEquals(0, api.sendCalls)
+    }
+
+    @Test fun removedDuringUploadRequiresExplicitRedirectAndCancellationKeepsAudio() = runTest {
+        open()
+        queue.enqueue(wav(1))
+        app.selectSession("web:main", "s2")
+        api.beforeTranscribe = {
+            store.handle(HappyClawSocketEvent.SessionUpdated("web:main", "s1", "one", "idle", "conversation", true))
+        }
+        val prompt = CompletableDeferred<String>()
+        val job = launch {
+            queue.retry(store, target, store.generation, "zh") { words -> prompt.complete(words); awaitCancellation() }
+        }
+        runCurrent()
+        assertTrue(prompt.isCompleted)
+        assertEquals("默认转写", prompt.await())
+        assertTrue(queue.retrying.value)
+        job.cancelAndJoin()
+        assertFalse(queue.retrying.value)
+        api.beforeTranscribe = {}
+        assertNull(queue.retry(store, target, store.generation, "zh") { false })
+        assertEquals(1, queue.count.value)
+        assertNull(store.currentDraft(firstKey))
+        assertEquals("", app.state.value.activeChat().draft)
+        assertNull(queue.retry(store, target, store.generation, "zh") { true })
+        assertEquals("默认转写", app.state.value.activeChat().draft)
+        assertEquals(0, queue.count.value)
+        assertNull(store.currentDraft(firstKey))
+    }
+
+    @Test fun otherWorkspaceAndLegacyAudioNeverBorrowCurrentSessionIdOrStaleConsent() = runTest {
+        open()
+        queue.enqueue(wav(1), SessionAddress.runtimeJid("web:other", "s1"))
+        queue.enqueue(wav(2))
+        val latest = directory.listFiles()!!.single { it.readBytes().last().toInt() == 2 }
+        val legacy = latest.nameWithoutExtension.split('_', limit = 4).take(3).joinToString("_") + ".wav"
+        assertTrue(latest.renameTo(directory.resolve(legacy)))
+        queue.restore(saved)
+        var prompts = 0
+        assertNull(queue.retry(store, target, store.generation, "zh") { prompts++; false })
+        assertEquals(2, prompts)
+        assertEquals(2, queue.count.value)
+        assertEquals("", app.state.value.activeChat().draft)
+        assertEquals(R.string.car_voice_changed, queue.retry(store, target, store.generation, "zh") {
+            app.selectSession("web:main", "s2")
+            true
+        })
+        assertEquals("", app.state.value.activeChat().draft)
+        assertEquals(2, queue.count.value)
+        assertNull(queue.retry(store, target, store.generation, "zh") { queue.clear(); true })
+        assertEquals("", app.state.value.activeChat().draft)
+        assertEquals(0, queue.count.value)
+        assertFalse(queue.retrying.value)
     }
 
     @Test fun simultaneousRetryCancellationClearAndSessionChangeCannotWriteStaleText() = runTest {
