@@ -47,6 +47,8 @@ class AppViewModel(private val store: AppStore) : ViewModel() {
     fun vaultStore() = store.vaultStore()
     val platforms = store.platforms
     val workflows = store.workflows
+    internal val handoff = store.handoff
+    internal fun continueHandoff(item: CarSessionHandoff) = store.continueHandoff(item)
     val state = store.state
     val appearance = store.appearance
     fun signIn(server: String, username: String, password: String) { store.signIn(server, username, password) }
@@ -73,6 +75,16 @@ class MainActivity : ComponentActivity() {
     override fun onStart() {
         super.onStart()
         store.onForeground()
+    }
+
+    override fun onPause() {
+        store.handoff?.pause(android.os.SystemClock.elapsedRealtime())
+        super.onPause()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        if (BuildConfig.JITUO) store.resumeHandoff(android.os.SystemClock.elapsedRealtime())
     }
 
     override fun onStop() {

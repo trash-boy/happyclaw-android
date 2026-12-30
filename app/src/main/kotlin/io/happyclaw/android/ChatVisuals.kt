@@ -293,6 +293,7 @@ internal fun FloatingComposer(chat: ChatSessionState, store: WorkflowStore, targ
                 })
                 .padding(horizontal = if (stackedCarActions) 8.dp else 0.dp, vertical = 8.dp)
                 .focusRequester(inputFocus)
+                .handoffEditor("chat_composer_input")
                 .onPreviewKeyEvent { event ->
                     if (event.type == KeyEventType.KeyDown && (event.key == Key.Enter || event.key == Key.NumPadEnter)) {
                         val actionKind = resolveHardwareReturnAction(

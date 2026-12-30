@@ -359,6 +359,10 @@ class WorkflowStore(
             ?: (beforeBootstrap && current.data.workspaces.isEmpty())
     }
 
+    internal fun requestLatestAfterCurrentLoad(key: String) {
+        sessionLoads[key]?.pendingLatest = true
+    }
+
     private fun refreshHistory(key: String, afterRun: Boolean = false) {
         val beforeBootstrap = state().data.sessionsByWorkspace.isEmpty()
         val api = service() ?: return

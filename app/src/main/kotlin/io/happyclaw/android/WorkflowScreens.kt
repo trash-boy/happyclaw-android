@@ -215,7 +215,8 @@ internal fun ColumnScope.ChatConversation(
     val imeOpen = WindowInsets.isImeVisible
     val compactIme = useCompactIme(imeOpen, compactHeight)
     var conversationFilter by rememberSaveable(key) { mutableStateOf(ConversationFilter.All) }
-    val speech = rememberReplySpeech(store, key)
+    val handoff = LocalCarHandoff.current
+    val speech = handoff?.speech ?: rememberReplySpeech(store, key)
     val generation = store.generation
     val showCommands = LocalCarMode.current && key != null && chat.canUseQuickCommands()
     val automationStream = (chat.streaming || chat.partial.isNotEmpty()) && chat.runId != null &&
@@ -315,6 +316,13 @@ internal fun ColumnScope.ChatConversation(
     var follow by remember(key) { mutableStateOf(ChatScrollPolicy.resolveFollow(ChatScrollPolicy.FollowLatch(), ChatScrollPolicy.Event.Reset)) }
     var olderAnchor by remember(key) { mutableStateOf<Pair<String, Int>?>(null) }
     var initialScroll by remember(key) { mutableStateOf(true) }
+    if (handoff != null && key != null) {
+        ObserveHandoffTimeline(handoff, key, listState, timelineRows, chat.messages) {
+            conversationFilter = ConversationFilter.All
+            follow = ChatScrollPolicy.resolveFollow(follow, ChatScrollPolicy.Event.Reset)
+            initialScroll = true
+        }
+    }
     val dragged by listState.interactionSource.collectIsDraggedAsState()
     // Dismiss the soft keyboard when dragging the message list (crucial on landscape car displays).
     LaunchedEffect(dragged) {
@@ -626,7 +634,7 @@ private fun ApprovalQuestions(questions: List<StepQuestion>, answer: (String) ->
         OutlinedTextField(custom[index].orEmpty(), {
             custom = custom + (index to it)
             if (!question.multiSelect && it.isNotBlank()) picks = picks + (index to emptySet())
-        }, Modifier.fillMaxWidth(), label = { Text(stringResource(R.string.custom_answer)) })
+        }, Modifier.fillMaxWidth().handoffEditor("approval_answer_$index"), label = { Text(stringResource(R.string.custom_answer)) })
     }
     Button(onClick = { answer(formatApprovalAnswers(questions, picks, custom)) }, enabled = questions.indices.all { picks[it].orEmpty().isNotEmpty() || custom[it].orEmpty().isNotBlank() }) { Text(stringResource(R.string.submit_answer)) }
 }
@@ -647,7 +655,7 @@ private fun FollowUpRow(item: QueuedFollowUp, store: WorkflowStore, busy: Boolea
             }
         }
     }
-    if (edit) AppAlertDialog(onDismissRequest = { edit = false }, title = { Text(stringResource(R.string.edit)) }, text = { OutlinedTextField(text, { text = it }) }, confirmButton = { TextButton(onClick = { store.followUp(item.id, FollowUpQueueAction.edit, text); edit = false }, enabled = text.isNotBlank()) { Text(stringResource(R.string.save)) } })
+    if (edit) AppAlertDialog(onDismissRequest = { edit = false }, title = { Text(stringResource(R.string.edit)) }, text = { OutlinedTextField(text, { text = it }, Modifier.handoffEditor("follow_up_input")) }, confirmButton = { TextButton(onClick = { store.followUp(item.id, FollowUpQueueAction.edit, text); edit = false }, enabled = text.isNotBlank()) { Text(stringResource(R.string.save)) } })
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -1015,7 +1023,7 @@ private fun SessionNameDialog(editor: SessionNameEditor) {
         onDismissRequest = editor.dismiss,
         title = { Text(stringResource(if (editor.renaming) R.string.rename_session else R.string.new_session)) },
         text = {
-            OutlinedTextField(editor.name, editor.change, singleLine = editor.renaming,
+            OutlinedTextField(editor.name, editor.change, Modifier.handoffEditor("session_name_input"), singleLine = editor.renaming,
                 label = { Text(stringResource(R.string.name)) })
         },
         confirmButton = {
@@ -1522,12 +1530,12 @@ private fun AutomationEditor(item: AutomationItem?, state: AppState, store: Work
     InsetDialog(onDismissRequest = { if (!busy) dismiss() }) {
         Surface(shape = MaterialTheme.shapes.large) { Column(Modifier.padding(16.dp).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Text(stringResource(if (item == null) R.string.create_automation else R.string.edit), style = MaterialTheme.typography.titleLarge)
-            OutlinedTextField(name, { name = it }, label = { Text(stringResource(R.string.name)) })
-            OutlinedTextField(prompt, { prompt = it }, label = { Text(stringResource(R.string.prompt)) }, maxLines = 4)
+            OutlinedTextField(name, { name = it }, Modifier.handoffEditor("automation_name_input"), label = { Text(stringResource(R.string.name)) })
+            OutlinedTextField(prompt, { prompt = it }, Modifier.handoffEditor("automation_prompt_input"), label = { Text(stringResource(R.string.prompt)) }, maxLines = 4)
             if (item == null) state.data.workspaces.forEach { workspace -> FilterChip(ws == workspace.jid, { ws = workspace.jid }, label = { Text(workspace.name) }) }
             Row { listOf("cron", "interval", "once").forEach { option -> FilterChip(kind == option, { kind = option; value = "" }, label = { Text(stringResource(when (option) { "cron" -> R.string.schedule_cron; "interval" -> R.string.schedule_interval_default; else -> R.string.schedule_once })) }) } }
-            OutlinedTextField(value, { value = it }, label = { Text(stringResource(when (kind) { "interval" -> R.string.interval_minutes; "once" -> R.string.run_at; else -> R.string.cron_expression })) })
-            if (kind == "cron") OutlinedTextField(timezone, { timezone = it }, label = { Text(stringResource(R.string.timezone)) })
+            OutlinedTextField(value, { value = it }, Modifier.handoffEditor("automation_schedule_input"), label = { Text(stringResource(when (kind) { "interval" -> R.string.interval_minutes; "once" -> R.string.run_at; else -> R.string.cron_expression })) })
+            if (kind == "cron") OutlinedTextField(timezone, { timezone = it }, Modifier.handoffEditor("automation_timezone_input"), label = { Text(stringResource(R.string.timezone)) })
             Row { Checkbox(silent, { silent = it }); Text(stringResource(R.string.silent_mode)) }
             state.workflow.error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
             Row {

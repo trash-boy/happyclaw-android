@@ -453,6 +453,13 @@
     <string name="show_password">显示密码</string>
     <string name="hide_password">隐藏密码</string>
     <string name="chat_empty">从一个想法开始，交给 HappyClaw。</string>
+    <string name="handoff_title">继续刚才的会话</string>
+    <string name="handoff_continue">立即续聊</string>
+    <string name="handoff_read">朗读最新回复</string>
+    <string name="handoff_ignore">忽略</string>
+    <string name="handoff_loading">正在获取回复…</string>
+    <string name="handoff_no_reply">暂无可朗读的 AI 回复</string>
+    <string name="handoff_failed">无法获取最新回复，请重试</string>
     <string name="reply_read">朗读</string>
     <string name="reply_stop_reading">停止朗读</string>
     <string name="reply_speech_unavailable">暂时无法朗读，请检查系统语音合成引擎和语音包。</string>

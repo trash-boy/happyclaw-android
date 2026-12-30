@@ -58,6 +58,8 @@ class AppStore(
     streamClock: () -> Long = System::currentTimeMillis,
     text: (Int) -> String = { "" },
     private val loginMethods: LoginMethodRepository = MemoryLoginMethodRepository(),
+    jituo: Boolean = BuildConfig.JITUO,
+    handoffClock: java.time.Clock = java.time.Clock.systemUTC(),
 ) : Closeable {
     private val mutableState = MutableStateFlow(AppState(restoring = autoRestore))
     val state = mutableState.asStateFlow()
@@ -78,6 +80,10 @@ class AppStore(
     private var networkRevision = 0L
     private var wasSuspended = false
     private val refreshJobs = mutableMapOf<AppTab, Job>()
+
+    internal val handoff = if (jituo) CarHandoffStore(handoffClock, { state.value }, { service }) {
+        expire(R.string.login_expired)
+    } else null
 
     private var vault: VaultStore? = null
     fun vaultStore(): VaultStore = vault ?: VaultStore(checkNotNull(if (state.value.isDemo) object : VaultService {} else service), sessionScope, state.value.isDemo,
@@ -134,6 +140,7 @@ class AppStore(
         refreshJobs.clear()
         retryJob = null
         wasSuspended = false
+        handoff?.reset()
         platforms.reset()
         workflows.reset()
         val old = service
@@ -244,6 +251,7 @@ class AppStore(
                 if (user.username != saved.username) {
                     persistence.withLock { snapshots.clear(saved) }
                     workflows.reset()
+                    handoff?.reset()
                     platforms.reset()
                     mutableState.update { it.copy(data = StateSnapshot(), workflow = WorkflowState(), platform = PlatformState()) }
                 }
@@ -403,15 +411,41 @@ class AppStore(
     }
 
     fun selectTab(tab: AppTab) {
+        if (state.value.selectedTab != tab) handoff?.invalidatePlayback()
         mutableState.update { it.copy(selectedTab = tab) }
         refresh(tab)
     }
 
     fun selectSession(workspace: String, session: String) {
-        if (state.value.data.sessionsByWorkspace[workspace]?.none { it.id == session } != false) return
+        val current = state.value
+        if (current.data.sessionsByWorkspace[workspace]?.none { it.id == session } != false) return
+        if (current.selectedTab != AppTab.chat || current.data.selectedWorkspaceJid != workspace ||
+            current.data.selectedSessionId != session) handoff?.invalidatePlayback()
         mutableState.update { it.copy(selectedTab = AppTab.chat, data = it.data.copy(selectedWorkspaceJid = workspace, selectedSessionId = session)) }
         persistSnapshot()
         workflows.loadSession()
+    }
+
+    internal fun continueHandoff(item: CarSessionHandoff): Boolean {
+        if (handoff?.consume(item) != true) return false
+        val target = item.revision
+        workflows.requestLatestAfterCurrentLoad(target.key)
+        selectSession(target.workspace, target.session)
+        return true
+    }
+
+    internal fun resumeHandoff(elapsedMs: Long) {
+        if (handoff?.resume(elapsedMs) != true) return
+        if (state.value.isDemo) handoff.synced()
+        else if (state.value.currentUser != null) {
+            // A request sent before suspension may not include the phone's latest messages.
+            val cycle = handoff.cycle
+            val earlier = refreshJobs[AppTab.workspaces]
+            sessionScope.launch(start = CoroutineStart.UNDISPATCHED) {
+                earlier?.join()
+                if (cycle == handoff.cycle) refresh(AppTab.workspaces)
+            }
+        }
     }
 
     fun reconnect() {
@@ -443,6 +477,7 @@ class AppStore(
             return job
         }
         val requestIdentity = identity
+        val handoffCycle = handoff?.cycle
         fun cleanup(job: Job?) {
             if (refreshJobs[key] != job) return
             if (identity == requestIdentity) mutableState.update { it.copy(loadingTabs = it.loadingTabs - key, refreshingTabs = it.refreshingTabs - key) }
@@ -498,7 +533,11 @@ class AppStore(
                     else -> Unit
                 }
                 persistSnapshot()
-                if (key == AppTab.workspaces) workflows.loadSession()
+                if (key == AppTab.workspaces) {
+                    workflows.loadSession()
+                    if (handoff != null && handoff.cycle == handoffCycle && !state.value.refreshFailed &&
+                        state.value.currentUser != null) handoff.synced()
+                }
             } catch (e: CancellationException) { throw e }
             catch (e: HappyClawApiError.UnsupportedEndpoint) {
                 ensureActive()
@@ -532,10 +571,13 @@ class AppStore(
         val fixtures = HappyClawFixtures
         mutableState.value = AppState(identity = identity, connection = ConnectionState.connected, isDemo = true,
             currentUser = fixtures.demoUser,
-            data = StateSnapshot(fixtures.workspaces, fixtures.workspaces.associate { it.jid to fixtures.sessions }, fixtures.agentProfiles,
+            data = StateSnapshot(fixtures.workspaces, fixtures.workspaces.associate {
+                it.jid to (handoff?.demoSessions(it.jid, fixtures.sessions) ?: fixtures.sessions)
+            }, fixtures.agentProfiles,
                 fixtures.automations, fixtures.workspaces.firstOrNull()?.jid, fixtures.sessions.firstOrNull()?.id),
             demoMessages = fixtures.initialMessages)
         workflows.seedDemo()
+        handoff?.synced()
         platforms.overview()
     }
 

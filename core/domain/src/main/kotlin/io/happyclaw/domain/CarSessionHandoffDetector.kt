@@ -48,7 +48,8 @@ class CarSessionHandoffDetector(private val clock: Clock = Clock.systemUTC()) {
             sessions[workspace.jid].orEmpty().asSequence().mapNotNull { session ->
                 val revision = revision(workspace.jid, session) ?: return@mapNotNull null
                 val at = messageTime(session) ?: return@mapNotNull null
-                if (revision in handled || at < oldest || at > now || at <= (displayedThrough[revision.key] ?: Instant.MIN)) return@mapNotNull null
+                if (revision in handled || at < oldest || at > now ||
+                    wasDisplayed(session, displayedThrough[revision.key])) return@mapNotNull null
                 Entry(revision, at, workspace, session)
             }
         }.sortedByDescending { it.at }.firstNotNullOfOrNull { entry ->
@@ -63,11 +64,22 @@ class CarSessionHandoffDetector(private val clock: Clock = Clock.systemUTC()) {
     }
 
     companion object {
+        private val compactOffset = Regex("""([+-]\d{2})(\d{2})$""")
+
         fun parse(value: String?): Instant? = try {
-            value?.trim()?.let { OffsetDateTime.parse(it).toInstant() }
+            value?.trim()?.let { OffsetDateTime.parse(it.replace(compactOffset, "$1:$2")).toInstant() }
         } catch (_: DateTimeParseException) { null }
 
         fun messageTime(session: SessionInfo) = parse(session.latestMessage?.timestamp) ?: parse(session.lastActiveAt)
+
+        // A later wall clock on the previously displayed row does not prove that a
+        // newly ingested message was seen. Only legacy previews lack a message timestamp.
+        fun wasDisplayed(session: SessionInfo, displayedAt: Instant?): Boolean {
+            if (displayedAt == null) return false
+            val timestamp = parse(session.latestMessage?.timestamp)
+            return if (timestamp != null) timestamp == displayedAt
+            else parse(session.lastActiveAt)?.let { it <= displayedAt } == true
+        }
 
         fun revision(workspace: String, session: SessionInfo): HandoffRevision? {
             if (workspace.isBlank() || session.id.isBlank() || session.status?.lowercase() in
@@ -76,11 +88,25 @@ class CarSessionHandoffDetector(private val clock: Clock = Clock.systemUTC()) {
             return HandoffRevision(workspace, session.id, activity)
         }
 
-        fun latestReply(messages: List<ChatMessage>): ChatMessage? = messages.asReversed().asSequence()
-            .filter { !it.isHiddenFollowUpInTimeline && it.messageKind() == MessageKind.Assistant }
-            .maxByOrNull { parse(it.displayTimestamp) ?: Instant.MIN }
+        private fun ChatMessage.isReply() = !isHiddenFollowUpInTimeline && sourceKind != "user_command" &&
+            messageKind() == MessageKind.Assistant
 
-        fun speechText(reply: ChatMessage): String? = if (reply.messageKind() == MessageKind.Assistant)
+        fun latestReply(messages: List<ChatMessage>) = latest(messages.filter { it.isReply() })
+
+        fun latestTimelineMessage(messages: List<ChatMessage>) = latest(messages.filterNot { it.isHiddenFollowUpInTimeline })
+
+        private fun latest(messages: List<ChatMessage>): ChatMessage? {
+            // Ingestion order survives clock skew. Legacy pages use display time, with the
+            // last row in the client's chronological list winning equal timestamps.
+            val rows = messages.asReversed()
+            return if (rows.all { it.ingestSequence != null }) {
+                rows.maxByOrNull { it.ingestSequence!! }
+            } else {
+                rows.maxByOrNull { parse(it.displayTimestamp) ?: Instant.MIN }
+            }
+        }
+
+        fun speechText(reply: ChatMessage): String? = if (reply.isReply())
             CarCommuteBriefingBuilder.clean(reply.content, Int.MAX_VALUE).ifBlank { null } else null
     }
 }

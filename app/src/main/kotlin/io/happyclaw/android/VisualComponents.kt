@@ -175,7 +175,7 @@ internal fun ShimmerBadge() {
 
 @Composable
 internal fun SearchField(value: String, onChange: (String) -> Unit, label: String) {
-    OutlinedTextField(value, onChange, Modifier.fillMaxWidth(), placeholder = { Text(label) },
+    OutlinedTextField(value, onChange, Modifier.fillMaxWidth().handoffEditor("search_input"), placeholder = { Text(label) },
         leadingIcon = { Icon(Icons.Rounded.Search, null) }, singleLine = true, shape = RoundedCornerShape(12.dp))
 }
 

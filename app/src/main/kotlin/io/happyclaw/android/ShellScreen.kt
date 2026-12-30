@@ -103,7 +103,7 @@ internal fun MainShell(model: AppViewModel, state: AppState, appearance: Appeara
                         navigation(startDestination = "${item.name}/home", route = item.name) {
                             composable("${item.name}/home") {
                                 CompositionLocalProvider(LocalShellWidth provides shellWidth) {
-                                    TabContent(item, state, model, imeOpen, { route -> nav.navigate(when (route) { "appearance", "settings" -> route; else -> "platform/detail/$route" }) }) { ws, sid ->
+                                    TabContent(item, state, model, imeOpen, { navigate(AppTab.chat) }, { route -> nav.navigate(when (route) { "appearance", "settings" -> route; else -> "platform/detail/$route" }) }) { ws, sid ->
                                         model.selectSession(ws, sid); navigate(AppTab.chat)
                                     }
                                 }
@@ -134,7 +134,7 @@ internal fun MainShell(model: AppViewModel, state: AppState, appearance: Appeara
 
 @Composable
 @OptIn(ExperimentalMaterial3Api::class)
-private fun TabContent(tab: AppTab, state: AppState, model: AppViewModel, imeOpen: Boolean, open: (String) -> Unit, selectSession: (String, String) -> Unit) {
+private fun TabContent(tab: AppTab, state: AppState, model: AppViewModel, imeOpen: Boolean, openChat: () -> Unit, open: (String) -> Unit, selectSession: (String, String) -> Unit) {
     // Grace period (inspired by Alma's ReconnectingNote) avoids transient startup/tunnel flicker;
     // explicit refresh failures show immediately.
     var recoveryVisible by remember { mutableStateOf(state.refreshFailed && state.showConnectionRecovery) }
@@ -149,7 +149,18 @@ private fun TabContent(tab: AppTab, state: AppState, model: AppViewModel, imeOpe
         }
     }
     val carMode = LocalCarMode.current
+    // Only home destinations host the card. Vault and all other detail pages are excluded.
+    val handoff = model.handoff?.let { store ->
+        val speech = rememberReplySpeech(model.workflows, state.composerKey())
+        remember(store, speech) { CarHandoffUi(store, speech) }
+    }
     Column(Modifier.fillMaxSize()) {
+        if (handoff != null) CarHandoffHost(handoff, state, imeOpen) { item ->
+            if (model.continueHandoff(item)) {
+                if (tab != AppTab.chat) openChat()
+                else if (state.activeKey() == item.revision.key) handoff.jumpToLatest = true
+            }
+        }
         if (carMode && tab == AppTab.chat && !imeOpen) {
             Row(
                 Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp),
@@ -175,8 +186,10 @@ private fun TabContent(tab: AppTab, state: AppState, model: AppViewModel, imeOpe
             onRefresh = model::refresh,
             modifier = Modifier.weight(1f).fillMaxWidth(),
         ) {
-            if (tab == AppTab.platform) PlatformHub(state, model.platforms, open)
-            else WorkflowContent(tab, state, model, selectSession)
+            CompositionLocalProvider(LocalCarHandoff provides handoff) {
+                if (tab == AppTab.platform) PlatformHub(state, model.platforms, open)
+                else WorkflowContent(tab, state, model, selectSession)
+            }
         }
         AnimatedVisibility(visible = recoveryVisible && state.showConnectionRecovery) {
             Box(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp), contentAlignment = Alignment.Center) {

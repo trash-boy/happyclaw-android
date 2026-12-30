@@ -457,6 +457,12 @@ internal fun rememberCarDictation(store: WorkflowStore, target: String?, keyboar
         }
     }
 
+    val handoff = LocalCarHandoff.current
+    val busy = uiState.phase != CarDictationPhase.Idle || pendingGeneration != null || pendingPermissionGeneration != null
+    if (handoff != null && busy) DisposableEffect(handoff) {
+        handoff.recording = true
+        onDispose { handoff.recording = false }
+    }
     CarDictationDialog(uiState, controller)
 
     return {
