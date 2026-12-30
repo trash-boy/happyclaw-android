@@ -469,12 +469,15 @@ internal class CarDictationSessionController(
         current = null
         timerJob?.cancel()
         timerJob = null
-        capture?.speech?.cancel()
-        capture?.session?.cancelAndDelete()
-        capture?.discardAudio()
         transcribeJob?.cancel()
         transcribeJob = null
-        _uiState.value = CarDictationUiState(CarDictationPhase.Idle, 0, maxDurationSeconds)
+        try {
+            runCatching { capture?.speech?.cancel() }
+            runCatching { capture?.session?.cancelAndDelete() }
+            runCatching { capture?.discardAudio() }
+        } finally {
+            _uiState.value = CarDictationUiState(CarDictationPhase.Idle, 0, maxDurationSeconds)
+        }
     }
 }
 
