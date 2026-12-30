@@ -43,8 +43,48 @@ class CarNavigationExtractorTest {
     @Test fun multipleLinksOnOneLineAndExactBoundsAreAccepted() {
         val places = CarNavigationExtractor.extract("导航：GEO:-90,180，备选 <geo:90,-180> geo:1,2")
         assertEquals(listOf("-90,180", "90,-180"), places.map { it.query })
-        assertEquals("geo:0,0?q=-90%2C180", places.first().geoUri)
-        assertEquals("0,0", CarNavigationExtractor.extract("坐标：(-0.00, 0)").single().query)
+        assertEquals("geo:-90,180?q=-90,180", places.first().geoUri)
+        assertEquals("geo:90,-180?q=90,-180", places.last().geoUri)
+        val zero = CarNavigationExtractor.extract("坐标：(-0.00, 0)").single()
+        assertEquals("0,0", zero.query)
+        assertEquals("geo:0,0?q=0,0", zero.geoUri)
+    }
+
+    @Test fun coordinateUrisKeepBothPairsLiteralAndOnlyAppendAnExplicitLabel() {
+        val station = CarNavigationExtractor.extract("导航：[东站](geo:+30.200， 120.10)").single()
+        assertEquals("geo:30.2,120.1?q=30.2,120.1(%E4%B8%9C%E7%AB%99)", station.geoUri)
+        val bare = CarNavigationExtractor.extract("Location: （-33.860, +151.20）").single()
+        assertEquals("geo:-33.86,151.2?q=-33.86,151.2", bare.geoUri)
+        assertEquals(bare.geoUri, CarDestination("  ", bare.query).geoUri)
+    }
+
+    @Test fun additionalFieldsAcceptExplicitAddressesAndKeepTextCommasEncoded() {
+        for (prefix in listOf("目的地", "位置", "导航", "充电站地址", "Address", "Location", "ADDRESS", "location")) {
+            val place = CarNavigationExtractor.extract("- **$prefix**:  Station, West。").single()
+            assertEquals(prefix, CarDestination("Station, West", "Station, West"), place)
+            assertEquals(prefix, "geo:0,0?q=Station%2C%20West", place.geoUri)
+        }
+    }
+
+    @Test fun additionalFieldsStillRequireSafeNonPlaceholderValuesAndLineStart() {
+        for (prefix in listOf("目的地", "位置", "导航", "充电站地址", "Address", "Location")) {
+            for (value in listOf("", "**待定**。", "TBD", "Null", "东\u202E站", "intent://maps", "geo:1,2?q=other", "a@b.org")) {
+                val line = "$prefix：$value"
+                assertTrue(line, CarNavigationExtractor.extract(line).isEmpty())
+            }
+            assertTrue(prefix, CarNavigationExtractor.extract("其他$prefix：东站").isEmpty())
+        }
+    }
+
+    @Test fun coordinateLabelsCannotCloseTheLabelOrAppendUriParameters() {
+        val place = CarNavigationExtractor.extract("[A+B (W)&q=X#?%20](geo:1,2)").single()
+        assertEquals("geo:1,2?q=1,2(A%2BB%20%28W%29%26q%3DX%23%3F%2520)", place.geoUri)
+        for (label in listOf("javascript:alert(1)", "东\u202E站", "待定")) {
+            val sanitized = CarNavigationExtractor.extract("[$label](geo:1,2)").single()
+            assertEquals(label, "geo:1,2?q=1,2", sanitized.geoUri)
+        }
+        assertEquals("geo:0,0?q=1%2C2%26q%3Dother", CarDestination("East", "1,2&q=other").geoUri)
+        assertEquals("geo:0,0?q=91%2C0", CarDestination("East", "91,0").geoUri)
     }
 
     @Test fun ordinaryProsePlaceholdersUrlsAndCodeAreNotDestinations() {

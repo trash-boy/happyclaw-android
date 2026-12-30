@@ -666,7 +666,7 @@ class CarVisualComponentsUiTest(private val car: Boolean, private val wide: Bool
                 }
                 assertEquals(listOf(Intent.ACTION_VIEW, Intent.ACTION_VIEW), intents.map { it.action })
                 assertEquals(CarDestination(address, address).geoUri, intents.first().dataString)
-                assertEquals("geo:0,0?q=30.2%2C120.1", intents.last().dataString)
+                assertEquals("geo:30.2,120.1?q=30.2,120.1(%E4%B8%9C%E7%AB%99)", intents.last().dataString)
             } else assertTrue(labels.isEmpty())
             if (frame == 4) reply = reply.copy(content = "普通回复")
             checks++
