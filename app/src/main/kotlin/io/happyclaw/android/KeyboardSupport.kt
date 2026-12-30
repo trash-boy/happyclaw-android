@@ -15,9 +15,6 @@ import androidx.compose.ui.platform.LocalWindowInfo
 internal fun useCompactIme(imeOpen: Boolean, compactHeight: Boolean, jituo: Boolean = BuildConfig.JITUO): Boolean =
     imeOpen && (jituo || compactHeight)
 
-/** Respects Android's ANIMATOR_DURATION_SCALE == 0f (reduce motion). */
-internal val LocalReduceMotion = staticCompositionLocalOf { false }
-
 /**
  * Distinguishes physical/Bluetooth keyboard key events from soft IME key events (inspired by Alma).
  * Hardware Enter sends a message (Shift+Enter inserts newline), while soft-keyboard Enter keeps

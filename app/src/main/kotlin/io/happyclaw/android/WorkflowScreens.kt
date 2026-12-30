@@ -7,7 +7,6 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.selected
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.animation.animateContentSize
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.shape.CircleShape
@@ -30,6 +29,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.interaction.collectIsDraggedAsState
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.testTag
 import io.happyclaw.domain.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -573,7 +573,7 @@ internal fun StepsDisclosure(steps: List<StreamingStep>, initiallyExpanded: Bool
     if (steps.isEmpty()) return
     var expanded by remember { mutableStateOf(initiallyExpanded) }
     Surface(shape = RoundedCornerShape(12.dp), color = MaterialTheme.colorScheme.surfaceContainerLow) {
-        Column(Modifier.padding(12.dp).animateContentSize()) {
+        Column(Modifier.padding(12.dp).animateSizeIfEnabled()) {
             TraceHeader(steps.size, expanded) { expanded = !expanded }
             if (expanded) { Steps(steps, answer, includeQuestions = false) }
             val questions = steps.flatMap { it.questions.orEmpty() }
@@ -584,7 +584,7 @@ internal fun StepsDisclosure(steps: List<StreamingStep>, initiallyExpanded: Bool
 
 @Composable
 internal fun TraceHeader(count: Int, expanded: Boolean, toggle: () -> Unit) {
-    Row(Modifier.fillMaxWidth().clickable(onClick = toggle).padding(vertical = 8.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+    Row(Modifier.fillMaxWidth().testTag("chat.traceHeader").clickable(onClick = toggle).padding(vertical = 8.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
         Icon(Icons.Rounded.AutoAwesome, null, Modifier.size(16.dp), tint = MaterialTheme.colorScheme.primary)
         Text(if (count > 0) stringResource(R.string.steps_count, count) else stringResource(R.string.steps_label), Modifier.weight(1f), style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
         Icon(if (expanded) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore, null, Modifier.size(18.dp))
@@ -928,14 +928,15 @@ internal fun autocompleteMatches(text: String, state: AppState): Pair<ComposerTr
 @Composable
 internal fun JumpToBottomButton(onClick: () -> Unit, modifier: Modifier = Modifier) {
     val tokens = LocalHappyClawTokens.current
+    val style = FloatingSurface.JumpToBottom.style(tokens, LocalCarLiteRender.current)
     Surface(
         onClick = onClick,
-        modifier = modifier,
+        modifier = modifier.testTag("chat.jumpToBottom"),
         shape = CircleShape,
         color = tokens.elevated,
         contentColor = tokens.textPrimary,
-        shadowElevation = if (tokens.isDark) 2.dp else 3.dp,
-        border = BorderStroke(1.dp, tokens.border.copy(alpha = 0.75f)),
+        shadowElevation = style.shadowElevation,
+        border = style.border,
     ) {
         Row(
             modifier = Modifier.padding(start = 10.dp, end = 14.dp, top = 8.dp, bottom = 8.dp),
@@ -962,12 +963,13 @@ internal fun JumpToBottomButton(onClick: () -> Unit, modifier: Modifier = Modifi
 internal fun Autocomplete(match: Pair<ComposerTrigger, List<Pair<String, String>>>?, text: String, apply: (String) -> Unit) {
     val (trigger, options) = match ?: return
     val tokens = LocalHappyClawTokens.current
+    val style = FloatingSurface.Autocomplete.style(tokens, LocalCarLiteRender.current)
     Surface(
         modifier = Modifier.fillMaxWidth(),
         shape = RoundedCornerShape(16.dp),
         color = tokens.elevated,
-        shadowElevation = if (tokens.isDark) 0.dp else 2.dp,
-        border = BorderStroke(1.dp, tokens.border.copy(alpha = 0.7f)),
+        shadowElevation = style.shadowElevation,
+        border = style.border,
     ) {
         LazyColumn(
             modifier = Modifier.heightIn(max = 156.dp).fillMaxWidth(),
@@ -983,6 +985,7 @@ internal fun Autocomplete(match: Pair<ComposerTrigger, List<Pair<String, String>
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
+                        .testTag("chat.autocomplete.$index")
                         .clickable { apply(text.take(trigger.start) + replacement) }
                         .padding(horizontal = 14.dp, vertical = 10.dp),
                     verticalAlignment = Alignment.CenterVertically,

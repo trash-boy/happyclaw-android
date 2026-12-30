@@ -67,9 +67,24 @@ internal fun AppState.activeKey(): String? = data.selectedWorkspaceJid?.let { ws
 internal fun AppState.composerKey(): String? = activeKey() ?: data.selectedWorkspaceJid?.let { "$it#draft" }
 internal fun AppState.activeChat() = workflow.chats[composerKey()] ?: ChatSessionState()
 
+private const val INTERRUPT_PARTIAL = "interrupt_partial"
+
+private fun ChatMessage.sameInterruptedReply(other: ChatMessage): Boolean {
+    if ((sourceKind ?: other.sourceKind) != INTERRUPT_PARTIAL) return false
+    if (!isFromMe || !other.isFromMe || chatJid != other.chatJid) return false
+    return if (!turnId.isNullOrBlank() && !other.turnId.isNullOrBlank()) turnId == other.turnId else id == other.id
+}
+
+// RunFinished can drain the last deltas before either WS or REST delivers the stop-time prefix.
+private fun ChatMessage.mergedContent(existing: ChatMessage): String = when {
+    content.isEmpty() -> existing.content
+    sameInterruptedReply(existing) && (content.isBlank() || existing.content.startsWith(content)) -> existing.content
+    else -> content
+}
+
 /** Preserve rich message content, but take delivery state (including null) from the latest WS/REST row. */
 internal fun mergeMessage(incoming: ChatMessage, existing: ChatMessage) = incoming.copy(
-    content = incoming.content.ifEmpty { existing.content }, turnId = incoming.turnId ?: existing.turnId,
+    content = incoming.mergedContent(existing), turnId = incoming.turnId ?: existing.turnId,
     steps = incoming.steps?.takeIf { it.isNotEmpty() } ?: existing.steps,
     attachments = incoming.attachments?.takeIf { it.isNotEmpty() } ?: existing.attachments,
     hasTrace = incoming.hasTrace ?: existing.hasTrace,
@@ -128,6 +143,7 @@ class WorkflowStore(
     internal val pendingDictations: PendingDictationQueue? = null,
     private val text: (Int) -> String = { "" },
     private val onSessionRetired: (String) -> Unit = {},
+    private val streamDeltaFlushIntervalMs: Long = if (BuildConfig.JITUO) 150L else 50L,
 ) {
     private var imageLoader: Pair<String, CachedMarkdownImageLoader>? = null
     internal fun markdownImageLoader(context: android.content.Context): MarkdownImageLoader {
@@ -143,8 +159,16 @@ class WorkflowStore(
     }
     private val pendingDeltas = mutableMapOf<String, MutableList<StreamEventPayload>>()
     private var flushJob: Job? = null
-    private var lastFlushAt = Long.MIN_VALUE / 2
+    private var lastFlushAt: Long? = null
     private val reducers = mutableMapOf<String, StreamTurnReducer>()
+    private class StoppedRun(
+        val runId: String?,
+        val messageId: String?,
+        val timestamp: String?,
+        val committedText: String,
+        var dirty: Boolean = false,
+    )
+    private val stoppedRuns = mutableMapOf<String, StoppedRun>()
     private val synthetic = mutableMapOf<String, String>()
     private val unmatched = mutableMapOf<String, String>()
     private val started = mutableMapOf<String, MutableList<String>>()
@@ -205,8 +229,8 @@ class WorkflowStore(
         val revision = state().workflow.deletionRevision + 1
         retiredSessions[key] = revision
         promotedDrafts.remove("${SessionAddress.split(key).first}#draft", key)
-        pendingDeltas.remove(key)
-        if (pendingDeltas.isEmpty()) { flushJob?.cancel(); flushJob = null }
+        discardPendingDeltas(key)
+        stoppedRuns.remove(key)
         reducers.remove(key)
         started.remove(key)
         synthetic.remove(key)
@@ -246,8 +270,8 @@ class WorkflowStore(
         unconfirmed.clear()
         sendingJobs.keys.toList().forEach(::cancelSend)
         (sessionLoads.keys + finishRefreshes.keys).forEach(::cancelSessionLoads)
-        imageLoader = null; flushJob?.cancel(); flushJob = null; pendingDeltas.clear(); lastFlushAt = Long.MIN_VALUE / 2
-        reducers.clear(); started.clear(); synthetic.clear(); unmatched.clear(); demoJobs.clear()
+        imageLoader = null; flushJob?.cancel(); flushJob = null; pendingDeltas.clear(); lastFlushAt = null
+        reducers.clear(); stoppedRuns.clear(); started.clear(); synthetic.clear(); unmatched.clear(); demoJobs.clear()
     }
     private fun cancelSessionLoads(key: String) {
         finishRefreshes.remove(key)?.cancel()
@@ -265,7 +289,14 @@ class WorkflowStore(
         work { it.copy(unsupported = it.unsupported + error.capability) }
     }
     private fun reducer(key: String) = reducers.getOrPut(key) { StreamTurnReducer() }
-    private fun publish(key: String, clearRunId: Boolean = false) { val r = reducer(key); edit(key) { it.copy(partial = r.partialText, steps = r.steps, streaming = r.isStreaming, phase = r.phaseLabel, runId = if (clearRunId) null else it.runId) } }
+    private fun ChatSessionState.withStream(r: StreamTurnReducer, clearRunId: Boolean = false) = copy(
+        partial = r.partialText, steps = r.steps, streaming = r.isStreaming, phase = r.phaseLabel,
+        runId = if (clearRunId) null else runId,
+    )
+    private fun publish(key: String, clearRunId: Boolean = false) {
+        val r = reducer(key)
+        edit(key) { it.withStream(r, clearRunId) }
+    }
     private fun command(id: String, session: String? = null, block: suspend () -> Unit): Job? {
         if (id in state().workflow.busy || session in retiredSessions) return null
         val identity = state().identity
@@ -289,15 +320,18 @@ class WorkflowStore(
         val last = chat(key).messages.maxOfOrNull { it.displayTimestamp }?.let { runCatching { Instant.parse(it) }.getOrNull() }
         return maxOf(Instant.now(), last?.plusMillis(1) ?: Instant.EPOCH).toString()
     }
-    private fun insert(key: String, incoming: ChatMessage) {
+    private fun insert(key: String, incoming: ChatMessage, priorReplyId: String? = null) {
         val message = incoming.copy(chatJid = key)
         edit(key) { current ->
             val list = current.messages.toMutableList()
             val isSynthetic = message.id.startsWith("reply-")
-            var idx = list.indexOfFirst { it.id == message.id || it.sameUserSend(message) }
+            var idx = list.indexOfFirst { it.id == message.id || it.id == priorReplyId || it.sameUserSend(message) }
             if (idx < 0 && message.isFromMe) {
                 val candidate = if (isSynthetic) unmatched[key] else synthetic[key]
-                idx = list.indexOfLast { it.id == candidate && sameReply(it, message) }
+                idx = list.indexOfLast {
+                    (it.id == candidate && sameReply(it, message)) ||
+                        (isSynthetic && it.sourceKind == INTERRUPT_PARTIAL && message.sameInterruptedReply(it))
+                }
             }
             if (idx < 0) {
                 list += message
@@ -305,9 +339,10 @@ class WorkflowStore(
                     if (isSynthetic) synthetic[key] = message.id else unmatched[key] = message.id
                 }
             } else {
-                list[idx] = if (isSynthetic && !list[idx].id.startsWith("reply-")) mergeMessage(list[idx], message) else mergeMessage(message, list[idx])
+                val existing = list[idx]
+                list[idx] = if (isSynthetic && !existing.id.startsWith("reply-")) mergeMessage(existing, message) else mergeMessage(message, existing)
                 if (message.isFromMe) {
-                    if (isSynthetic) unmatched.remove(key) else synthetic.remove(key)
+                    if (isSynthetic) unmatched.remove(key, existing.id) else synthetic.remove(key, existing.id)
                 }
             }
             if (!message.isFromMe) { synthetic.remove(key); unmatched.remove(key) }
@@ -318,23 +353,135 @@ class WorkflowStore(
         val recent = started.getOrPut(key) { mutableListOf() }
         if (!run.isNullOrEmpty() && run in recent) return
         val r = reducer(key)
-        if (!run.isNullOrEmpty()) { if (chat(key).runId != null && chat(key).runId != run) r.reset(); recent += run; while (recent.size > 8) recent.removeAt(0) }
+        val stopped = stoppedRuns.remove(key)
+        if (stopped != null) {
+            pendingDeltas.remove(key)?.let { pending ->
+                if (pendingDeltas.isEmpty()) {
+                    flushJob?.cancel()
+                    flushJob = null
+                }
+                val beforeText = r.partialText
+                val beforeSteps = r.steps
+                pending.forEach { r.apply(it) }
+                if (r.partialText != beforeText || r.steps != beforeSteps) stopped.dirty = true
+            }
+            if (stopped.dirty && (r.partialText.isNotBlank() || r.steps.isNotEmpty())) {
+                commitReply(
+                    key,
+                    r.partialText,
+                    stopped.runId ?: chat(key).runId,
+                    stopped = stopped,
+                )
+            } else {
+                r.reset()
+            }
+        }
+        if (!run.isNullOrEmpty()) {
+            // A REST acknowledgement can start a replacement run before the socket event.
+            if (chat(key).runId?.let { it != run } == true) {
+                discardPendingDeltas(key)
+                r.reset()
+            }
+            recent += run
+            while (recent.size > 8) recent.removeAt(0)
+        }
         if (!r.isStreaming) { r.reset(); r.start() }
         edit(key) { it.copy(runId = run ?: it.runId, error = null) }; publish(key)
     }
-    private fun commitReply(key: String, text: String, run: String?, clearRunId: Boolean = false) {
+    private fun finishedSteps(steps: List<StreamingStep>, nowMs: Double = System.currentTimeMillis().toDouble()): List<StreamingStep> =
+        steps.map { step ->
+            if (step.status == StepStatus.running) {
+                step.copy(
+                    status = StepStatus.done,
+                    endedAt = nowMs,
+                    durationMs = if (step.kind == StepKind.thinking) {
+                        step.durationMs ?: maxOf(0, (nowMs - step.at).toInt())
+                    } else step.durationMs,
+                )
+            } else step
+        }
+    private fun commitReply(
+        key: String,
+        text: String,
+        run: String?,
+        clearRunId: Boolean = false,
+        stopped: StoppedRun? = null,
+    ) {
         val r = reducer(key); r.finish()
-        if (text.isNotEmpty() || r.steps.isNotEmpty()) insert(key, ChatMessage("reply-${run ?: UUID.randomUUID()}", key, "assistant", "HappyClaw", text, now(key), true, turnId = run, steps = r.steps))
+        if (text.isNotEmpty() || r.steps.isNotEmpty()) {
+            insert(
+                key,
+                ChatMessage(
+                    stopped?.messageId ?: "reply-${run ?: UUID.randomUUID()}",
+                    key,
+                    "assistant",
+                    "HappyClaw",
+                    text,
+                    stopped?.timestamp ?: now(key),
+                    true,
+                    turnId = run,
+                    sourceKind = if (stopped != null) INTERRUPT_PARTIAL else null,
+                    steps = r.steps,
+                ),
+            )
+        }
         r.reset(); publish(key, clearRunId = clearRunId)
     }
-    /** Like Apple, limit high-frequency text/thinking publishes to one per 50ms. */
+    private fun commitStoppedReply(key: String, run: String?) {
+        val existing = stoppedRuns[key]
+        if (existing != null && !existing.dirty) return
+        val r = reducer(key)
+        val text = r.partialText
+        val steps = finishedSteps(r.steps)
+        val hasContent = text.isNotEmpty() || steps.isNotEmpty()
+        val messageId = existing?.messageId ?: if (hasContent) "reply-${run ?: UUID.randomUUID()}" else null
+        val timestamp = existing?.timestamp ?: if (hasContent) now(key) else null
+        if (hasContent && messageId != null && timestamp != null) {
+            insert(key, ChatMessage(messageId, key, "assistant", "HappyClaw", text, timestamp, true,
+                turnId = run, sourceKind = INTERRUPT_PARTIAL, steps = steps))
+        }
+        // Keep committed prefix and steps in the reducer until a terminal socket event reconciles the run.
+        if (run != null || hasContent || r.isStreaming) {
+            stoppedRuns[key] = StoppedRun(run, messageId, timestamp, text, dirty = false)
+        }
+        edit(key) { it.copy(partial = "", steps = emptyList(), streaming = false, phase = "") }
+    }
+    private fun discardPendingDeltas(key: String) {
+        if (pendingDeltas.remove(key) != null && pendingDeltas.isEmpty()) {
+            flushJob?.cancel()
+            flushJob = null
+        }
+    }
+
     private fun flushDeltas() {
+        if (pendingDeltas.isEmpty()) return
         flushJob?.cancel()
         flushJob = null
-        val pending = pendingDeltas.toMap()
+        // StateFlow may retry the update block. Consume each payload exactly once outside it.
+        val streams = mutableMapOf<String, StreamTurnReducer>()
+        pendingDeltas.forEach { (key, events) ->
+            val stream = reducer(key)
+            val stopped = stoppedRuns[key]
+            if (stopped != null) {
+                val beforeText = stream.partialText
+                val beforeSteps = stream.steps
+                events.forEach { stream.apply(it) }
+                if (stream.partialText != beforeText || stream.steps != beforeSteps) stopped.dirty = true
+            } else {
+                events.forEach { stream.apply(it) }
+                streams[key] = stream
+            }
+        }
         pendingDeltas.clear()
-        pending.forEach { (key, events) -> events.forEach { reducer(key).apply(it) }; publish(key) }
-        if (pending.isNotEmpty()) lastFlushAt = clockMs()
+        if (streams.isEmpty()) return
+        lastFlushAt = clockMs()
+        work { current ->
+            val chats = current.chats.toMutableMap()
+            streams.forEach { (key, stream) ->
+                chats[key] = (chats[key] ?: ChatSessionState()).withStream(stream)
+            }
+            current.copy(chats = chats)
+        }
     }
 
     fun handle(event: HappyClawSocketEvent) {
@@ -342,6 +489,8 @@ class WorkflowStore(
             val key = SessionAddress.runtimeJid(event.workspaceJid, event.sessionId)
             val selected = state().activeKey() == key
             retireSession(key)
+            // Discard the removed session's deltas before publishing the other live streams.
+            flushDeltas()
             update { current ->
                 val data = current.data
                 val remaining = SessionOrdering.sort(data.sessionsByWorkspace[event.workspaceJid].orEmpty().filterNot { it.id == event.sessionId })
@@ -374,9 +523,21 @@ class WorkflowStore(
         // The deployed server fences each stream frame with its exact runner attempt.
         if (event is HappyClawSocketEvent.StreamEvent && event.runId != null &&
             chat(event.chatJid).runId?.let { it != event.runId } == true) return
-        if (event is HappyClawSocketEvent.StreamEvent && event.payload.eventType in listOf("text_delta", "thinking_delta") && clockMs() - lastFlushAt < 50) {
+        if (event is HappyClawSocketEvent.StreamEvent &&
+            (event.payload.eventType == "text_delta" || event.payload.eventType == "thinking_delta")) {
             pendingDeltas.getOrPut(event.chatJid) { mutableListOf() }.add(event.payload)
-            if (flushJob?.isActive != true) flushJob = scope().launch { delay(50); flushJob = null; flushDeltas() }
+            // Show the first delta immediately. A delta racing the timer joins the same batch.
+            val elapsed = lastFlushAt?.let { clockMs() - it }
+            if (elapsed == null || elapsed < 0 || elapsed >= streamDeltaFlushIntervalMs) {
+                flushDeltas()
+            } else if (flushJob?.isActive != true) {
+                flushJob = scope().launch(start = CoroutineStart.UNDISPATCHED) {
+                    delay(streamDeltaFlushIntervalMs - elapsed)
+                    if (flushJob !== coroutineContext.job) return@launch
+                    flushJob = null
+                    flushDeltas()
+                }
+            }
             return
         }
         // Terminal events and snapshots must see every buffered delta before reconciliation.
@@ -401,22 +562,59 @@ class WorkflowStore(
             HappyClawSocketEvent.Connected -> { update { it.copy(wsConnected = true) }; loadSession() }
             is HappyClawSocketEvent.Disconnected -> update { it.copy(wsConnected = false) }
             is HappyClawSocketEvent.Resumed -> if (event.gap) state().activeKey()?.let { refreshHistory(it) }
-            is HappyClawSocketEvent.StreamEvent -> { reducer(event.chatJid).apply(event.payload); publish(event.chatJid); lastFlushAt = clockMs() }
+            is HappyClawSocketEvent.StreamEvent -> {
+                val stream = reducer(event.chatJid)
+                val stopped = stoppedRuns[event.chatJid]
+                if (stopped != null) {
+                    val beforeText = stream.partialText
+                    val beforeSteps = stream.steps
+                    stream.apply(event.payload)
+                    if (stream.partialText != beforeText || stream.steps != beforeSteps) stopped.dirty = true
+                } else {
+                    stream.apply(event.payload)
+                    publish(event.chatJid)
+                    lastFlushAt = clockMs()
+                }
+            }
             is HappyClawSocketEvent.RunStarted -> start(event.chatJid, event.runId)
-            is HappyClawSocketEvent.StreamSnapshot -> { start(event.chatJid, event.runId); reducer(event.chatJid).applySnapshot(event.snapshot); publish(event.chatJid) }
+            is HappyClawSocketEvent.StreamSnapshot -> {
+                start(event.chatJid, event.runId)
+                val stream = reducer(event.chatJid)
+                val stopped = stoppedRuns[event.chatJid]
+                if (stopped != null) {
+                    val beforeText = stream.partialText
+                    val beforeSteps = stream.steps
+                    stream.applySnapshot(event.snapshot)
+                    if (stream.partialText != beforeText || stream.steps != beforeSteps) stopped.dirty = true
+                } else {
+                    stream.applySnapshot(event.snapshot)
+                    publish(event.chatJid)
+                }
+            }
             is HappyClawSocketEvent.ActiveRunSnapshot -> {
                 event.runs.forEach { if (it.chatJid !in retiredSessions) start(it.chatJid, it.runId) }
                 val active = event.runs.map { it.chatJid }.toSet() + event.queuedChatJids
                 val known = state().data.sessionsByWorkspace.sessionKeys() + state().workflow.chats.keys + state().workflow.runnerStates.keys
                 work { it.copy(runnerStates = known.associateWith { key -> if (key in active) "running" else "idle" }) }
-                (reducers.keys + state().workflow.chats.keys).filter { it !in active }.forEach { key ->
+                (reducers.keys + stoppedRuns.keys + state().workflow.chats.keys).filter { it !in active }.forEach { key ->
+                    val stopped = stoppedRuns.remove(key)
                     val r = reducers[key]
                     val current = chat(key)
-                    val hadStreamState = (r != null && (r.isStreaming || r.partialText.isNotEmpty() || r.steps.isNotEmpty())) ||
+                    val hadStreamState = stopped != null || (r != null && (r.isStreaming || r.partialText.isNotEmpty() || r.steps.isNotEmpty())) ||
                         current.streaming || current.partial.isNotEmpty() || current.steps.isNotEmpty() || current.runId != null
                     if (hadStreamState) {
-                        reducer(key).reset()
-                        publish(key, clearRunId = true)
+                        if (stopped != null && stopped.dirty && r != null && (r.partialText.isNotBlank() || r.steps.isNotEmpty())) {
+                            commitReply(
+                                key,
+                                r.partialText,
+                                stopped.runId ?: current.runId,
+                                clearRunId = true,
+                                stopped = stopped,
+                            )
+                        } else {
+                            reducer(key).reset()
+                            publish(key, clearRunId = true)
+                        }
                         refreshHistory(key)
                     } else if (r != null) {
                         r.reset()
@@ -426,12 +624,42 @@ class WorkflowStore(
             is HappyClawSocketEvent.NewMessage -> {
                 val m = event.message
                 confirmEcho(event.chatJid, m)
-                val terminal = m.isFromMe && m.sourceKind in listOf(null, "sdk_final", "interrupt_partial", "legacy")
-                insert(event.chatJid, if (terminal && m.steps.isNullOrEmpty()) m.copy(steps = reducer(event.chatJid).steps) else m)
+                val terminal = m.isFromMe && m.sourceKind in listOf(null, "sdk_final", INTERRUPT_PARTIAL, "legacy")
+                // A persisted interruption may belong to a completed run. Reconcile its row
+                // without consuming the reducer or the stop acknowledgement of a newer run.
+                if (m.isFromMe && (m.sourceKind == INTERRUPT_PARTIAL || m.sourceKind == null) &&
+                    !m.turnId.isNullOrBlank() && m.turnId != chat(event.chatJid).runId) {
+                    val row = m.copy(chatJid = event.chatJid)
+                    val prior = chat(event.chatJid).messages.lastOrNull {
+                        (it.id == row.id || it.id.startsWith("reply-")) && row.sameInterruptedReply(it)
+                    }
+                    if (prior != null) {
+                        insert(event.chatJid, row, priorReplyId = prior.id)
+                        return
+                    }
+                }
+                val stream = reducer(event.chatJid)
+                var outgoing = m
+                if (terminal) {
+                    val stopped = stoppedRuns.remove(event.chatJid)
+                    stream.finish()
+                    if (stopped != null && (stream.partialText.isNotEmpty() || stream.steps.isNotEmpty())) {
+                        val mergedText = resolveStoppedTerminalText(m.content, stopped.committedText, stream.partialText)
+                        val mergedSteps = if (m.steps.isNullOrEmpty()) stream.steps else m.steps
+                        outgoing = m.copy(content = mergedText, steps = mergedSteps)
+                        if (stopped.messageId != null && stopped.messageId != m.id) {
+                            edit(event.chatJid) { it.copy(messages = it.messages.filterNot { existing -> existing.id == stopped.messageId }) }
+                            if (synthetic[event.chatJid] == stopped.messageId) synthetic.remove(event.chatJid)
+                        }
+                    } else if (m.steps.isNullOrEmpty()) {
+                        outgoing = m.copy(steps = stream.steps)
+                    }
+                }
+                insert(event.chatJid, outgoing)
                 if (!m.isFromMe && !m.isHiddenFollowUpInTimeline && m.deliveryStatus != "awaiting_companion") {
                     edit(event.chatJid) { it.copy(followUps = it.followUps.filterNot { q -> q.id == m.id }) }
                 }
-                if (terminal) { reducer(event.chatJid).reset(); publish(event.chatJid) }
+                if (terminal) { stream.reset(); publish(event.chatJid) }
             }
             is HappyClawSocketEvent.MessageDeleted -> work { current ->
                 val key = event.chatJid
@@ -460,19 +688,82 @@ class WorkflowStore(
                 }) }
                 if (event.transition?.deliveryStatus == "released" && chat(event.chatJid).messages.none { it.id == event.transition?.id }) refreshHistory(event.chatJid)
             }
-            is HappyClawSocketEvent.AgentReply -> if (event.runId == null || chat(event.chatJid).runId == null || event.runId == chat(event.chatJid).runId) commitReply(event.chatJid, event.text.ifEmpty { reducer(event.chatJid).partialText }, event.runId)
+            is HappyClawSocketEvent.AgentReply -> {
+                if (event.runId == null || chat(event.chatJid).runId == null || event.runId == chat(event.chatJid).runId) {
+                    val stopped = stoppedRuns.remove(event.chatJid)
+                    val r = reducer(event.chatJid)
+                    if (stopped != null) {
+                        val text = resolveStoppedTerminalText(event.text, stopped.committedText, r.partialText)
+                        if (stopped.dirty || (text.isNotEmpty() && text != stopped.committedText)) {
+                            commitReply(
+                                event.chatJid,
+                                text,
+                                event.runId ?: stopped.runId,
+                                stopped = stopped,
+                            )
+                        } else {
+                            r.reset()
+                            publish(event.chatJid)
+                        }
+                    } else {
+                        val text = event.text.ifEmpty { r.partialText }
+                        commitReply(event.chatJid, text, event.runId)
+                    }
+                }
+            }
             is HappyClawSocketEvent.RunFinished -> {
                 if (event.runId != null && chat(event.chatJid).runId != null && event.runId != chat(event.chatJid).runId) return
+                val stopped = stoppedRuns.remove(event.chatJid)
                 val r = reducer(event.chatJid)
-                if (r.partialText.isNotBlank()) commitReply(event.chatJid, r.partialText, event.runId, clearRunId = true) else { r.reset(); publish(event.chatJid, clearRunId = true) }
+                val shouldCommit = if (stopped != null) {
+                    stopped.dirty && (r.partialText.isNotBlank() || r.steps.isNotEmpty())
+                } else {
+                    r.partialText.isNotBlank()
+                }
+                if (shouldCommit) {
+                    commitReply(
+                        event.chatJid,
+                        r.partialText,
+                        event.runId ?: stopped?.runId,
+                        clearRunId = true,
+                        stopped = stopped,
+                    )
+                } else {
+                    r.reset()
+                    publish(event.chatJid, clearRunId = true)
+                }
                 refreshHistory(event.chatJid, afterRun = true)
             }
             is HappyClawSocketEvent.AgentError -> {
-                val r = reducer(event.chatJid); commitReply(event.chatJid, r.partialText, chat(event.chatJid).runId)
+                val stopped = stoppedRuns.remove(event.chatJid)
+                val r = reducer(event.chatJid)
+                if (stopped == null || stopped.dirty) {
+                    commitReply(
+                        event.chatJid,
+                        r.partialText,
+                        chat(event.chatJid).runId ?: stopped?.runId,
+                        stopped = stopped,
+                    )
+                } else {
+                    r.reset()
+                    publish(event.chatJid)
+                }
                 edit(event.chatJid) { it.copy(error = event.message, runId = null) }
             }
         }
     }
+
+    private fun resolveStoppedTerminalText(terminalText: String, committedText: String, accumulatedText: String): String =
+        if (
+            accumulatedText.isNotEmpty() &&
+            (terminalText.isBlank() ||
+                terminalText == committedText ||
+                (accumulatedText.startsWith(terminalText) && accumulatedText.length > terminalText.length))
+        ) {
+            accumulatedText
+        } else {
+            terminalText.ifEmpty { accumulatedText }
+        }
 
     private fun canRefreshHistory(key: String, beforeBootstrap: Boolean): Boolean {
         val current = state()
@@ -870,6 +1161,8 @@ class WorkflowStore(
             val send = unconfirmed[slot]?.takeIf { it.identity == identity && it.payload == payload }
                 ?: PendingSend(identity, payload).also { unconfirmed[slot] = it }
             sendingJobs[key] = coroutineContext.job
+            // Keep the last start even after RunFinished clears the active run ID.
+            val runAtSend = started[key]?.lastOrNull()
             edit(key) { it.copy(sending = true, error = null) }
             try {
                 val response = guarded { api.send(ws, targetSid, payload.text, payload.images, payload.mode, send.clientId) }
@@ -878,7 +1171,7 @@ class WorkflowStore(
                     response.success == false -> sendFailed(slot, send, rejected = true)
                     response.success == true || response.cleared == true || response.deduplicated == true || !response.messageId.isNullOrBlank() -> {
                         confirmSend(slot, send)
-                        applySendResponse(key, send, response)
+                        applySendResponse(key, send, response, runAtSend)
                     }
                     else -> sendFailed(slot, send, rejected = false)
                 }
@@ -899,11 +1192,17 @@ class WorkflowStore(
         }
     }
 
-    private fun applySendResponse(key: String, send: PendingSend, response: MessageCreateResponse) {
+    private fun applySendResponse(key: String, send: PendingSend, response: MessageCreateResponse, runAtSend: String?) {
         if (response.cleared == true) {
-            reducer(key).reset()
-            edit(key) { it.copy(messages = emptyList(), followUps = emptyList(), hasMore = false, olderPageLoaded = false) }
-            publish(key)
+            if (started[key]?.lastOrNull() != runAtSend) return
+            discardPendingDeltas(key)
+            stoppedRuns.remove(key)
+            val stream = reducer(key).also { it.reset() }
+            edit(key) {
+                it.withStream(stream, clearRunId = true).copy(
+                    messages = emptyList(), followUps = emptyList(), hasMore = false, olderPageLoaded = false,
+                )
+            }
             return
         }
         // Never invent a server ID. A later WS echo or history row would create a second bubble.
@@ -918,7 +1217,7 @@ class WorkflowStore(
         if (response.deduplicated == true) {
             refreshHistory(key)
         } else if (response.disposition == "started") {
-            start(key, response.runId)
+            if (started[key]?.lastOrNull() == runAtSend) start(key, response.runId)
         } else if (queued && chat(key).messages.any { it.id == id && it.deliveryStatus in setOf("queued", "promoting") } && chat(key).followUps.none { it.id == id }) {
             edit(key) { it.copy(followUps = it.followUps + QueuedFollowUp(id, key, msg.sender, msg.senderName, msg.content, msg.timestamp, "queued", msg.deliveryMode, attachments = msg.attachments)) }
         }
@@ -933,12 +1232,26 @@ class WorkflowStore(
         chunks.forEach { r.apply(StreamEventPayload("text_delta", text = it)); publish(key); delay(220) }
         commitReply(key, r.partialText, "demo-${UUID.randomUUID()}"); demoJobs.remove(key)
     }
-    fun stop(): Job? { val key = state().activeKey() ?: return null; return command("stop:$key", key) {
-        if (state().isDemo) { demoJobs.remove(key)?.cancel(); edit(key) { it.copy(sending = false) } } else {
-            val (ws, sid) = SessionAddress.split(key); guarded { service()!!.stop(ws, sid!!) }
+    fun stop(): Job? {
+        val key = state().activeKey() ?: return null
+        val run = chat(key).runId
+        val requestGeneration = generation
+        return command("stop:$key", key) {
+            if (state().isDemo) {
+                demoJobs.remove(key)?.cancel()
+                edit(key) { it.copy(sending = false) }
+                flushDeltas()
+                commitReply(key, reducer(key).partialText, run)
+                return@command
+            }
+            val (ws, sid) = SessionAddress.split(key)
+            guarded { service()!!.stop(ws, sid!!) }
+            if (generation != requestGeneration || chat(key).runId != run) return@command
+            // The HTTP stop can win the race with RunFinished and the delta timer.
+            flushDeltas()
+            commitStoppedReply(key, run)
         }
-        commitReply(key, reducer(key).partialText, chat(key).runId)
-    } }
+    }
     fun followUp(id: String, action: FollowUpQueueAction, content: String? = null): Job? {
         val key = state().activeKey() ?: return null
         return command("follow:$id", key) {

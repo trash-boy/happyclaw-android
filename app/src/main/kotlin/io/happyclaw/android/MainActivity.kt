@@ -155,7 +155,7 @@ class MainActivity : ComponentActivity() {
                 CompositionLocalProvider(
                     LocalChatAppearance provides appearance,
                     LocalVisualTime provides visualTime,
-                    LocalReduceMotion provides reduceMotion,
+                    LocalSystemReduceMotion provides reduceMotion,
                     LocalUriHandler provides safeUriHandler,
                 ) {
                     KeyboardAsLeft()
@@ -166,7 +166,9 @@ class MainActivity : ComponentActivity() {
                             Modifier.windowInsetsPadding(appSystemInsets.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal))
                             else Modifier)) {
                             state.banner?.let { message ->
-                                Surface(Modifier.fillMaxWidth().padding(12.dp), shape = RoundedCornerShape(24.dp), tonalElevation = 3.dp, shadowElevation = 4.dp) {
+                                val style = FloatingSurface.Banner.style(tokens, LocalCarLiteRender.current)
+                                Surface(Modifier.fillMaxWidth().padding(12.dp), shape = RoundedCornerShape(24.dp),
+                                    tonalElevation = 3.dp, shadowElevation = style.shadowElevation, border = style.border) {
                                     Row(Modifier.padding(start = 16.dp), verticalAlignment = Alignment.CenterVertically) {
                                         Icon(Icons.Rounded.Info, null, tint = MaterialTheme.colorScheme.primary)
                                         Text(message.text(), Modifier.weight(1f).padding(horizontal = 12.dp), style = MaterialTheme.typography.bodySmall)

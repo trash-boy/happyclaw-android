@@ -28,6 +28,7 @@ class WorkflowStoreTest {
     private val network = MutableStateFlow(false)
     private val ws = "web:main"
     private val key = "$ws#agent:s1"
+    private val expectedStreamWindowMs = if (BuildConfig.JITUO) 150L else 50L
     private fun TestScope.store(): AppStore = AppStore(credentials, MemoryAppearance(), { _, _ -> api }, snapshots,
         socketFactory = { object : AppSocket { override val events = this@WorkflowStoreTest.events; override fun close() {} } },
         scope = CoroutineScope(SupervisorJob() + StandardTestDispatcher(testScheduler)), autoRestore = false,
@@ -428,7 +429,7 @@ class WorkflowStoreTest {
         s.event(HappyClawSocketEvent.RunStarted(key, "r-offline"))
         s.delta("thinking_delta", "分析中")
         s.delta("text_delta", "断网前的半截回复")
-        advanceTimeBy(51); runCurrent()
+        advanceTimeBy(expectedStreamWindowMs); runCurrent()
         assertTrue(s.chat().streaming)
         assertEquals("断网前的半截回复", s.chat().partial)
         assertTrue(s.chat().steps.isNotEmpty())
@@ -459,7 +460,7 @@ class WorkflowStoreTest {
         s.event(HappyClawSocketEvent.RunStarted(key, "r-blank"))
         s.delta("thinking_delta", "短暂思考")
         s.delta("text_delta", "  \n\t ")
-        advanceTimeBy(51); runCurrent()
+        advanceTimeBy(expectedStreamWindowMs); runCurrent()
         assertTrue(s.chat().streaming)
         assertEquals("  \n\t ", s.chat().partial)
         assertTrue(s.chat().steps.isNotEmpty())
@@ -1483,6 +1484,54 @@ class WorkflowStoreTest {
         assertFalse("$key:late" in s.state.value.workflow.traces)
     }
 
+    @Test fun removingStoppedSessionFlushesOnlyLiveStreamsAndForgetsTheStopOnRestore() = runTest {
+        val s = live()
+        val other = "$ws#agent:s2"
+        s.event(HappyClawSocketEvent.RunStarted(key, "old"))
+        s.delta("text_delta", "prefix")
+        s.workflows.stop()!!.join()
+        assertEquals("prefix", s.chat().messages.single().content)
+        s.delta("text_delta", "discard")
+        s.delta("text_delta", "keep", other)
+        assertEquals("", s.chat(other).partial)
+
+        val removal = HappyClawSocketEvent.SessionUpdated(ws, "s1", "one", "idle", "conversation", true)
+        s.event(removal)
+        assertFalse(key in s.state.value.workflow.chats)
+        assertEquals("keep", s.chat(other).partial)
+        s.delta("text_delta", "late")
+        s.event(removal.copy(removed = false))
+        // A restored session can receive text before its first RunStarted event.
+        s.delta("text_delta", "fresh")
+        advanceTimeBy(expectedStreamWindowMs); runCurrent()
+        assertEquals("fresh", s.chat().partial)
+        assertTrue(s.chat().streaming)
+        assertTrue(s.chat().messages.isEmpty())
+    }
+
+    @Test fun removingSessionCancelsPendingStopEvenIfRestoredWithTheSameRunId() = runTest {
+        val s = live()
+        val gate = CompletableDeferred<Unit>()
+        api.beforeStop = { withContext(NonCancellable) { gate.await() } }
+        s.event(HappyClawSocketEvent.RunStarted(key, "run"))
+        s.delta("text_delta", "old")
+        val stop = s.workflows.stop()!!
+        val removal = HappyClawSocketEvent.SessionUpdated(ws, "s1", "one", "idle", "conversation", true)
+        try {
+            s.event(removal)
+            assertTrue(stop.isCancelled)
+            assertFalse("stop:$key" in s.state.value.workflow.busy)
+            s.event(removal.copy(removed = false))
+            s.event(HappyClawSocketEvent.RunStarted(key, "run"))
+            s.delta("text_delta", "new")
+        } finally { gate.complete(Unit) }
+        stop.join()
+        advanceTimeBy(expectedStreamWindowMs); runCurrent()
+        assertEquals("new", s.chat().partial)
+        assertTrue(s.chat().streaming)
+        assertTrue(s.chat().messages.isEmpty())
+    }
+
     @Test fun workspaceRefreshCannotUndoSocketDeletionAndCanLaterRestoreAccess() = runTest {
         val s = live()
         val gate = CompletableDeferred<Unit>()
@@ -1935,6 +1984,498 @@ class WorkflowStoreTest {
         assertEquals(ConnectionState.signedOut, s.state.value.connection); assertNull(credentials.value); assertTrue(s.state.value.workflow.chats.isEmpty())
     }
 
+    private fun WorkflowStore.delta(type: String, text: String?, k: String = key) =
+        handle(HappyClawSocketEvent.StreamEvent(k, StreamEventPayload(type, text = text)))
+
+    private fun TestScope.streamStore(publications: MutableList<AppState>, interval: Long = 150L): WorkflowStore {
+        var current = AppState()
+        return WorkflowStore({ null }, { backgroundScope }, { current }, { transform ->
+            // Simulate a StateFlow CAS retry. Applying the transform twice must not duplicate text.
+            transform(current)
+            current = transform(current)
+            publications += current
+        }, {}, clockMs = { testScheduler.currentTime }, streamDeltaFlushIntervalMs = interval)
+    }
+
+    @Test fun defaultStreamWindowMatchesBuildAndZeroIntervalPublishesImmediately() = runTest {
+        var state = AppState()
+        val store = WorkflowStore({ null }, { backgroundScope }, { state }, { state = it(state) }, {},
+            clockMs = { testScheduler.currentTime })
+        store.delta("text_delta", "a")
+        store.delta("text_delta", "b")
+        advanceTimeBy(expectedStreamWindowMs - 1)
+        runCurrent()
+        assertEquals("a", state.workflow.chats.getValue(key).partial)
+        advanceTimeBy(1); runCurrent()
+        assertEquals("ab", state.workflow.chats.getValue(key).partial)
+
+        val updates = mutableListOf<AppState>()
+        val immediate = streamStore(updates, interval = 0L)
+        immediate.delta("text_delta", "1")
+        immediate.delta("text_delta", "2")
+        assertEquals(listOf("1", "12"), updates.map { it.workflow.chats.getValue(key).partial })
+    }
+
+    @Test fun carDeltasShareOneDeadlineEvenWhenBufferingStartsLate() = runTest {
+        val updates = mutableListOf<AppState>()
+        val store = streamStore(updates)
+        store.delta("thinking_delta", "先")
+        assertEquals("先", updates.single().workflow.chats.getValue(key).steps.single().text)
+        updates.clear()
+        advanceTimeBy(80)
+        store.delta("thinking_delta", "分")
+        store.delta("thinking_delta", "析")
+        store.delta("text_delta", null)
+        store.delta("text_delta", "答")
+        advanceTimeBy(69)
+        store.delta("text_delta", "案🚗")
+        runCurrent()
+        assertTrue(updates.isEmpty())
+        advanceTimeBy(1); runCurrent()
+        val chat = updates.single().workflow.chats.getValue(key)
+        assertEquals("先分析", chat.steps.single().text)
+        assertEquals("答案🚗", chat.partial)
+        assertTrue(chat.streaming)
+        assertEquals("回复中", chat.phase)
+    }
+
+    @Test fun concurrentSessionsPublishTogetherIncludingADeltaRacingTheDeadline() = runTest {
+        val updates = mutableListOf<AppState>()
+        val store = streamStore(updates)
+        val other = "$ws#agent:s2"
+        store.handle(HappyClawSocketEvent.RunStarted(key, "current"))
+        store.delta("text_delta", "A")
+        repeat(2) { window ->
+            updates.clear()
+            store.delta("text_delta", "B")
+            store.delta("thinking_delta", "想", other)
+            store.handle(HappyClawSocketEvent.StreamEvent(key, StreamEventPayload("text_delta", "old"), "old"))
+            advanceTimeBy(150)
+            assertTrue(updates.isEmpty())
+            if (window == 1) store.delta("text_delta", "C")
+            runCurrent()
+            val chats = updates.single().workflow.chats
+            assertEquals(if (window == 0) "AB" else "ABBC", chats.getValue(key).partial)
+            assertEquals("current", chats.getValue(key).runId)
+            val second = chats.getValue(other)
+            assertEquals("想".repeat(window + 1), second.steps.single().text)
+            assertTrue(second.streaming)
+            assertEquals("思考中", second.phase)
+        }
+        advanceTimeBy(300); runCurrent()
+        assertEquals(1, updates.size)
+    }
+
+    @Test fun carFinishErrorSnapshotAndNonDeltaDrainBeforeReconciliation() = runTest {
+        val snapshot = HappyClawSocketEvent.StreamSnapshot(key, "run", StreamSnapshotPayload(partialText = "完整 回复\n同步"))
+        val status = HappyClawSocketEvent.StreamEvent(key, StreamEventPayload("status", statusText = "compacting"))
+        for (event in listOf(HappyClawSocketEvent.RunFinished(key, "run"), HappyClawSocketEvent.AgentError(key, "失败"), snapshot, status)) {
+            val updates = mutableListOf<AppState>()
+            val store = streamStore(updates)
+            store.handle(HappyClawSocketEvent.RunStarted(key, "run"))
+            store.delta("thinking_delta", "推")
+            store.delta("thinking_delta", "理")
+            store.delta("text_delta", "完整")
+            store.delta("text_delta", " 回复\n")
+            updates.clear()
+            store.handle(event)
+            val flushed = updates.first().workflow.chats.getValue(key)
+            assertEquals("完整 回复\n", flushed.partial)
+            assertEquals("推理", flushed.steps.single().text)
+            val result = updates.last().workflow.chats.getValue(key)
+            when (event) {
+                snapshot -> assertEquals(snapshot.snapshot.partialText, result.partial)
+                status -> assertEquals("压缩上下文中", result.phase)
+                else -> {
+                    assertEquals(flushed.partial, result.messages.single().content)
+                    assertEquals("推理", result.messages.single().steps!!.single().text)
+                    assertFalse(result.streaming)
+                    assertNull(result.runId)
+                    assertEquals(if (event is HappyClawSocketEvent.AgentError) "失败" else null, result.error)
+                }
+            }
+            updates.clear()
+            advanceTimeBy(151); runCurrent()
+            assertTrue(updates.isEmpty())
+        }
+    }
+
+    @Test fun stopAcknowledgementCommitsDeltasReceivedBeforeAndDuringStopExactlyOnce() = runTest {
+        val s = live()
+        s.event(HappyClawSocketEvent.RunStarted(key, "run"))
+        s.delta("thinking_delta", "分")
+        s.delta("thinking_delta", "析")
+        s.delta("text_delta", "第一行\n")
+        val gate = CompletableDeferred<Unit>()
+        api.beforeStop = { gate.await() }
+        val stop = s.workflows.stop()!!
+        assertNull(s.workflows.stop())
+        s.delta("text_delta", "末尾🚗")
+        gate.complete(Unit)
+        runCurrent()
+        assertTrue(stop.isCompleted)
+        val reply = s.chat().messages.single()
+        assertEquals("第一行\n末尾🚗", reply.content)
+        assertEquals("分析", reply.steps!!.single().text)
+        assertFalse(s.chat().streaming)
+        advanceTimeBy(expectedStreamWindowMs); runCurrent()
+        assertEquals("", s.chat().partial)
+        assertFalse(s.chat().streaming)
+        s.event(HappyClawSocketEvent.RunFinished(key, "run"))
+        assertEquals(listOf(reply), s.chat().messages)
+    }
+
+    @Test fun postStopDeltasMergeIntoCommittedPrefixAndStepsWithoutOverwriting() = runTest {
+        val s = live()
+        s.event(HappyClawSocketEvent.RunStarted(key, "r"))
+        s.delta("thinking_delta", "分析")
+        s.delta("text_delta", "甲")
+        s.workflows.stop()!!.join()
+        val committed = s.chat().messages.single()
+        assertEquals("reply-r", committed.id)
+        assertEquals("甲", committed.content)
+        assertEquals("分析", committed.steps!!.single().text)
+        assertFalse(s.chat().streaming)
+        assertEquals("", s.chat().partial)
+
+        // In-flight deltas arriving after HTTP stop (both flushed by timer and buffered) must append to "甲".
+        s.event(HappyClawSocketEvent.StreamEvent(key, StreamEventPayload("text_delta", text = "乙"), runId = "r"))
+        advanceTimeBy(expectedStreamWindowMs); runCurrent()
+        assertFalse(s.chat().streaming)
+        assertEquals("", s.chat().partial)
+        s.event(HappyClawSocketEvent.StreamEvent(key, StreamEventPayload("text_delta", text = "丙"), runId = "r"))
+        s.event(HappyClawSocketEvent.RunFinished(key, "r"))
+
+        val merged = s.chat().messages.single()
+        assertEquals("reply-r", merged.id)
+        assertEquals(committed.timestamp, merged.timestamp)
+        assertEquals("甲乙丙", merged.content)
+        assertEquals(listOf("分析"), merged.steps!!.map { it.text })
+        assertTrue(merged.steps!!.all { it.status == StepStatus.done })
+        assertFalse(s.chat().streaming)
+        assertEquals("", s.chat().partial)
+        assertNull(s.chat().runId)
+    }
+
+    @Test fun postStopStepsAndTailDeltasReconcileAcrossErrorNewMessageAndNextRun() = runTest {
+        val s = live()
+        // 1. In-flight tool_result + text_delta after stop reconciled by AgentError.
+        s.event(HappyClawSocketEvent.RunStarted(key, "r1"))
+        s.delta("thinking_delta", "分")
+        s.event(HappyClawSocketEvent.StreamEvent(key, StreamEventPayload("tool_use_start", toolUseId = "t1", toolName = "read"), runId = "r1"))
+        s.workflows.stop()!!.join()
+        assertEquals(2, s.chat().messages.single().steps!!.size)
+        s.event(HappyClawSocketEvent.StreamEvent(key, StreamEventPayload("tool_result", toolUseId = "t1", toolResultPreview = "ok"), runId = "r1"))
+        s.event(HappyClawSocketEvent.StreamEvent(key, StreamEventPayload("text_delta", text = "甲"), runId = "r1"))
+        s.event(HappyClawSocketEvent.AgentError(key, "aborted"))
+        val r1 = s.chat().messages.single { it.id == "reply-r1" }
+        assertEquals("甲", r1.content)
+        assertEquals("分", r1.steps!![0].text)
+        assertEquals("ok", r1.steps!![1].resultPreview)
+        assertTrue(r1.steps!!.all { it.status == StepStatus.done })
+        assertEquals("aborted", s.chat().error)
+        assertNull(s.chat().runId)
+
+        // 2. In-flight text_delta after stop reconciled by terminal NewMessage with different turnId.
+        s.event(HappyClawSocketEvent.RunStarted(key, "r2"))
+        s.delta("thinking_delta", "思")
+        s.delta("text_delta", "前")
+        s.workflows.stop()!!.join()
+        s.event(HappyClawSocketEvent.StreamEvent(key, StreamEventPayload("text_delta", text = "后"), runId = "r2"))
+        s.event(HappyClawSocketEvent.NewMessage(key, msg("db2", 10, "前后", true, turn = "turn2", source = "interrupt_partial").copy(
+            timestamp = java.time.Instant.parse(r1.timestamp).plusSeconds(1).toString(),
+        )))
+        s.event(HappyClawSocketEvent.RunFinished(key, "r2"))
+        assertEquals(listOf("reply-r1", "db2"), s.chat().messages.map { it.id })
+        val db2 = s.chat().messages.last()
+        assertEquals("前后", db2.content)
+        assertEquals(listOf("思"), db2.steps!!.map { it.text })
+
+        // 3. In-flight text_delta after stop reconciled by AgentReply (fallback to accumulated text).
+        s.event(HappyClawSocketEvent.RunStarted(key, "r2b"))
+        s.delta("thinking_delta", "想")
+        s.delta("text_delta", "上")
+        s.workflows.stop()!!.join()
+        s.event(HappyClawSocketEvent.StreamEvent(key, StreamEventPayload("text_delta", text = "下"), runId = "r2b"))
+        s.event(HappyClawSocketEvent.AgentReply(key, "", "r2b"))
+        val r2b = s.chat().messages.single { it.id == "reply-r2b" }
+        assertEquals("上下", r2b.content)
+        assertEquals(listOf("想"), r2b.steps!!.map { it.text })
+
+        // 4. Replacement run after stop commits dirty tail without leaking previous prefix into new run.
+        s.event(HappyClawSocketEvent.RunStarted(key, "r3"))
+        s.delta("text_delta", "旧")
+        s.workflows.stop()!!.join()
+        s.event(HappyClawSocketEvent.StreamEvent(key, StreamEventPayload("text_delta", text = "尾"), runId = "r3"))
+        s.event(HappyClawSocketEvent.RunStarted(key, "r4"))
+        assertEquals("旧尾", s.chat().messages.single { it.id == "reply-r3" }.content)
+        assertEquals("r4", s.chat().runId)
+        assertEquals("", s.chat().partial)
+        assertTrue(s.chat().steps.isEmpty())
+        assertTrue(s.chat().streaming)
+    }
+
+    @Test fun postStopStalePrefixNewMessageAndAgentReplyPreserveFlushedTailText() = runTest {
+        val s = live()
+        // 1. Flushed tail delta + interrupt_partial NewMessage still carrying only the committed prefix "甲".
+        s.event(HappyClawSocketEvent.RunStarted(key, "r-nm"))
+        s.delta("thinking_delta", "思")
+        s.delta("text_delta", "甲")
+        s.workflows.stop()!!.join()
+        s.event(HappyClawSocketEvent.StreamEvent(key, StreamEventPayload("text_delta", text = "乙"), runId = "r-nm"))
+        advanceTimeBy(expectedStreamWindowMs); runCurrent()
+        s.event(HappyClawSocketEvent.NewMessage(key, msg("srv-nm", 20, "甲", true, turn = "r-nm", source = "interrupt_partial")))
+        s.event(HappyClawSocketEvent.RunFinished(key, "r-nm"))
+        val nmMsg = s.chat().messages.single()
+        assertEquals("srv-nm", nmMsg.id)
+        assertEquals("甲乙", nmMsg.content)
+        assertEquals(listOf("思"), nmMsg.steps!!.map { it.text })
+
+        // 2. Flushed tail delta + AgentReply still carrying only the committed prefix "丙".
+        s.event(HappyClawSocketEvent.RunStarted(key, "r-ar"))
+        s.delta("thinking_delta", "想")
+        s.delta("text_delta", "丙")
+        s.workflows.stop()!!.join()
+        s.event(HappyClawSocketEvent.StreamEvent(key, StreamEventPayload("text_delta", text = "丁"), runId = "r-ar"))
+        advanceTimeBy(expectedStreamWindowMs); runCurrent()
+        s.event(HappyClawSocketEvent.AgentReply(key, "丙", "r-ar"))
+        s.event(HappyClawSocketEvent.RunFinished(key, "r-ar"))
+        val arMsg = s.chat().messages.single { it.id == "reply-r-ar" }
+        assertEquals("丙丁", arMsg.content)
+        assertEquals(listOf("想"), arMsg.steps!!.map { it.text })
+    }
+
+    @Test fun finishedThenPersistedInterruptKeepsBufferedTail() = runTest {
+        checkFinishedThenPersisted(flushTimer = false)
+    }
+
+    @Test fun finishedThenPersistedInterruptKeepsFlushedTail() = runTest {
+        checkFinishedThenPersisted(flushTimer = true)
+    }
+
+    private suspend fun TestScope.checkFinishedThenPersisted(flushTimer: Boolean) {
+        val s = live()
+        s.event(HappyClawSocketEvent.RunStarted(key, "r"))
+        s.delta("thinking_delta", "分析")
+        s.delta("text_delta", "甲")
+        s.workflows.stop()!!.join()
+        assertEquals("甲", s.chat().messages.single().content)
+        s.event(HappyClawSocketEvent.StreamEvent(key, StreamEventPayload("text_delta", text = "乙"), "r"))
+        if (flushTimer) { advanceTimeBy(expectedStreamWindowMs); runCurrent() }
+        s.event(HappyClawSocketEvent.RunFinished(key, "r"))
+        val finished = s.chat().messages.single()
+        assertEquals("甲乙", finished.content)
+        assertEquals("分析", finished.steps!!.single().text)
+        val row = msg("db", 20, "甲", true, "r", "interrupt_partial").copy(hasTrace = true)
+        s.event(HappyClawSocketEvent.NewMessage(key, row))
+        val expected = row.copy(content = "甲乙", steps = finished.steps)
+        assertEquals(listOf(expected), s.chat().messages)
+        // The delayed history refresh and a repeated socket delivery carry the same prefix.
+        api.page = HappyClawApiClient.MessagesPage(listOf(row), false)
+        advanceUntilIdle()
+        assertEquals(listOf(expected), s.chat().messages)
+        s.event(HappyClawSocketEvent.NewMessage(key, row))
+        assertEquals(listOf(expected), s.chat().messages)
+        assertNull(s.chat().runId)
+        assertFalse(s.chat().streaming)
+        assertEquals("", s.chat().partial)
+    }
+
+    @Test fun immediateHistoryAfterStopAdoptsServerIdWithoutTruncatingTheReply() = runTest {
+        val s = live()
+        s.event(HappyClawSocketEvent.RunStarted(key, "r"))
+        s.delta("text_delta", "甲")
+        s.workflows.stop()!!.join()
+        s.delta("text_delta", "乙")
+        val row = msg("db", 20, "甲", true, "r", "interrupt_partial")
+        api.page = HappyClawApiClient.MessagesPage(listOf(row), false)
+        s.event(HappyClawSocketEvent.RunFinished(key, "r"))
+        assertEquals("db", s.chat().messages.single().id)
+        assertEquals("甲乙", s.chat().messages.single().content)
+        val longer = row.copy(content = "甲乙丙")
+        s.event(HappyClawSocketEvent.NewMessage(key, longer))
+        advanceUntilIdle()
+        assertEquals("甲乙丙", s.chat().messages.single().content)
+        val corrected = row.copy(content = "甲", sourceKind = "sdk_final")
+        s.event(HappyClawSocketEvent.NewMessage(key, corrected))
+        assertEquals("甲", s.chat().messages.single().content)
+        assertEquals("sdk_final", s.chat().messages.single().sourceKind)
+    }
+
+    @Test fun historyBetweenStopAndFinishKeepsOneServerRowAcrossLateAgentReply() = runTest {
+        val s = live()
+        s.event(HappyClawSocketEvent.RunStarted(key, "r"))
+        s.delta("text_delta", "甲")
+        s.workflows.stop()!!.join()
+        val row = msg("db", 20, "甲", true, "r", "interrupt_partial")
+        api.page = HappyClawApiClient.MessagesPage(listOf(row), false)
+        s.workflows.loadSession()!!.join()
+        assertEquals("db", s.chat().messages.single().id)
+        s.delta("text_delta", "乙")
+        s.event(HappyClawSocketEvent.RunFinished(key, "r"))
+        assertEquals("甲乙", s.chat().messages.single().content)
+        s.event(HappyClawSocketEvent.AgentReply(key, "甲", "r"))
+        assertEquals("db", s.chat().messages.single().id)
+        assertEquals("甲乙", s.chat().messages.single().content)
+    }
+
+    @Test fun lateStoppedReplyCannotFinishOrBorrowStepsFromReplacementRun() = runTest {
+        val s = live()
+        s.event(HappyClawSocketEvent.RunStarted(key, "old"))
+        s.delta("text_delta", "甲")
+        s.workflows.stop()!!.join()
+        s.delta("text_delta", "乙")
+        s.event(HappyClawSocketEvent.RunFinished(key, "old"))
+        s.event(HappyClawSocketEvent.AgentReply(key, "甲", "old"))
+        assertEquals("甲乙", s.chat().messages.single().content)
+        s.event(HappyClawSocketEvent.NewMessage(key, msg("question", 21)))
+        s.event(HappyClawSocketEvent.RunStarted(key, "new"))
+        s.delta("thinking_delta", "新思考")
+        s.delta("text_delta", "甲新")
+        s.event(HappyClawSocketEvent.NewMessage(key, msg("db", 20, "甲", true, "old", "interrupt_partial")))
+        assertEquals(listOf("db", "question"), s.chat().messages.map { it.id })
+        assertEquals("甲乙", s.chat().messages.first().content)
+        assertTrue(s.chat().messages.first().steps.isNullOrEmpty())
+        assertEquals("new", s.chat().runId)
+        assertTrue(s.chat().streaming)
+        assertEquals("甲新", s.chat().partial)
+        assertEquals("新思考", s.chat().steps.single().text)
+        s.event(HappyClawSocketEvent.RunFinished(key, "new"))
+        assertEquals("甲新", s.chat().messages.single { it.turnId == "new" }.content)
+    }
+
+    @Test fun interruptMergeRequiresMatchingReplyAndAcceptsRewrittenContent() {
+        val old = msg("reply-r", 20, "甲乙", true, "r", "interrupt_partial")
+        val prefix = old.copy(id = "db", content = "甲")
+        assertEquals("甲乙", mergeMessage(prefix.copy(content = " "), old).content)
+        assertEquals("甲乙", mergeMessage(prefix.copy(content = ""), old).content)
+        assertEquals("重写", mergeMessage(prefix.copy(content = "重写"), old).content)
+        assertEquals("甲", mergeMessage(prefix.copy(turnId = "other"), old).content)
+        assertEquals("甲", mergeMessage(prefix.copy(turnId = null), old).content)
+        assertEquals("甲", mergeMessage(prefix.copy(chatJid = "$ws#agent:s2"), old).content)
+        assertEquals("甲", mergeMessage(prefix.copy(isFromMe = false), old).content)
+    }
+
+    @Test fun failedOrCancelledStopLeavesPendingFrameIntactAndAllowsRetry() = runTest {
+        val s = live()
+        s.event(HappyClawSocketEvent.RunStarted(key, "run"))
+        s.delta("text_delta", "A")
+        s.delta("text_delta", "B")
+        api.beforeStop = { awaitCancellation() }
+        val cancelled = s.workflows.stop()!!
+        cancelled.cancelAndJoin()
+        assertTrue(cancelled.isCancelled)
+        assertFalse("stop:$key" in s.state.value.workflow.busy)
+        api.beforeStop = { throw IOException("offline") }
+        s.workflows.stop()!!.join()
+        assertEquals("offline", s.state.value.workflow.error)
+        assertFalse("stop:$key" in s.state.value.workflow.busy)
+        assertEquals("A", s.chat().partial)
+        advanceTimeBy(expectedStreamWindowMs); runCurrent()
+        assertEquals("AB", s.chat().partial)
+        assertTrue(s.chat().streaming)
+        api.beforeStop = {}
+        s.workflows.stop()!!.join()
+        assertEquals("AB", s.chat().messages.single().content)
+    }
+
+    @Test fun lateStopOrClearCannotFinishAReplacementRun() = runTest {
+        for (clear in listOf(false, true)) {
+            val s = live()
+            s.event(HappyClawSocketEvent.RunStarted(key, "old"))
+            s.delta("text_delta", "old")
+            val gate = CompletableDeferred<Unit>()
+            val request = if (clear) {
+                api.beforeSend = { gate.await() }
+                api.sendResponse = MessageCreateResponse(cleared = true)
+                s.workflows.send("/clear")!!
+            } else {
+                api.beforeStop = { gate.await() }
+                s.workflows.stop()!!
+            }
+            s.event(HappyClawSocketEvent.RunStarted(key, "new"))
+            s.delta("text_delta", "new")
+            gate.complete(Unit)
+            request.join()
+            advanceTimeBy(expectedStreamWindowMs); runCurrent()
+            assertEquals("new", s.chat().runId)
+            assertEquals("new", s.chat().partial)
+            assertTrue(s.chat().streaming)
+            assertTrue(s.chat().messages.isEmpty())
+        }
+    }
+
+    @Test fun delayedSendAcknowledgementCannotReplaceOrEraseANewerCompletedRun() = runTest {
+        for (response in listOf(MessageCreateResponse(cleared = true),
+            MessageCreateResponse(messageId = "sent", disposition = "started", runId = "old"))) {
+            val s = live()
+            val gate = CompletableDeferred<Unit>()
+            api.beforeSend = { gate.await() }
+            api.sendResponse = response
+            val send = s.workflows.send(if (response.cleared == true) "/clear" else "question")!!
+            s.event(HappyClawSocketEvent.RunStarted(key, "new"))
+            s.delta("text_delta", "reply")
+            s.delta("text_delta", "!")
+            s.event(HappyClawSocketEvent.RunFinished(key, "new"))
+            gate.complete(Unit)
+            send.join()
+            assertEquals("reply!", s.chat().messages.single { it.turnId == "new" }.content)
+            assertNull(s.chat().runId)
+            assertFalse(s.chat().streaming)
+        }
+    }
+
+    @Test fun clearDiscardsOnlyItsOwnBufferedDeltasWithoutMovingOtherSessionsDeadline() = runTest {
+        val s = live()
+        val other = "$ws#agent:s2"
+        s.event(HappyClawSocketEvent.RunStarted(key, "old"))
+        s.delta("text_delta", "visible")
+        s.delta("thinking_delta", "discard")
+        s.delta("text_delta", "discard")
+        s.delta("text_delta", "keep", other)
+        advanceTimeBy(expectedStreamWindowMs - 1)
+        api.sendResponse = MessageCreateResponse(cleared = true)
+        s.workflows.send("/clear")!!.join()
+        assertEquals("", s.chat().partial)
+        assertNull(s.chat().runId)
+        assertEquals("", s.chat(other).partial)
+        advanceTimeBy(1); runCurrent()
+        assertEquals("keep", s.chat(other).partial)
+        assertEquals("", s.chat().partial)
+        assertTrue(s.chat().steps.isEmpty())
+        assertFalse(s.chat().streaming)
+    }
+
+    @Test fun restRunReplacementDoesNotReplayThePreviousRunsBufferedText() = runTest {
+        val s = live()
+        s.event(HappyClawSocketEvent.RunStarted(key, "old"))
+        s.delta("text_delta", "old")
+        s.delta("text_delta", "discard")
+        api.sendResponse = MessageCreateResponse(messageId = "sent", disposition = "started", runId = "new")
+        s.workflows.send("question")!!.join()
+        s.delta("text_delta", "answer")
+        advanceTimeBy(expectedStreamWindowMs); runCurrent()
+        assertEquals("new", s.chat().runId)
+        assertEquals("answer", s.chat().partial)
+        assertTrue(s.chat().streaming)
+    }
+
+    @Test fun resetCancelsOldFlushWithoutDisturbingNewGeneration() = runTest {
+        val updates = mutableListOf<AppState>()
+        val store = streamStore(updates)
+        store.delta("text_delta", "old")
+        store.delta("text_delta", "discard")
+        advanceTimeBy(75)
+        store.reset()
+        updates.clear()
+        store.delta("text_delta", "new")
+        store.delta("text_delta", "!")
+        advanceTimeBy(75); runCurrent()
+        assertEquals("new", updates.single().workflow.chats.getValue(key).partial)
+        advanceTimeBy(75); runCurrent()
+        assertEquals(listOf("new", "new!"), updates.map { it.workflow.chats.getValue(key).partial })
+    }
+
     @Test fun coalescedDeltasFlushBeforeSnapshotsRepliesAndErrors() = runTest {
         val s = live(); s.event(HappyClawSocketEvent.RunStarted(key, "run"))
         s.delta("thinking_delta", "thinking"); s.delta("thinking_delta", " buffered"); s.delta("text_delta", "text")
@@ -1942,7 +2483,7 @@ class WorkflowStoreTest {
         s.event(HappyClawSocketEvent.RunFinished(key, "run"))
         assertEquals("text", s.chat().messages.single().content); assertEquals("thinking buffered", s.chat().messages.single().steps!!.single().text)
         s.event(HappyClawSocketEvent.RunStarted(key, "run2")); s.delta("text_delta", "a"); s.delta("text_delta", "b")
-        advanceTimeBy(51); runCurrent(); assertEquals("ab", s.chat().partial)
+        advanceTimeBy(expectedStreamWindowMs); runCurrent(); assertEquals("ab", s.chat().partial)
         s.delta("text_delta", "c"); s.event(HappyClawSocketEvent.AgentError(key, "error"))
         assertEquals("abc", s.chat().messages.last().content); assertFalse(s.chat().streaming)
     }
@@ -1997,6 +2538,8 @@ class WorkflowStoreTest {
         val fetchedWorkspaces = mutableListOf<String>()
         var page = HappyClawApiClient.MessagesPage(emptyList(), false); var older = page
         var beforeMessages: suspend () -> Unit = {}; var before: String? = null; var beforeSequence: Long? = null; var messageCalls = 0
+        var beforeStop: suspend () -> Unit = {}
+        override suspend fun stop(ws: String, sid: String) = beforeStop()
         var beforeSend: suspend () -> Unit = {}; var sendError: Exception? = null; var sentMode: FollowUpMode? = null; var sentText: String? = null; var sentSid: String? = null; var sentImages = emptyList<OutgoingImageAttachment>()
         val clientIds = mutableListOf<String>()
         var sendService: WorkflowService? = null

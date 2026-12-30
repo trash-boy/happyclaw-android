@@ -2,6 +2,7 @@ package io.happyclaw.android
 
 import android.content.ContextWrapper
 import android.content.Intent
+import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.view.View
 import android.view.ViewTreeObserver
@@ -16,6 +17,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.LocalSaveableStateRegistry
 import androidx.compose.runtime.saveable.SaveableStateRegistry
+import androidx.compose.runtime.snapshots.Snapshot
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.ClipboardManager
 import androidx.compose.ui.platform.ComposeView
@@ -100,6 +102,124 @@ class CarVisualComponentsUiTest(private val car: Boolean, private val wide: Bool
             }
         }
         assertEquals(2, checks)
+    }
+
+    @Test fun liteIndicatorsStayStillAndContextAndRecoveryChangeImmediately() {
+        var updated by mutableStateOf(false)
+        val view = ComposeView(paparazzi.context).apply { setContent {
+            assertEquals(BuildConfig.JITUO, LocalCarLiteRender.current)
+            assertEquals(BuildConfig.JITUO, LocalReduceMotion.current)
+            CompositionLocalProvider(LocalCarLiteRender provides false, LocalSystemReduceMotion provides true) {
+                assertTrue(LocalReduceMotion.current)
+                assertFalse(LocalCarLiteRender.current)
+            }
+            HappyClawTheme(preferences.copy(textSize = HCTextSizeScale.extraLarge), carMode = car) {
+                CompositionLocalProvider(LocalCarLiteRender provides car) {
+                    assertEquals(car, LocalReduceMotion.current)
+                    assertEquals(car, Modifier.animateSizeIfEnabled() === Modifier)
+                    Column(Modifier.fillMaxSize()) {
+                        SessionRowContent(SessionInfo("id", "运行会话", status = "running"), false, {}, emptyList(),
+                            MaterialTheme.colorScheme.surface) { _, _ -> }
+                        StatusDot(true)
+                        ShimmerBadge()
+                        LoadingSkeleton()
+                        ContextRing(ContextUsage(percentage = if (updated) 95.0 else null)) {}
+                        RecoveryVisibility(!updated) { androidx.compose.material3.Text("连接失败") }
+                    }
+                }
+            }
+        } }
+        fun pixels(): IntArray {
+            val bitmap = Bitmap.createBitmap(view.width, view.height, Bitmap.Config.ARGB_8888)
+            try {
+                view.draw(Canvas(bitmap))
+                return IntArray(view.width * view.height).also {
+                    bitmap.getPixels(it, 0, view.width, 0, 0, view.width, view.height)
+                }
+            } finally { bitmap.recycle() }
+        }
+        var first = intArrayOf()
+        var checked = false
+        frames(view) { frame ->
+            if (frame == 3 && car) first = pixels()
+            if (frame != 9 && frame != 12) return@frames
+            val all = nodes(view)
+            fun described(label: String) = all.filter { it.config.getOrNull(SemanticsProperties.ContentDescription)?.contains(label) == true }
+            assertTrue(described("执行中").single().boundsInRoot.width > 0f)
+            assertEquals(2, described("正在加载").count { it.boundsInRoot.height > 0f })
+            if (car) {
+                val ring = all.mapNotNull { it.config.getOrNull(SemanticsProperties.ProgressBarRangeInfo) }.single()
+                assertEquals(if (updated) .95f else 0f, ring.current, .001f)
+                assertEquals(!updated, all.any { it.config.getOrNull(SemanticsProperties.Text)?.any { text -> text.text == "连接失败" } == true })
+                if (!updated) assertArrayEquals("Loading and running indicators should stay still", first, pixels())
+            }
+            if (frame == 9) updated = true else checked = true
+        }
+        assertTrue(checked)
+    }
+
+    @Test fun liteStreamingChatKeepsEditorCompletionAndJumpActionVisible() {
+        val base = designPreviewState()
+        val chat = ChatSessionState(streaming = true, partial = "流式回复", phase = "回复中", draft = "/cl")
+        var state by mutableStateOf(base.copy(workflow = WorkflowState(chats = mapOf(base.composerKey()!! to chat))))
+        var jumps = 0
+        val view = ComposeView(paparazzi.context).apply { setContent {
+            val scope = rememberCoroutineScope()
+            val store = remember { WorkflowStore({ null }, { scope }, { state }, { state = it(state) }, {}) }
+            HappyClawTheme(preferences.copy(textSize = HCTextSizeScale.extraLarge), carMode = car) {
+                CompositionLocalProvider(LocalCarLiteRender provides car) {
+                    Column(Modifier.fillMaxSize()) {
+                        JumpToBottomButton(onClick = { jumps++ })
+                        ChatConversation(state, store, { _, _ -> })
+                    }
+                }
+            }
+        } }
+        var stage = 0
+        var clickedAt = -1
+        frames(view) { frame ->
+            val all = nodes(view)
+            fun visible(node: SemanticsNode) {
+                val bounds = node.boundsInRoot
+                assertTrue(bounds.width > 0f && bounds.height > 0f)
+                assertTrue(bounds.left >= 0f && bounds.right <= view.width + 1f)
+                assertTrue(bounds.top >= 0f && bounds.bottom <= view.height + 1f)
+            }
+            fun labelOrNull(value: String) = all.firstOrNull { it.config.getOrNull(SemanticsProperties.Text)?.any { text -> text.text == value } == true }
+            fun label(value: String) = all.first { it.config.getOrNull(SemanticsProperties.Text)?.any { text -> text.text == value } == true }
+            fun tag(value: String) = all.firstOrNull { it.config.getOrNull(SemanticsProperties.TestTag) == value }
+            when (stage) {
+                0 -> if (frame >= 3 && labelOrNull("/clear") != null && tag("chat.autocomplete.0") != null) {
+                    visible(label("流式回复"))
+                    visible(label("回复中"))
+                    visible(label("新消息"))
+                    val editor = all.single { it.config.contains(SemanticsProperties.EditableText) }
+                    visible(editor)
+                    assertTrue(editor.config.contains(SemanticsActions.SetText))
+                    assertEquals("/cl", editor.config[SemanticsProperties.EditableText].text)
+                    visible(label("/clear"))
+                    assertTrue(tag("chat.jumpToBottom")!!.config[SemanticsActions.OnClick].action!!.invoke())
+                    assertTrue(tag("chat.autocomplete.0")!!.config[SemanticsActions.OnClick].action!!.invoke())
+                    clickedAt = frame
+                    stage = 1
+                }
+                1 -> if (frame > clickedAt) {
+                    val editor = all.single { it.config.contains(SemanticsProperties.EditableText) }
+                    if (editor.config[SemanticsProperties.EditableText].text == "/clear" && tag("chat.autocomplete.0") == null) {
+                        visible(label("流式回复"))
+                        visible(label("回复中"))
+                        visible(label("新消息"))
+                        visible(editor)
+                        assertTrue(editor.config.contains(SemanticsActions.SetText))
+                        assertEquals(1, jumps)
+                        assertEquals("/clear", editor.config[SemanticsProperties.EditableText].text)
+                        assertNull(tag("chat.autocomplete.0"))
+                        stage = 2
+                    }
+                }
+            }
+        }
+        assertEquals(2, stage)
     }
 
     @Test fun sizeWarningsAreVisibleInChatAndWorkspaceAcrossLayouts() {
@@ -649,6 +769,7 @@ class CarVisualComponentsUiTest(private val car: Boolean, private val wide: Bool
             override fun dispatchDraw(canvas: Canvas) {
                 super.dispatchDraw(canvas)
                 check(frame++)
+                Snapshot.sendApplyNotifications()
                 invalidate()
             }
         }
