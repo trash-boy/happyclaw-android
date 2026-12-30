@@ -185,7 +185,7 @@ class MainActivity : ComponentActivity() {
                             }
                         }
                         if (restOverlay) {
-                            CarRestScreen(window, model.state, state.identity) { resting = false }
+                            CarRestScreen(this@MainActivity, model.state, state.identity) { resting = false }
                         } else {
                             if (updates != null) JituoUpdateHost(updates)
                             state.pendingPairing?.let { link ->

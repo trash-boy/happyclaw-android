@@ -2,6 +2,7 @@ package io.happyclaw.android
 
 import androidx.lifecycle.DefaultLifecycleObserver
 import androidx.lifecycle.LifecycleOwner
+import io.happyclaw.domain.CarBriefingItem
 import io.happyclaw.kit.rethrowIfCancellation
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -45,6 +46,21 @@ internal data class RestTimer(
     fun cancel() = copy(remaining = 0, phase = RestPhase.Cancelled)
 }
 
+internal data class RestShift(val x: Int, val y: Int) {
+    companion object {
+        val Center = RestShift(0, 0)
+        private val path = listOf(Center, RestShift(6, 4), RestShift(-4, 6), RestShift(-6, -4), RestShift(4, -6))
+        fun at(elapsedMillis: Long) = path[((elapsedMillis.coerceAtLeast(0) / 60_000) % path.size).toInt()]
+    }
+}
+
+/** A small raw value alone cannot distinguish a dark 12-bit panel from an 8-bit one. */
+internal fun normalizedRestBrightness(normalized: Float, raw: Int, maximum: Int?): Float? = when {
+    normalized in 0f..1f -> normalized
+    maximum != null && maximum >= 255 && raw in 0..maximum -> raw.toFloat() / maximum
+    else -> null
+}
+
 internal interface RestWindow {
     var brightness: Float
     var keepAwake: Boolean
@@ -55,8 +71,12 @@ internal interface RestWindow {
 
 /** STOP, configuration changes and disposal restore the window synchronously, even mid-fade. */
 internal class RestWindowLease(private val window: RestWindow) {
-    private class Original(val brightness: Float, val awake: Boolean)
-    private class Resize(val original: Original, val brightness: Float)
+    private class Original(val brightness: Float, val awake: Boolean) {
+        var lastSystem: Float? = null
+    }
+    private class Resize(val original: Original, val brightness: Float, val alpha: Float)
+    private val alpha = MutableStateFlow(1f)
+    val contentAlpha = alpha.asStateFlow()
     private var original: Original? = null
     private var pendingResize: Resize? = null
 
@@ -70,7 +90,10 @@ internal class RestWindowLease(private val window: RestWindow) {
         try {
             setCounting(counting)
             window.enterFullscreen()
-            if (resize != null) window.brightness = resize.brightness
+            if (resize != null) {
+                window.brightness = resize.brightness
+                alpha.value = resize.alpha
+            }
             return true
         } catch (error: Exception) {
             release()
@@ -86,26 +109,39 @@ internal class RestWindowLease(private val window: RestWindow) {
         val saved = original ?: return
         val target = if (dim) 0.025f else saved.brightness
         val current = window.brightness
-        if (current == target) return
-        val system = if (current < 0 || target < 0) window.systemBrightness() else null
-        val from = if (current < 0) system else current
-        val to = if (target < 0) system else target
-        // Never raise an already darker manual setting on entry. Preserve the -1 system sentinel.
-        if (dim && from != null && from <= target) return
-        if (from != null && to != null) {
-            for (step in 1..16) {
-                delay(35)
-                if (original !== saved) return
-                window.brightness = from + (to - from) * step / 16f
-            }
+        if (current == target && alpha.value == 1f) return
+        if (current < 0 || target < 0) {
+            val reading = window.systemBrightness()?.takeIf { it in 0f..1f }
+            // Cache only for the return fade. A new dim must never rely on a stale, brighter reading.
+            if (current < 0 || reading != null) saved.lastSystem = reading
         }
-        if (original === saved) window.brightness = target
+        // Unknown scale: leave automatic brightness alone and fade only the content over black.
+        val contentOnly = alpha.value != 1f || (current < 0 && saved.lastSystem == null)
+        val from = when {
+            contentOnly -> alpha.value
+            current < 0 -> saved.lastSystem ?: return
+            else -> current
+        }
+        val to = when {
+            contentOnly -> if (dim) 0.35f else 1f
+            target < 0 -> saved.lastSystem ?: return
+            else -> target
+        }
+        if (dim && from <= to) return
+        for (step in 1..16) {
+            delay(35)
+            if (original !== saved) return
+            val value = from + (to - from) * step / 16f
+            if (contentOnly) alpha.value = value else window.brightness = value
+        }
+        if (contentOnly) alpha.value = to else window.brightness = target
     }
 
     fun release(forConfiguration: Boolean = false) {
         pendingResize = null
         val saved = original ?: return
-        if (forConfiguration) pendingResize = Resize(saved, window.brightness)
+        if (forConfiguration) pendingResize = Resize(saved, window.brightness, alpha.value)
+        alpha.value = 1f
         original = null
         try {
             window.brightness = saved.brightness
@@ -121,6 +157,9 @@ internal data class CarRestState(
     val dim: Boolean = true,
     val waking: Boolean = false,
     val error: Int? = null,
+    val shift: RestShift = RestShift.Center,
+    val summary: RestSummary? = null,
+    val loadingSummary: Boolean = false,
 )
 
 /** All commands run on Main. A new preset retires both the old fade and any pending greeting. */
@@ -129,9 +168,16 @@ internal class CarRestSession(
     private val window: RestWindowLease,
     private val elapsed: () -> Long,
     private val wall: () -> Long,
-    private val wake: suspend (Long, Long) -> Int?,
+    private val summarize: suspend (Long, Long) -> List<CarBriefingItem> = { _, _ -> emptyList() },
+    private val wake: suspend (RestSummary) -> Int?,
 ) : DefaultLifecycleObserver {
-    private fun start(minutes: Int) = wall().let { CarRestState(it, RestTimer.start(minutes, it, elapsed())) }
+    private var shiftOrigin = 0L
+    private fun start(minutes: Int): CarRestState {
+        shiftOrigin = elapsed()
+        val time = wall()
+        return CarRestState(time, RestTimer.start(minutes, time, shiftOrigin))
+    }
+    val contentAlpha = window.contentAlpha
     private val current = MutableStateFlow(start(20))
     val state = current.asStateFlow()
     val timer get() = current.value.timer
@@ -139,18 +185,36 @@ internal class CarRestSession(
     private var ticker: Job? = null
     private var fade: Job? = null
     private var greeting: Job? = null
+    private var summaryJob: Job? = null
+    private var windowAllowed = true
+
+    fun updateWindow(focused: Boolean, multiWindow: Boolean) {
+        val allowed = focused && !multiWindow
+        if (allowed == windowAllowed) return
+        windowAllowed = allowed
+        if (!allowed) {
+            fade?.cancel()
+            fade = null
+            window.release() // Also discard any pending resize snapshot.
+        } else if (ticker != null) {
+            reacquireWindow()
+            adjustBrightness()
+        }
+    }
 
     fun releaseWindow() = window.release(forConfiguration = true)
 
     fun reacquireWindow() {
-        if (ticker == null || timer.phase == RestPhase.Cancelled) return
+        if (!windowAllowed || ticker == null || timer.phase == RestPhase.Cancelled) return
         window.acquire(counting = timer.phase != RestPhase.Finished || waking)
     }
 
     override fun onStart(owner: LifecycleOwner) {
         if (ticker != null || timer.phase == RestPhase.Cancelled) return
-        window.acquire(counting = timer.phase != RestPhase.Finished || waking)
-        adjustBrightness()
+        if (windowAllowed) {
+            window.acquire(counting = timer.phase != RestPhase.Finished || waking)
+            adjustBrightness()
+        }
         restartTicker()
     }
 
@@ -169,6 +233,8 @@ internal class CarRestSession(
     fun preset(minutes: Int) {
         if (ticker == null) return
         mute()
+        summaryJob?.cancel()
+        summaryJob = null
         current.value = start(minutes)
         window.setCounting(true)
         adjustBrightness()
@@ -194,33 +260,65 @@ internal class CarRestSession(
 
     private fun adjustBrightness() {
         fade?.cancel()
-        fade = scope.launch { window.fade(current.value.dim) }
+        if (windowAllowed) fade = scope.launch { window.fade(current.value.dim) }
     }
 
     private fun update(next: RestTimer, now: Long) {
         val time = wall()
         if (next.phase != RestPhase.Finished || timer.phase == RestPhase.Finished) {
-            current.value = current.value.copy(time = time, timer = next)
+            val shift = if (next.phase == RestPhase.Finished) RestShift.Center else RestShift.at(now - shiftOrigin)
+            current.value = current.value.copy(time = time, timer = next, shift = shift)
             return
         }
         val endedAt = time - (now - next.deadline)
-        current.value = CarRestState(time, next, dim = false, waking = true)
+        current.value = CarRestState(time, next, dim = false, loadingSummary = true)
         adjustBrightness()
-        greeting = scope.launch {
+        // Muting during the fade or TTS startup must not cancel the readable summary.
+        summaryJob = scope.launch {
+            try {
+                val summary = RestSummary(next.enteredAt, endedAt, summarize(next.enteredAt, endedAt))
+                ensureActive()
+                if (timer === next) current.value = current.value.copy(summary = summary)
+            } catch (error: Exception) {
+                error.rethrowIfCancellation()
+                // A missing summary after loading displays a distinct error, never an empty inbox.
+            } finally {
+                if (timer === next) current.value = current.value.copy(loadingSummary = false)
+            }
+        }
+        playSummary()
+    }
+
+    fun replay() {
+        if (ticker == null || timer.phase != RestPhase.Finished || waking || current.value.summary == null) return
+        current.value = current.value.copy(error = null)
+        playSummary()
+    }
+
+    private fun playSummary() {
+        current.value = current.value.copy(waking = true)
+        window.setCounting(true)
+        // Install the job before it can finish synchronously on Main.immediate. A replay may
+        // use the very same timer while a muted playback is still unwinding.
+        val job = scope.launch(start = CoroutineStart.LAZY) {
             try {
                 fade?.join()
+                summaryJob?.join()
                 ensureActive()
-                val result = wake(next.enteredAt, endedAt)
+                val summary = current.value.summary ?: return@launch
+                val result = wake(summary)
                 ensureActive()
-                if (timer === next) current.value = current.value.copy(error = result)
+                if (greeting === coroutineContext.job) current.value = current.value.copy(error = result)
             } catch (error: Exception) {
                 error.rethrowIfCancellation()
                 ensureActive()
-                if (timer === next) current.value = current.value.copy(error = R.string.reply_speech_unavailable)
+                if (greeting === coroutineContext.job) current.value = current.value.copy(error = R.string.reply_speech_unavailable)
             } finally {
-                if (timer === next && waking) finishWake()
+                if (greeting === coroutineContext.job) finishWake()
             }
         }
+        greeting = job
+        job.start()
     }
 
     private fun finishWake() {
@@ -246,7 +344,9 @@ internal class CarRestSession(
     }
 
     fun cancel() {
-        current.value = current.value.copy(timer = timer.cancel())
+        current.value = current.value.copy(timer = timer.cancel(), loadingSummary = false, summary = null)
+        summaryJob?.cancel()
+        summaryJob = null
         detach()
     }
 }

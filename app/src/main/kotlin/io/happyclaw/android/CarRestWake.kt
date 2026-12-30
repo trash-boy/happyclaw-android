@@ -11,14 +11,19 @@ internal fun AppState.restBriefing(start: Long, end: Long) = CarCommuteBriefingB
     workflow.chats.values.asSequence().flatMap { it.messages }.asIterable(),
 )
 
-/** Keep the transient interruption short even after a busy lunch break. */
-internal fun Context.restWakeLines(items: List<CarBriefingItem>): List<String> {
-    if (items.isEmpty()) return listOf(getString(R.string.rest_empty))
+/** Freeze only the four highlights needed by the card and every playback of this interval. */
+internal class RestSummary(val enteredAt: Long, val endedAt: Long, items: List<CarBriefingItem>) {
+    val total = items.size
     val highlights = items.take(4)
+    val more = total - highlights.size
+}
+
+internal fun Context.restWakeLines(summary: RestSummary): List<String> {
+    if (summary.total == 0) return listOf(getString(R.string.rest_empty))
     return buildList {
-        add(getString(R.string.rest_greeting, items.size))
-        highlights.forEach { add(it.speech) }
-        if (items.size > highlights.size) add(getString(R.string.rest_more, items.size - highlights.size))
+        add(getString(R.string.rest_greeting, summary.total))
+        summary.highlights.forEach { add(it.speech) }
+        if (summary.more > 0) add(getString(R.string.rest_more, summary.more))
     }
 }
 

@@ -30,6 +30,20 @@ class CarCommuteBriefingBuilderTest {
         assertTrue(pending(start - 1).isEmpty())
     }
 
+    @Test fun restIncludesAnswersExactlyLikeBuildButExcludesResolvedAndOutOfWindowQuestions() {
+        val end = java.time.Instant.parse(late).toEpochMilli()
+        val question = WorkItem("q", "选择方案", status = "open", stage = "answer", updatedAt = late)
+        val waiting = question.copy(id = "w", title = "补充信息", status = "waiting_human")
+        val work = listOf(question, waiting, question.copy(id = "atStart", title = "旧问题", updatedAt = early),
+            question.copy(id = "resolved", title = "已答", updatedAt = "2026-01-02T00:59:00Z"),
+            question.copy(id = "resolved", stage = "working"),
+            question.copy(id = "ended", title = "已结束", status = "completed"),
+            question.copy(id = "invalid", title = "无时间", updatedAt = null))
+        val digest = builder.duringRest(end - 3_600_000, end, work, emptyList(), emptyMap(), emptyList())
+        assertEquals(listOf("选择方案", "补充信息"), digest.map { it.title })
+        assertEquals(builder.build(workItems = listOf(question, waiting)), digest)
+    }
+
     @Test fun restUsesCompletionTimeAndDoesNotReviveMutedOrOldRunsThroughTimeline() {
         val end = java.time.Instant.parse(late).toEpochMilli()
         val run = AutomationRunRecord("new", "success", early, late, "**任务完成**")

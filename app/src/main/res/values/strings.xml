@@ -348,6 +348,9 @@
     <string name="rest_paused">已暂停 %1$s</string>
     <string name="rest_finished">小憩结束</string>
     <string name="rest_mute">轻触任意位置静音</string>
+    <string name="rest_summary_loading">正在整理小憩期间的动态…</string>
+    <string name="rest_summary_failed">暂时无法整理摘要，请在平台中心查看。</string>
+    <string name="rest_replay">重播摘要</string>
     <string name="rest_empty">小憩结束，期间无紧急事项</string>
     <string name="rest_greeting">小憩结束，慢慢醒来吧。休息期间有 %1$d 条新动态。</string>
     <string name="rest_more">还有 %1$d 条，请在平台中心查看。</string>

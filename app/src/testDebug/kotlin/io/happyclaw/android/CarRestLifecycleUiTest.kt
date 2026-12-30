@@ -31,7 +31,7 @@ class CarRestLifecycleUiTest {
         var greetings = 0
         var stops = 0
         val now = { testScheduler.currentTime }
-        val session = CarRestSession(backgroundScope, RestWindowLease(window), now, now) { _, _ ->
+        val session = CarRestSession(backgroundScope, RestWindowLease(window), now, now) { _ ->
             greetings++
             try { awaitCancellation() } finally { stops++ }
         }
@@ -110,7 +110,7 @@ class CarRestLifecycleUiTest {
         }
         val window = CarRestSessionTest.Window(brightness = 0.35f, keepAwake = false)
         val now = { testScheduler.currentTime }
-        val session = CarRestSession(backgroundScope, RestWindowLease(window), now, now) { _, _ -> null }
+        val session = CarRestSession(backgroundScope, RestWindowLease(window), now, now) { _ -> null }
         var configuration by mutableStateOf(Configuration(paparazzi.context.resources.configuration).apply {
             screenWidthDp = 1280
             uiMode = Configuration.UI_MODE_NIGHT_NO
