@@ -190,6 +190,24 @@ class CarBriefingPlayerTest {
         player.dispose()
     }
 
+    @Test fun manualNavigationOrSpeedDuringWarmupPromotesAutoplayPastWindowFocusLoss() = runTest {
+        for (action in listOf("next", "rate")) {
+            val focus = FakeSpeechFocus()
+            val voice = Voice().apply { ready = CompletableDeferred() }
+            val player = CarBriefingPlayer(cards, this, CarAudioCoordinator(focus)) { voice }
+            player.startAutomatically(); runCurrent()
+            if (action == "next") player.next() else player.cycleRate()
+            player.onWindowFocusLost()
+            assertTrue(player.state.value.playing)
+            voice.ready.complete(true); runCurrent()
+            assertEquals(if (action == "next") listOf("收件") else listOf("晨报"), voice.spoken)
+            assertEquals(if (action == "next") 1 else 0, player.state.value.index)
+            assertEquals(if (action == "rate") 1.25f else 1f, player.state.value.rate)
+            player.dispose()
+            assertEquals(1, focus.releases)
+        }
+    }
+
     @Test fun autoplayRequiresAllThreeConditionsAndNeverRetriesOnResumeOrRecordingEnd() {
         for (resumed in listOf(true, false)) for (focused in listOf(true, false)) for (recording in listOf(true, false)) {
             val gate = BriefingAutoPlay()

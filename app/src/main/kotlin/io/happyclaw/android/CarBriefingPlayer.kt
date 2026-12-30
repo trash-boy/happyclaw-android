@@ -57,12 +57,14 @@ internal class CarBriefingPlayer(
 
     private fun select(index: Int) {
         if (disposed || index !in items.indices) return
+        awaitingAutoStart = false
         if (state.value.playing) play(index)
         else playback.value = state.value.copy(index = index, completed = false, error = null)
     }
 
     fun cycleRate() {
         if (disposed || items.isEmpty()) return
+        awaitingAutoStart = false
         val current = state.value
         val rate = when (current.rate) { 1f -> 1.25f; 1.25f -> 1.5f; else -> 1f }
         playback.value = current.copy(rate = rate)
