@@ -1,6 +1,8 @@
 package io.happyclaw.android
 
+import android.app.Activity
 import android.media.AudioRecord
+import android.speech.RecognizerIntent
 import androidx.lifecycle.Lifecycle
 import io.happyclaw.kit.*
 import java.io.File
@@ -126,6 +128,43 @@ class CarDictationTest {
             CarDictationEngine.DemoFallback,
             resolveCarDictationEngine(hasSystemSpeechRecognizer = false, preferBuiltInRecording = true, isDemo = true),
         )
+    }
+
+    @Test fun systemSpeechErrorsOfferBuiltInWithoutRecordingOrAppendingUntilConfirmed() = runTest {
+        val app = signedInStore()
+        val store = app.workflows
+        val recorder = FakeCarAudioRecorder(createTempAudioFile())
+        val offered = mutableListOf<Int>()
+        val notices = mutableListOf<Int>()
+        val controller = CarDictationSessionController(store, recorder, newControllerScope(),
+            { app.state.value.composerKey() }, { "zh" }, { fail() }, { notices += it }, { fail(it) },
+            ioDispatcher = StandardTestDispatcher(testScheduler))
+        val epoch = store.generation
+        fun result(code: Int, words: String?) = controller.onSystemSpeechResult(key, epoch, code, words) { offered += it }
+        result(Activity.RESULT_CANCELED, "杂音")
+        result(RecognizerIntent.RESULT_NETWORK_ERROR, "杂音")
+        result(RecognizerIntent.RESULT_AUDIO_ERROR, null)
+        result(Activity.RESULT_OK, null)
+        result(Activity.RESULT_OK, "  \n ")
+        assertEquals(listOf(R.string.car_voice_system_cancelled, R.string.car_voice_system_failed,
+            R.string.car_voice_system_failed, R.string.car_voice_system_empty, R.string.car_voice_system_empty), offered)
+        assertEquals(0, recorder.startCalls)
+        assertEquals("", app.state.value.activeChat().draft)
+        assertEquals(CarDictationPhase.Idle, controller.uiState.value.phase)
+        controller.requestRecording(key, epoch)
+        runCurrent()
+        assertEquals(CarDictationPhase.Disclosure, controller.uiState.value.phase)
+        controller.cancel()
+        result(Activity.RESULT_OK, "  正常结果  ")
+        assertEquals("正常结果", app.state.value.activeChat().draft)
+        app.selectSession(ws, "s2")
+        result(Activity.RESULT_OK, "过期")
+        result(Activity.RESULT_CANCELED, null)
+        controller.onSystemSpeechResult("$ws#agent:s2", epoch - 1, Activity.RESULT_OK, null) { fail() }
+        assertEquals(List(3) { R.string.car_voice_changed }, notices)
+        assertEquals(5, offered.size)
+        assertEquals("", app.state.value.activeChat().draft)
+        assertEquals(0, api.sendCalls)
     }
 
     @Test

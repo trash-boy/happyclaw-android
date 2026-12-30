@@ -214,7 +214,7 @@ class CarDictationViewportTest(private val viewportWidth: Int, private val dark:
         val queue = PendingDictationQueue(dir)
         queue.reset(ServerCredentials("https://claw.example", "alice", "tok"))
         kotlinx.coroutines.test.runTest {
-            assertTrue(queue.enqueue(dir.resolve("test.wav").apply { writeBytes(byteArrayOf(1)) }))
+            assertTrue(queue.enqueue(dir.resolve("test.wav").apply { writeBytes(byteArrayOf(1)) }, "ws#agent:s1"))
         }
         val scope = TestScope()
         val service = CarDictationTest.DictationFakeService()
@@ -225,8 +225,13 @@ class CarDictationViewportTest(private val viewportWidth: Int, private val dark:
         val mode = if (dark) HappyClawAppearanceMode.dark else HappyClawAppearanceMode.light
         val view = ComposeView(paparazzi.context).apply { setContent {
             HappyClawTheme(AppearancePreferences(appearanceMode = mode), carMode = true) {
-                Box(Modifier.fillMaxSize().padding(16.dp)) {
-                    PendingDictationBar(store, state.composerKey(), store.generation, connected.value, supported.value)
+                val scale = if (viewportWidth > 720) 2f else 1f
+                CompositionLocalProvider(androidx.compose.ui.platform.LocalDensity provides androidx.compose.ui.unit.Density(1f, scale)) {
+                    Box(Modifier.fillMaxSize().padding(16.dp)) {
+                        PendingDictationBar(store, state.composerKey(), store.generation, connected.value, supported.value) { _, content ->
+                            Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { content() }
+                        }
+                    }
                 }
             }
         } }
@@ -248,7 +253,7 @@ class CarDictationViewportTest(private val viewportWidth: Int, private val dark:
                             actions.map { it.config[SemanticsProperties.TestTag] })
                         assertTrue(actions.first().config.contains(SemanticsProperties.Disabled))
                         assertFalse(actions.last().config.contains(SemanticsProperties.Disabled))
-                        assertTrue(actions.first().boundsInRoot.right <= actions.last().boundsInRoot.left)
+                        assertTrue(actions.first().boundsInRoot.right + 24 <= actions.last().boundsInRoot.left)
                         assertTrue(actions.all { it.boundsInRoot.height >= 48 && it.boundsInRoot.right <= width })
                         connected.value = true
                         checks++
@@ -271,7 +276,23 @@ class CarDictationViewportTest(private val viewportWidth: Int, private val dark:
                         assertTrue(actions.last().config[SemanticsActions.OnClick].action!!.invoke())
                         checks++
                     }
-                    16 -> {
+                    16, 22 -> {
+                        assertEquals(1, queue.count.value)
+                        val buttons = actions.associateBy { it.config[SemanticsProperties.TestTag] }
+                        assertTrue(buttons.keys.containsAll(listOf("pending_dictation.clear.cancel", "pending_dictation.clear.confirm")))
+                        assertTrue(nodes.flatMap { it.config.getOrNull(SemanticsProperties.Text).orEmpty() }
+                            .any { it.text == "清除 1 条暂存语音？" })
+                        val choice = if (frame == 17) "cancel" else "confirm"
+                        assertTrue(buttons.getValue("pending_dictation.clear.$choice").config[SemanticsActions.OnClick].action!!.invoke())
+                        checks++
+                    }
+                    19 -> {
+                        assertEquals(1, queue.count.value)
+                        assertEquals(2, actions.size)
+                        assertTrue(actions.last().config[SemanticsActions.OnClick].action!!.invoke())
+                        checks++
+                    }
+                    25 -> {
                         assertTrue(actions.isEmpty())
                         assertEquals(0, queue.count.value)
                         assertNull(service.lastAudioBytes)
@@ -282,8 +303,8 @@ class CarDictationViewportTest(private val viewportWidth: Int, private val dark:
         }
         root.addView(view)
         try {
-            paparazzi.gif(root, end = 700, fps = 30)
-            assertEquals(5, checks)
+            paparazzi.gif(root, end = 1_000, fps = 30)
+            assertEquals(8, checks)
         } finally {
             scope.cancel()
             dir.deleteRecursively()

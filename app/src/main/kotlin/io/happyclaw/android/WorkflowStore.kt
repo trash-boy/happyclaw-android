@@ -1047,8 +1047,40 @@ class WorkflowStore(
         val words = transcript.trim()
         if (words.isEmpty()) return false
         val key = dictationTarget(target, startedAtGeneration, visibleTarget) ?: return false
+        return appendTranscript(key, words)
+    }
+
+    private fun appendTranscript(key: String, words: String): Boolean {
+        if (key in retiredSessions || words.isBlank()) return false
         editComposer(key) { it.copy(draft = if (it.draft.isBlank()) words else "${it.draft} $words") }
         return true
+    }
+
+    internal suspend fun savePendingDictation(file: java.io.File, target: String, expectedGeneration: Long): Boolean {
+        if (generation != expectedGeneration || isDemo || isAudioTranscribeUnsupported) return false
+        return pendingDictations?.enqueue(file, resolveComposerTarget(target)) == true
+    }
+
+    // A queued recording may belong to a live composer that is no longer on screen.
+    // Never use cached chats alone as evidence that a session still exists.
+    internal fun pendingDictationOrigins(): Set<String> {
+        val data = state().data
+        return data.sessionsByWorkspace.sessionKeys() + promotedDrafts.keys +
+            data.workspaces.filter { data.sessionsByWorkspace[it.jid].isNullOrEmpty() }.map { "${it.jid}#draft" }
+    }
+
+    internal fun appendPendingDictation(origin: String, expectedGeneration: Long, transcript: String): Boolean {
+        if (generation != expectedGeneration) return false
+        val key = resolveComposerTarget(origin)
+        val data = state().data
+        val (ws, sid) = SessionAddress.split(key)
+        if (sid != null) {
+            if (data.sessionsByWorkspace[ws]?.any { it.id == sid } != true) return false
+        } else {
+            val workspace = key.removeSuffix("#draft")
+            if (data.workspaces.none { it.jid == workspace } || !data.sessionsByWorkspace[workspace].isNullOrEmpty()) return false
+        }
+        return appendTranscript(key, transcript.trim())
     }
 
     internal val isDemo: Boolean
@@ -1111,7 +1143,10 @@ class WorkflowStore(
                     unauthorized()
                     throw CancellationException("Dictation login expired")
                 }
-                TranscriptionCapability.TemporarilyUnavailable
+                if (e is HappyClawApiError.UnsupportedEndpoint && e.capability == ServerCapability.audioTranscribe) {
+                    unsupported(e)
+                    TranscriptionCapability.Unsupported
+                } else TranscriptionCapability.TemporarilyUnavailable
             }
             currentCoroutineContext().ensureActive()
             checkAccount()

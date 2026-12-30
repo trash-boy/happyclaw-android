@@ -6,6 +6,7 @@ import io.happyclaw.kit.rethrowIfCancellation
 import java.io.File
 import java.io.IOException
 import java.security.MessageDigest
+import java.util.Base64
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
@@ -29,7 +30,12 @@ class PendingDictationQueue internal constructor(
         const val MAX_CLOCK_SKEW = 10 * 60 * 1000L
     }
 
-    private class Entry(val file: File, val created: Long, val sequence: Long) {
+    // Keep the canonical workspace#agent:session key bound to the WAV in one atomic rename.
+    // A fixed-size fingerprint avoids path separators, filename limits and exposing raw IDs.
+    private fun originId(key: String): String = Base64.getUrlEncoder().withoutPadding()
+        .encodeToString(MessageDigest.getInstance("SHA-256").digest(key.toByteArray()))
+
+    private class Entry(val file: File, val created: Long, val sequence: Long, val origin: String?) {
         // The head unit may correct its clock backwards when cellular service returns.
         fun validAt(time: Long) = time - created in -MAX_CLOCK_SKEW until TTL
     }
@@ -57,18 +63,21 @@ class PendingDictationQueue internal constructor(
     }
 
     internal suspend fun restore(credentials: ServerCredentials) {
+        val startedAt = ++revision
         val prefix = accountKey(credentials)
         val (files, saved) = withContext(io) {
             val files = directory.listFiles().orEmpty()
             files to files.mapNotNull { file ->
-                val parts = file.nameWithoutExtension.split('_')
+                val parts = file.nameWithoutExtension.split('_', limit = 4)
                 val created = parts.getOrNull(1)?.toLongOrNull()
                 val sequence = parts.getOrNull(2)?.toLongOrNull()
-                if (parts.size == 3 && parts[0] == prefix && created != null && sequence != null &&
+                // Legacy three-part files have no trustworthy destination. Ask before writing.
+                if (parts[0] == prefix && created != null && sequence != null &&
                     file.extension == "wav" && file.isFile && file.length() > 0
-                ) Entry(file, created, sequence) else null
+                ) Entry(file, created, sequence, parts.getOrNull(3)) else null
             }.sortedBy { it.sequence }
         }
+        if (revision != startedAt) return
         revision++
         owner = prefix
         val time = now()
@@ -83,12 +92,15 @@ class PendingDictationQueue internal constructor(
         mutableCount.value = items.size
     }
 
-    internal suspend fun enqueue(source: File): Boolean {
+    internal suspend fun enqueue(source: File, target: String): Boolean {
+        currentCoroutineContext().ensureActive()
         val prefix = owner ?: return false
+        if (target.isBlank()) return false
+        val origin = originId(target)
         prune()
         val size = source.length()
         if (!source.isFile || size == 0L || (!directory.isDirectory && !directory.mkdirs())) return false
-        if (moveIntoQueue(source, prefix)) return true
+        if (moveIntoQueue(source, prefix, origin)) return true
 
         // Some head units mount cacheDir separately. Stage on the destination volume so
         // a crash during the copy cannot leave a partial WAV eligible for retry.
@@ -101,7 +113,8 @@ class PendingDictationQueue internal constructor(
                         source.inputStream().use { it.copyTo(out) }
                     }
                 }
-                if (revision != startedAt || staged.length() != size || !moveIntoQueue(staged, prefix)) return false
+                currentCoroutineContext().ensureActive()
+                if (revision != startedAt || staged.length() != size || !moveIntoQueue(staged, prefix, origin)) return false
                 source.delete()
                 true
             } finally {
@@ -112,15 +125,30 @@ class PendingDictationQueue internal constructor(
         }
     }
 
-    private fun moveIntoQueue(source: File, prefix: String): Boolean {
+    private fun moveIntoQueue(source: File, prefix: String, origin: String): Boolean {
         val created = now()
         val sequence = (entries.value.lastOrNull()?.sequence ?: 0L) + 1
-        val target = File(directory, "${prefix}_${created}_$sequence.wav")
+        val target = File(directory, "${prefix}_${created}_${sequence}_$origin.wav")
         if (!source.renameTo(target)) return false
-        val next = entries.value + Entry(target, created, sequence)
+        val next = entries.value + Entry(target, created, sequence, origin)
         next.dropLast(LIMIT).forEach { it.file.delete() }
         publish(next.takeLast(LIMIT))
         return true
+    }
+
+    internal class ClearRequest(val count: Int, val confirm: () -> Boolean)
+
+    internal fun requestClear(): ClearRequest? {
+        prune()
+        val batch = entries.value
+        if (batch.isEmpty() || busy.value) return null
+        return ClearRequest(batch.size) {
+            // Even a full queue can have replaced a recording while the dialog was up.
+            if (busy.value || entries.value !== batch) false else {
+                clear()
+                true
+            }
+        }
     }
 
     internal fun clear() {
@@ -150,12 +178,16 @@ class PendingDictationQueue internal constructor(
     }
 
     /** Snapshot the confirmed batch. A later recording needs a separate tap. */
-    internal suspend fun retry(store: WorkflowStore, target: String, generation: Long, language: String?): Int? {
+    internal suspend fun retry(
+        store: WorkflowStore, target: String, generation: Long, language: String?,
+        onBlankDiscarded: () -> Unit = {},
+        confirmCurrent: suspend (String) -> Boolean = { false },
+    ): Int? {
         if (busy.value || store.isDemo || store.isOffline || store.isAudioTranscribeUnsupported) return null
         busy.value = true
         try {
-            var failure: Int? = null
             prune()
+            val origins = store.pendingDictationOrigins().associateBy(::originId)
             for (entry in entries.value) {
                 if (entry !in entries.value) continue
                 val bytes = withContext(io) { entry.file.readBytes() }
@@ -166,15 +198,23 @@ class PendingDictationQueue internal constructor(
                 currentCoroutineContext().ensureActive()
                 prune()
                 if (entry !in entries.value) continue
-                if (result.text.isBlank()) {
-                    failure = R.string.car_voice_empty
-                    continue
+                val words = result.text.trim()
+                if (words.isNotEmpty()) {
+                    if (store.dictationTarget(target, generation, target) == null) return R.string.car_voice_changed
+                    val origin = origins[entry.origin]
+                    if (origin == null || !store.appendPendingDictation(origin, generation, words)) {
+                        val confirmed = confirmCurrent(words)
+                        currentCoroutineContext().ensureActive()
+                        prune()
+                        if (!confirmed || entry !in entries.value) continue
+                        if (!store.appendDictation(target, generation, words)) return R.string.car_voice_changed
+                    }
                 }
-                if (!store.appendDictation(target, generation, result.text)) return R.string.car_voice_changed
                 entry.file.delete()
                 publish(entries.value - entry)
+                if (words.isEmpty()) onBlankDiscarded()
             }
-            return failure
+            return null
         } catch (e: HappyClawApiError.Unauthorized) {
             return R.string.login_expired
         } catch (e: HappyClawApiError.UnsupportedEndpoint) {
