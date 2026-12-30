@@ -8,7 +8,8 @@ enum class ServerCapability {
 
     companion object {
         internal fun forRequest(method: String, path: String): ServerCapability? {
-            if (path == "/api/audio/transcribe" || path == "/api/audio/transcribe/status") return audioTranscribe
+            // A missing status route is compatible with older POST-only servers.
+            if (method == "POST" && path == "/api/audio/transcribe") return audioTranscribe
             if (path.matches(Regex("/api/credentials/apps/[^/]+/sources(?:/.*)?"))) return credentialSources
             if (path.matches(Regex("/api/credentials/apps/[^/]+/login(?:/.*)?"))) return credentialLogin
             if (path == "/api/credentials" || path.startsWith("/api/credentials/")) return credentials

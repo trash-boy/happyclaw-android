@@ -114,7 +114,7 @@ class AndroidCarRecordingInterruptionTest {
             val failures = mutableListOf<Throwable>()
             val session = AndroidWavRecordingSession(
                 AndroidAudioRecordSource(device, sdk), 16_000, 64_000, file, 1,
-                { limits++ }, { failures += it }, StandardTestDispatcher(testScheduler),
+                { limits++ }, { failures += it }, StandardTestDispatcher(testScheduler), controlDispatcher = StandardTestDispatcher(testScheduler),
             )
             runCurrent()
             assertEquals(32_000L, session.stopAndFinalize()!!.pcmBytes)
@@ -155,7 +155,7 @@ class AndroidCarRecordingInterruptionTest {
             val failures = mutableListOf<Throwable>()
             val session = AndroidWavRecordingSession(
                 AndroidAudioRecordSource(device, if (signal == "final") 35 else 29), 16_000, 64_000, file, 1,
-                { limits++ }, { failures += it }, StandardTestDispatcher(testScheduler),
+                { limits++ }, { failures += it }, StandardTestDispatcher(testScheduler), controlDispatcher = StandardTestDispatcher(testScheduler),
             )
             runCurrent()
             assertTrue(failures.single() is RecordingSilencedException)
@@ -179,7 +179,7 @@ class AndroidCarRecordingInterruptionTest {
             val result = runCatching {
                 AndroidWavRecordingSession(
                     AndroidAudioRecordSource(device, 29), 16_000, 64_000, file, 1,
-                    {}, {}, StandardTestDispatcher(testScheduler),
+                    {}, {}, StandardTestDispatcher(testScheduler), controlDispatcher = StandardTestDispatcher(testScheduler),
                 )
             }
             if (failRegistration) {

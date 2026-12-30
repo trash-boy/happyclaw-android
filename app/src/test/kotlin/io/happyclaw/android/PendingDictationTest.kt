@@ -46,8 +46,18 @@ class PendingDictationTest {
         val controller = CarDictationSessionController(store, CarDictationTest.FakeCarAudioRecorder(file),
             backgroundScope, { app.state.value.composerKey() }, { "zh" }, {}, { notices += it }, {},
             ioDispatcher = StandardTestDispatcher(testScheduler))
+        val needsDisclosure = !store.dictationUploadConfirmed
         controller.requestRecording(target, store.generation)
+        runCurrent()
+        if (needsDisclosure) {
+            assertEquals(CarDictationPhase.Disclosure, controller.uiState.value.phase)
+            assertEquals(saved.serverURL, controller.uiState.value.server)
+            controller.confirmUpload()
+        }
+        assertEquals(CarDictationPhase.AwaitingFocus, controller.uiState.value.phase)
         controller.onDialogFocusChanged(true)
+        runCurrent()
+        assertEquals(CarDictationPhase.Recording, controller.uiState.value.phase)
         controller.stopAndTranscribe()
         runCurrent()
         return controller
@@ -182,6 +192,31 @@ class PendingDictationTest {
         assertTrue(other.isFile)
     }
 
+    @Test fun onlineUploadWithQueueRetainsWavOnlyUntilSuccessOrCancellation() = runTest {
+        open()
+        val first = wav(1)
+        api.beforeTranscribe = { assertTrue(first.isFile) }
+        val completed = record(first)
+        assertEquals(1, api.statusCalls)
+        assertEquals(CarDictationPhase.Idle, completed.uiState.value.phase)
+        assertFalse(first.exists())
+        assertEquals("默认转写", app.state.value.activeChat().draft)
+        assertEquals(0, queue.count.value)
+
+        val second = wav(2)
+        api.beforeTranscribe = { awaitCancellation() }
+        val pending = record(second)
+        assertEquals(CarDictationPhase.Transcribing, pending.uiState.value.phase)
+        assertTrue(second.isFile)
+        pending.cancel()
+        runCurrent()
+        assertFalse(second.exists())
+        assertEquals(CarDictationPhase.Idle, pending.uiState.value.phase)
+        assertEquals(0, queue.count.value)
+        assertEquals("默认转写", app.state.value.activeChat().draft)
+        assertEquals(0, api.sendCalls)
+    }
+
     @Test fun networkFailureAndTimeoutPreserveOriginalWavAndRecoveryWaitsForTap() = runTest {
         open()
         store.draft("原文")
@@ -220,6 +255,7 @@ class PendingDictationTest {
         open()
         assertTrue(store.isOffline)
         record(wav(1))
+        assertEquals(0, api.statusCalls)
         assertEquals(listOf(R.string.car_voice_saved), notices)
         assertNull(retry())
         assertNull(api.lastAudioBytes)

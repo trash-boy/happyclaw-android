@@ -45,14 +45,21 @@ class CarDictationTest {
         tempDir.deleteRecursively()
     }
 
-    private fun TestScope.newControllerScope(): CoroutineScope =
-        CoroutineScope(SupervisorJob() + StandardTestDispatcher(testScheduler)).also { controllerScopes += it }
+    private lateinit var scheduler: TestCoroutineScheduler
+    private fun TestScope.newControllerScope(): CoroutineScope {
+        scheduler = testScheduler
+        return CoroutineScope(SupervisorJob() + StandardTestDispatcher(testScheduler)).also { controllerScopes += it }
+    }
 
     private fun TestScope.newStore(
         credentials: MemoryCredentials = MemoryCredentials(),
         serviceFactory: (String, String?) -> AppService = { _, _ -> api },
+        cache: File? = null,
+        clock: () -> Long = { testScheduler.currentTime },
     ): AppStore =
         AppStore(
+            dictationCacheDir = cache,
+            dictationDispatcher = StandardTestDispatcher(testScheduler),
             credentials = credentials,
             appearanceRepository = MemoryAppearance(),
             serviceFactory = serviceFactory,
@@ -68,7 +75,7 @@ class CarDictationTest {
             networkMonitor = object : NetworkMonitor {
                 override val available = MutableStateFlow(true)
             },
-            streamClock = { testScheduler.currentTime },
+            streamClock = clock,
         ).also { stores += it }
 
     private suspend fun TestScope.signedInStore(): AppStore {
@@ -81,7 +88,10 @@ class CarDictationTest {
     // Existing recording scenarios assume the dialog has already acquired input focus.
     private fun CarDictationSessionController.startRecording(target: String, generation: Long) {
         requestRecording(target, generation)
+        scheduler.runCurrent()
+        confirmUpload()
         onDialogFocusChanged(true)
+        scheduler.runCurrent()
     }
 
     private fun createTempAudioFile(pcmSize: Int = 3_200): File {
@@ -153,8 +163,13 @@ class CarDictationTest {
         assertEquals(CarDictationPhase.Recording, controller.uiState.value.phase)
         assertTrue(tempFile.exists())
 
+        val upload = CompletableDeferred<Unit>()
+        api.beforeTranscribe = { upload.await() }
         controller.stopAndTranscribe()
+        assertEquals(CarDictationPhase.Stopping, controller.uiState.value.phase)
+        runCurrent()
         assertEquals(CarDictationPhase.Transcribing, controller.uiState.value.phase)
+        upload.complete(Unit)
         advanceUntilIdle()
 
         assertEquals(CarDictationPhase.Idle, controller.uiState.value.phase)
@@ -567,6 +582,272 @@ class CarDictationTest {
         assertEquals(listOf(R.string.car_voice_changed), messages)
     }
 
+    @Test fun startupAndLogoutSweepLegacyAndDedicatedWavsButKeepActiveAndUnrelatedFiles() = runTest {
+        val active = createDictationWav(tempDir)
+        assertEquals(File(tempDir, "dictation"), active.parentFile)
+        val other = File(active.parentFile, "music.wav").apply { createNewFile() }
+        fun residue() = createDictationWav(tempDir).also(::unmarkCarDictationFileActive)
+        try {
+            val legacy = createTempAudioFile()
+            val abandoned = residue()
+            val store = newStore(cache = tempDir)
+            assertTrue(abandoned.exists())
+            runCurrent()
+            assertFalse(legacy.exists())
+            assertFalse(abandoned.exists())
+            assertTrue(active.exists())
+            store.signIn("https://claw.example", "alice", "pw")
+            advanceUntilIdle()
+            val beforeLogout = residue()
+            store.signOut()
+            assertTrue(beforeLogout.exists())
+            advanceUntilIdle()
+            assertFalse(beforeLogout.exists())
+            assertTrue(other.exists())
+            assertTrue(active.exists())
+        } finally {
+            deleteTempAudioFileQuietly(active)
+        }
+    }
+
+    @Test fun warmupAndTapShareOneStatusCheckBeforeDisclosureAndPermission() = runTest {
+        val store = signedInStore()
+        val workflow = store.workflows
+        val gate = CompletableDeferred<Unit>()
+        api.status = { gate.await(); AudioTranscribeStatus(true) }
+        val recorder = FakeCarAudioRecorder(createTempAudioFile())
+        val controller = interruptionController(store, recorder, mutableListOf())
+        val warm = async { workflow.checkTranscriptionCapability() }
+        var permissions = 0
+        controller.requestRecording(key, workflow.generation) { permissions++ }
+        runCurrent()
+        assertEquals(CarDictationPhase.Checking, controller.uiState.value.phase)
+        controller.onDialogFocusChanged(true)
+        assertEquals(0, permissions)
+        assertEquals(0, recorder.startCalls)
+        gate.complete(Unit)
+        runCurrent()
+        assertEquals(TranscriptionCapability.Available, warm.await())
+        assertEquals(CarDictationPhase.Disclosure, controller.uiState.value.phase)
+        assertEquals("https://claw.example", controller.uiState.value.server)
+        controller.cancel()
+        assertFalse(workflow.dictationUploadConfirmed)
+        controller.requestRecording(key, workflow.generation) { permissions++ }
+        runCurrent()
+        controller.confirmUpload()
+        controller.confirmUpload()
+        assertEquals(1, permissions)
+        assertEquals(0, recorder.startCalls)
+        controller.requestRecording(key, workflow.generation)
+        runCurrent()
+        assertEquals(CarDictationPhase.AwaitingFocus, controller.uiState.value.phase)
+        assertEquals(1, api.statusCalls)
+        controller.cancel()
+        store.signOut()
+        assertFalse(workflow.dictationUploadConfirmed)
+        assertEquals(TranscriptionCapability.Unknown, workflow.transcriptionCapability)
+    }
+
+    @Test fun temporaryFailureAndDisabledStatusBlockRecordingAndLegacyPostCanRecover() = runTest {
+        val store = signedInStore()
+        val workflow = store.workflows
+        val recorder = FakeCarAudioRecorder(createTempAudioFile())
+        val messages = mutableListOf<Int>()
+        var fallbacks = 0
+        val controller = CarDictationSessionController(workflow, recorder, newControllerScope(),
+            { key }, { "zh" }, { fallbacks++ }, { messages += it }, { fail(it) },
+            ioDispatcher = StandardTestDispatcher(testScheduler))
+        api.status = { delay(6_000); AudioTranscribeStatus(true) }
+        controller.requestRecording(key, workflow.generation) { fail() }
+        advanceUntilIdle()
+        assertEquals(TranscriptionCapability.TemporarilyUnavailable, workflow.transcriptionCapability)
+        assertFalse(workflow.isAudioTranscribeUnsupported)
+        assertEquals(CarDictationUiState(), controller.uiState.value)
+        api.status = { throw IOException("offline") }
+        controller.startRecording(key, workflow.generation)
+        assertEquals(TranscriptionCapability.TemporarilyUnavailable, workflow.transcriptionCapability)
+        api.status = { AudioTranscribeStatus(false) }
+        controller.startRecording(key, workflow.generation)
+        assertEquals(TranscriptionCapability.Unsupported, workflow.transcriptionCapability)
+        assertTrue(workflow.isAudioTranscribeUnsupported)
+        assertEquals(0, recorder.startCalls)
+        assertEquals(3, fallbacks)
+        assertEquals(listOf(R.string.car_voice_temporary, R.string.car_voice_temporary, R.string.car_voice_server_unsupported), messages)
+        advanceTimeBy(60_001)
+        api.status = { null }
+        controller.startRecording(key, workflow.generation)
+        assertEquals(TranscriptionCapability.Unknown, workflow.transcriptionCapability)
+        assertEquals(CarDictationPhase.Recording, controller.uiState.value.phase)
+        controller.stopAndTranscribe()
+        advanceUntilIdle()
+        assertEquals(TranscriptionCapability.Available, workflow.transcriptionCapability)
+        assertEquals("默认转写", store.state.value.activeChat().draft)
+        assertEquals(0, api.sendCalls)
+    }
+
+    @Test fun concurrentWarmupTimeoutIsSharedWithQueuedTapAndNextTapRetriesImmediately() = runTest {
+        val store = signedInStore()
+        val workflow = store.workflows
+        val recorder = FakeCarAudioRecorder(createTempAudioFile())
+        val messages = mutableListOf<Int>()
+        var fallbacks = 0
+        val controller = CarDictationSessionController(workflow, recorder, newControllerScope(),
+            { key }, { "zh" }, { fallbacks++ }, { messages += it }, { fail(it) },
+            ioDispatcher = StandardTestDispatcher(testScheduler))
+        api.status = { delay(6_000); AudioTranscribeStatus(true) }
+        val warm = async { workflow.checkTranscriptionCapability() }
+        runCurrent()
+        controller.requestRecording(key, workflow.generation) { fail() }
+        runCurrent()
+        assertEquals(CarDictationPhase.Checking, controller.uiState.value.phase)
+        advanceTimeBy(5_001)
+        runCurrent()
+        assertEquals(TranscriptionCapability.TemporarilyUnavailable, warm.await())
+        assertEquals(1, api.statusCalls)
+        assertEquals(CarDictationUiState(), controller.uiState.value)
+        assertEquals(1, fallbacks)
+        assertEquals(listOf(R.string.car_voice_temporary), messages)
+
+        // A new tap after that round immediately retries and proceeds once the server responds.
+        api.status = { AudioTranscribeStatus(true) }
+        controller.requestRecording(key, workflow.generation)
+        runCurrent()
+        assertEquals(2, api.statusCalls)
+        assertEquals(CarDictationPhase.Disclosure, controller.uiState.value.phase)
+        controller.cancel()
+
+        // If a warm-up is cancelled before finishing, a queued tap runs its own probe.
+        advanceTimeBy(60_001)
+        var calls = 0
+        api.status = { if (++calls == 1) awaitCancellation() else AudioTranscribeStatus(true) }
+        val cancelledWarm = async { workflow.checkTranscriptionCapability() }
+        runCurrent()
+        controller.requestRecording(key, workflow.generation)
+        runCurrent()
+        cancelledWarm.cancelAndJoin()
+        runCurrent()
+        assertEquals(4, api.statusCalls)
+        assertEquals(CarDictationPhase.Disclosure, controller.uiState.value.phase)
+        controller.cancel()
+    }
+
+    @Test fun queuedTapHonorsDisabledWarmupEvenIfClockMovesBackBeforeItResumes() = runTest {
+        var now = 1_000L
+        val store = newStore(clock = { now })
+        store.signIn("https://claw.example", "alice", "pw")
+        advanceUntilIdle()
+        val workflow = store.workflows
+        val recorder = FakeCarAudioRecorder()
+        val messages = mutableListOf<Int>()
+        var fallbacks = 0
+        val controller = CarDictationSessionController(workflow, recorder, newControllerScope(),
+            { key }, { "zh" }, { fallbacks++ }, { messages += it }, { fail(it) },
+            ioDispatcher = StandardTestDispatcher(testScheduler))
+        val gate = CompletableDeferred<Unit>()
+        api.status = { gate.await(); AudioTranscribeStatus(false) }
+        val warm = async {
+            val result = workflow.checkTranscriptionCapability()
+            now -= 100L
+            result
+        }
+        runCurrent()
+        controller.requestRecording(key, workflow.generation) { fail() }
+        runCurrent()
+        assertEquals(CarDictationPhase.Checking, controller.uiState.value.phase)
+        gate.complete(Unit)
+        runCurrent()
+        assertEquals(TranscriptionCapability.Unsupported, warm.await())
+        assertEquals(1, api.statusCalls)
+        assertEquals(CarDictationUiState(), controller.uiState.value)
+        assertEquals(1, fallbacks)
+        assertEquals(listOf(R.string.car_voice_server_unsupported), messages)
+        assertEquals(0, recorder.startCalls)
+    }
+
+    @Test fun cancelledAndStaleProbesCannotPoisonOrExpireAnotherAccount() = runTest {
+        val store = signedInStore()
+        val workflow = store.workflows
+        api.status = { awaitCancellation() }
+        val probe = async { workflow.checkTranscriptionCapability() }
+        runCurrent()
+        probe.cancelAndJoin()
+        assertEquals(TranscriptionCapability.Unknown, workflow.transcriptionCapability)
+        val gate = CompletableDeferred<Unit>()
+        api.status = { withContext(NonCancellable) { gate.await(); throw HappyClawApiError.Unauthorized() } }
+        val stale = async { workflow.checkTranscriptionCapability() }
+        runCurrent()
+        store.signIn("https://other.example", "bob", "pw")
+        runCurrent()
+        api.status = { AudioTranscribeStatus(true) }
+        assertEquals(TranscriptionCapability.Available, workflow.checkTranscriptionCapability())
+        gate.complete(Unit)
+        stale.join()
+        assertTrue(stale.isCancelled)
+        assertEquals(ConnectionState.connected, store.state.value.connection)
+        assertEquals(TranscriptionCapability.Available, workflow.transcriptionCapability)
+        advanceTimeBy(60_001)
+        api.status = { throw HappyClawApiError.Unauthorized() }
+        val expired = async { workflow.checkTranscriptionCapability() }
+        expired.join()
+        assertTrue(expired.isCancelled)
+        assertEquals(ConnectionState.signedOut, store.state.value.connection)
+    }
+
+    @Test fun retiredAccountCannotStartAQueuedMicrophoneOpen() = runTest {
+        val store = signedInStore()
+        val recorder = FakeCarAudioRecorder(createTempAudioFile())
+        val queued = ArrayDeque<Runnable>()
+        val audio = object : CoroutineDispatcher() {
+            override fun dispatch(context: kotlin.coroutines.CoroutineContext, block: Runnable) { queued.addLast(block) }
+        }
+        val controller = CarDictationSessionController(store.workflows, recorder, newControllerScope(),
+            { key }, { "zh" }, { fail() }, { fail() }, { fail(it) }, audioDispatcher = audio)
+        controller.startRecording(key, store.workflows.generation)
+        assertEquals(CarDictationPhase.Starting, controller.uiState.value.phase)
+        store.signOut()
+        queued.removeFirst().run()
+        runCurrent()
+        assertEquals(0, recorder.startCalls)
+        assertEquals(CarDictationUiState(), controller.uiState.value)
+    }
+
+    @Test fun focusLossAndCancelDuringDeviceStartupDiscardLateSessionAndAllowRetry() = runTest {
+        val store = signedInStore()
+        val recorder = FakeCarAudioRecorder()
+        val messages = mutableListOf<Int>()
+        val controller = interruptionController(store, recorder, messages)
+        for (loseFocus in listOf(true, false)) {
+            val file = createTempAudioFile()
+            recorder.nextFile = file
+            recorder.onStart = {
+                assertEquals(CarDictationPhase.Starting, controller.uiState.value.phase)
+                controller.stopAndTranscribe()
+                if (loseFocus) controller.onDialogFocusChanged(false) else controller.cancel()
+                controller.onDialogFocusChanged(true)
+            }
+            controller.startRecording(key, store.workflows.generation)
+            advanceUntilIdle()
+            assertEquals(CarDictationUiState(), controller.uiState.value)
+            assertEquals(1, recorder.lastSession!!.cancelCalls)
+            assertFalse(file.exists())
+            assertNull(api.lastAudioBytes)
+        }
+        recorder.onStart = {}
+        controller.requestRecording(key, store.workflows.generation)
+        runCurrent()
+        controller.onDialogFocusChanged(true)
+        assertEquals(CarDictationPhase.Starting, controller.uiState.value.phase)
+        controller.cancel()
+        runCurrent()
+        assertEquals(2, recorder.startCalls)
+        recorder.nextFile = createTempAudioFile()
+        controller.startRecording(key, store.workflows.generation)
+        assertEquals(CarDictationPhase.Recording, controller.uiState.value.phase)
+        assertEquals(listOf(R.string.car_voice_interrupted), messages)
+        controller.cancel()
+        runCurrent()
+    }
+
     @Test
     fun cleanupStaleCarDictationFilesOnlyDeletesDictationTempFiles() {
         val stale1 = File(tempDir, "${CAR_DICTATION_TEMP_PREFIX}1$CAR_DICTATION_TEMP_SUFFIX").apply { writeBytes(byteArrayOf(1)) }
@@ -767,6 +1048,8 @@ class CarDictationTest {
                 maxDurationSeconds: Int,
                 onMaxDurationReached: () -> Unit,
                 onRecordingFailed: (Throwable) -> Unit,
+                checkActive: () -> Unit,
+                onQuietPcm: () -> Unit,
             ): AudioRecordingSession {
                 return AndroidWavRecordingSession(
                     audioSource = failingSource,
@@ -838,7 +1121,66 @@ class CarDictationTest {
         onNotifyMessage = { messages += it },
         onNotifyDetail = { fail(it) },
         ioDispatcher = io,
+        audioDispatcher = StandardTestDispatcher(testScheduler),
     )
+
+    @Test fun focusLossDuringPreflightSilentlyDiscardsLateStatusAndAllowsRetry() = runTest {
+        val store = signedInStore()
+        val workflow = store.workflows
+        val recorder = FakeCarAudioRecorder()
+        val messages = mutableListOf<Int>()
+        val controller = interruptionController(store, recorder, messages)
+        val gate = CompletableDeferred<Unit>()
+        api.status = { withContext(NonCancellable) { gate.await(); AudioTranscribeStatus(false) } }
+        controller.requestRecording(key, workflow.generation) { fail("Unexpected permission request") }
+        runCurrent()
+        assertEquals(1, api.statusCalls)
+        controller.onDialogFocusChanged(false) // Initial attachment, before the dialog gains focus.
+        assertEquals(CarDictationPhase.Checking, controller.uiState.value.phase)
+        controller.onDialogFocusChanged(true)
+        controller.onDialogFocusChanged(false)
+        assertEquals(CarDictationUiState(), controller.uiState.value)
+        gate.complete(Unit)
+        advanceUntilIdle()
+        controller.onDialogFocusChanged(true)
+        assertEquals(CarDictationUiState(), controller.uiState.value)
+        assertEquals(TranscriptionCapability.Unknown, workflow.transcriptionCapability)
+        assertFalse(workflow.dictationUploadConfirmed)
+        assertTrue(messages.isEmpty())
+        assertEquals(0, recorder.startCalls)
+
+        api.status = { AudioTranscribeStatus(true) }
+        controller.requestRecording(key, workflow.generation)
+        runCurrent()
+        assertEquals(2, api.statusCalls)
+        assertEquals(CarDictationPhase.Disclosure, controller.uiState.value.phase)
+        controller.cancel()
+    }
+
+    @Test fun disclosureDismissedByFocusLossOrBackgroundingNeverGrantsConsent() = runTest {
+        val store = signedInStore()
+        val workflow = store.workflows
+        val recorder = FakeCarAudioRecorder()
+        val messages = mutableListOf<Int>()
+        val controller = interruptionController(store, recorder, messages)
+        for (event in listOf(null, Lifecycle.Event.ON_PAUSE, Lifecycle.Event.ON_STOP)) {
+            controller.requestRecording(key, workflow.generation) { fail("Unexpected permission request") }
+            runCurrent()
+            assertEquals(CarDictationPhase.Disclosure, controller.uiState.value.phase)
+            controller.onDialogFocusChanged(true)
+            if (event == null) controller.onDialogFocusChanged(false) else controller.onHostLifecycleEvent(event)
+            assertEquals(CarDictationUiState(), controller.uiState.value)
+            controller.confirmUpload()
+            controller.onHostLifecycleEvent(Lifecycle.Event.ON_RESUME)
+            controller.onDialogFocusChanged(true)
+            advanceUntilIdle()
+            assertFalse(workflow.dictationUploadConfirmed)
+            assertEquals(CarDictationUiState(), controller.uiState.value)
+            assertEquals(0, recorder.startCalls)
+            assertNull(api.lastAudioBytes)
+            assertTrue(messages.isEmpty())
+        }
+    }
 
     @Test
     fun dialogHandoffStartsOnceAndExternalFocusLossNeverRestartsOnReturn() = runTest {
@@ -848,6 +1190,8 @@ class CarDictationTest {
         val messages = mutableListOf<Int>()
         val controller = interruptionController(store, recorder, messages)
         controller.requestRecording(key, store.workflows.generation)
+        runCurrent()
+        controller.confirmUpload()
         controller.onDialogFocusChanged(false)
         controller.onHostLifecycleEvent(Lifecycle.Event.ON_RESUME)
         advanceTimeBy(500)
@@ -861,6 +1205,7 @@ class CarDictationTest {
         assertTrue(messages.isEmpty())
         controller.onDialogFocusChanged(false) // Adjacent split window, no lifecycle event.
         assertEquals(CarDictationUiState(), controller.uiState.value)
+        runCurrent()
         assertFalse(file.exists())
         controller.onDialogFocusChanged(true)
         controller.onHostLifecycleEvent(Lifecycle.Event.ON_PAUSE)
@@ -880,6 +1225,8 @@ class CarDictationTest {
         val messages = mutableListOf<Int>()
         val controller = interruptionController(store, recorder, messages)
         controller.requestRecording(key, store.workflows.generation)
+        runCurrent()
+        controller.confirmUpload()
         controller.onDialogFocusChanged(false)
         advanceUntilIdle()
         controller.onDialogFocusChanged(true)
@@ -902,6 +1249,7 @@ class CarDictationTest {
             val previousFailure = recorder.lastOnRecordingFailed!!
             val previousLimit = recorder.lastOnMaxDuration
             controller.onHostLifecycleEvent(event)
+            runCurrent()
             assertFalse(file.exists())
             assertEquals(1, recorder.lastSession!!.cancelCalls)
             assertEquals(CarDictationUiState(), controller.uiState.value)
@@ -913,6 +1261,7 @@ class CarDictationTest {
             assertEquals(CarDictationPhase.Recording, controller.uiState.value.phase)
             controller.cancel()
             controller.cancel()
+            runCurrent()
             assertEquals(1, recorder.lastSession!!.cancelCalls)
         }
         advanceUntilIdle()
@@ -940,7 +1289,8 @@ class CarDictationTest {
         recorder.lastSession!!.beforeFinalize = { gate.await() }
         advanceTimeBy(60_000)
         runCurrent()
-        assertEquals(CarDictationPhase.Transcribing, controller.uiState.value.phase)
+        assertEquals(CarDictationPhase.Stopping, controller.uiState.value.phase)
+        assertNull(api.lastAudioBytes)
         recorder.lastOnRecordingFailed!!(RecordingSilencedException())
         gate.complete(Unit)
         advanceUntilIdle()
@@ -1018,6 +1368,7 @@ class CarDictationTest {
         var startError: Exception? = null,
     ) : CarAudioRecorder {
         var startCalls = 0
+        var onStart: () -> Unit = {}
         var lastSession: FakeSession? = null
         lateinit var lastOnMaxDuration: () -> Unit
         var lastOnRecordingFailed: ((Throwable) -> Unit)? = null
@@ -1026,8 +1377,12 @@ class CarDictationTest {
             maxDurationSeconds: Int,
             onMaxDurationReached: () -> Unit,
             onRecordingFailed: (Throwable) -> Unit,
+            checkActive: () -> Unit,
+            onQuietPcm: () -> Unit,
         ): AudioRecordingSession {
+            checkActive()
             startCalls++
+            onStart()
             startError?.let { throw it }
             lastOnMaxDuration = onMaxDurationReached
             lastOnRecordingFailed = onRecordingFailed
@@ -1068,6 +1423,12 @@ class CarDictationTest {
         var loginOutcome: LoginOutcome.Authenticated = LoginOutcome.Authenticated(UserPublic("u", username), token)
         var meError: Exception? = null
         var sendCalls = 0
+        var statusCalls = 0
+        var status: suspend () -> AudioTranscribeStatus? = { AudioTranscribeStatus(true) }
+        override suspend fun audioTranscribeStatus(): AudioTranscribeStatus? {
+            statusCalls++
+            return status()
+        }
         var beforeTranscribe: suspend () -> Unit = {}
         var transcribeError: Exception? = null
         var transcribeResponse = AudioTranscribeResponse(text = "默认转写")

@@ -34,6 +34,8 @@ import java.nio.file.Files
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.test.TestScope
+import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.advanceUntilIdle
 import org.junit.Assert.*
@@ -74,7 +76,7 @@ class CarDictationViewportTest(private val viewportWidth: Int, private val dark:
     @Test fun recordingControlsFitAndStayDismissedAfterNavigationAndReturn() {
         val scope = TestScope()
         val service = CarDictationTest.DictationFakeService()
-        val appState = AppState(data = StateSnapshot(selectedWorkspaceJid = "ws", selectedSessionId = "s1"))
+        val appState = AppState(serverURL = "https://claw.example", data = StateSnapshot(selectedWorkspaceJid = "ws", selectedSessionId = "s1"))
         val target = requireNotNull(appState.composerKey())
         val store = WorkflowStore({ service }, { scope }, { appState }, {}, {})
         val file = File.createTempFile(CAR_DICTATION_TEMP_PREFIX, CAR_DICTATION_TEMP_SUFFIX)
@@ -82,16 +84,21 @@ class CarDictationViewportTest(private val viewportWidth: Int, private val dark:
         val notices = mutableListOf<Int>()
         val controller = CarDictationSessionController(
             store, recorder, scope, { target }, { "zh" }, { fail() }, { notices += it }, { fail(it) },
+            ioDispatcher = StandardTestDispatcher(scope.testScheduler),
         )
         val mode = if (dark) HappyClawAppearanceMode.dark else HappyClawAppearanceMode.light
         val host = WindowView(paparazzi.context, true)
         val dialog = WindowView(paparazzi.context, false)
         assertNotSame(host.viewTreeObserver, dialog.viewTreeObserver)
         controller.requestRecording(target, store.generation)
+        scope.runCurrent()
+        assertEquals(CarDictationPhase.Disclosure, controller.uiState.value.phase)
         val view = ComposeView(paparazzi.context).apply { setContent {
             HappyClawTheme(AppearancePreferences(appearanceMode = mode), carMode = true) {
                 val state by controller.uiState.collectAsState()
-                CompositionLocalProvider(LocalView provides host) {
+                val scale = if (state.phase == CarDictationPhase.Disclosure) 2f else 1f
+                CompositionLocalProvider(LocalView provides host,
+                    androidx.compose.ui.platform.LocalDensity provides androidx.compose.ui.unit.Density(1f, scale)) {
                     CarDictationDialog(state, controller) { _, content ->
                         Box(Modifier.fillMaxSize().padding(24.dp), contentAlignment = Alignment.Center) {
                             CompositionLocalProvider(LocalView provides dialog) { content() }
@@ -102,7 +109,7 @@ class CarDictationViewportTest(private val viewportWidth: Int, private val dark:
         } }
         var checks = 0
         val root = object : FrameLayout(paparazzi.context) {
-            private var frame = 0
+            private var frame = -5 // Allow the disclosure to render before the focus handoff.
             override fun dispatchDraw(canvas: Canvas) {
                 super.dispatchDraw(canvas)
                 invalidate()
@@ -111,11 +118,24 @@ class CarDictationViewportTest(private val viewportWidth: Int, private val dark:
                 val buttons = nodes.filter { it.config.contains(SemanticsActions.OnClick) }
                 val labels = nodes.flatMap { it.config.getOrNull(SemanticsProperties.Text).orEmpty() }.map { it.text }
                 when (frame++) {
+                    -4 -> {
+                        assertTrue(labels.any { it.contains("claw.example") && it.contains("60 秒") && it.contains("45 秒") })
+                        assertEquals(setOf("dictation.confirm", "dictation.cancel"),
+                            buttons.map { it.config[SemanticsProperties.TestTag] }.toSet())
+                        assertTrue(nodes.any { it.config.contains(SemanticsActions.ScrollBy) })
+                        assertEquals(0, recorder.startCalls)
+                        controller.confirmUpload()
+                    }
                     1 -> {
                         assertEquals(CarDictationPhase.AwaitingFocus, controller.uiState.value.phase)
                         assertEquals(0, recorder.startCalls)
+                        assertTrue(labels.containsAll(listOf("正在准备麦克风…", "取消")))
+                        assertEquals("dictation.cancel", buttons.single().config[SemanticsProperties.TestTag])
                         dialog.focus(true)
                         host.focus(false)
+                        assertEquals(CarDictationPhase.Starting, controller.uiState.value.phase)
+                        assertEquals(0, recorder.startCalls)
+                        scope.runCurrent()
                         assertEquals(CarDictationPhase.Recording, controller.uiState.value.phase)
                         assertEquals(1, recorder.startCalls)
                         scope.advanceTimeBy(2_001)
@@ -133,6 +153,7 @@ class CarDictationViewportTest(private val viewportWidth: Int, private val dark:
                         assertTrue(notices.isEmpty())
                         dialog.focus(false) // Navigation takes focus while the host stays resumed.
                         assertEquals(CarDictationUiState(), controller.uiState.value)
+                        scope.runCurrent()
                         assertEquals(1, recorder.lastSession!!.cancelCalls)
                         checks++
                     }
@@ -154,15 +175,21 @@ class CarDictationViewportTest(private val viewportWidth: Int, private val dark:
 
                         // Before the next composition, the old dialog must have no listener.
                         controller.requestRecording(target, store.generation)
+                        scope.runCurrent()
                         dialog.focus(true)
                         assertEquals(CarDictationPhase.AwaitingFocus, controller.uiState.value.phase)
                         assertEquals(1, recorder.startCalls)
                     }
                     21 -> {
                         // Already focused on attach, so there is no further focus event.
+                        assertEquals(CarDictationPhase.Starting, controller.uiState.value.phase)
+                        assertEquals("dictation.cancel", buttons.single().config[SemanticsProperties.TestTag])
+                        assertTrue(labels.contains("正在准备麦克风…"))
+                        scope.runCurrent()
                         assertEquals(CarDictationPhase.Recording, controller.uiState.value.phase)
                         assertEquals(2, recorder.startCalls)
                         controller.cancel()
+                        scope.runCurrent()
                         assertEquals(1, recorder.lastSession!!.cancelCalls)
                         assertEquals(listOf(R.string.car_voice_interrupted), notices)
                         assertNull(service.lastAudioBytes)
@@ -173,7 +200,7 @@ class CarDictationViewportTest(private val viewportWidth: Int, private val dark:
         }
         root.addView(view)
         try {
-            paparazzi.gif(root, end = 800, fps = 30)
+            paparazzi.gif(root, end = 1_000, fps = 30)
             assertEquals(4, checks)
         } finally {
             controller.cancel()
