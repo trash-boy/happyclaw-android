@@ -198,7 +198,8 @@ class HappyClawApiClient(
         // Long polls belong to their caller: pausing the flow must cancel the wire request.
         val loginPoll = path.contains("/login/") && query["after"] != null
         val result =
-            if (method == "GET" && !loginPoll) {
+            // The bounded audio preflight must also cancel its own socket on timeout.
+            if (method == "GET" && !loginPoll && path != "/api/audio/transcribe/status") {
                 val deferred =
                     synchronized(lock) {
                         val generation = cacheGeneration
@@ -292,14 +293,14 @@ class HappyClawApiClient(
             val requestClient = when {
                 loginPoll -> client.newBuilder().readTimeout(35, TimeUnit.SECONDS)
                     .retryOnConnectionFailure(true).build()
-                audioTranscribe -> client.newBuilder().readTimeout(45, TimeUnit.SECONDS)
-                    .writeTimeout(45, TimeUnit.SECONDS).build()
+                audioTranscribe -> client.newBuilder().readTimeout(AUDIO_TRANSCRIBE_TIMEOUT_SECONDS, TimeUnit.SECONDS)
+                    .writeTimeout(AUDIO_TRANSCRIBE_TIMEOUT_SECONDS, TimeUnit.SECONDS).build()
                 else -> client
             }
             val call = requestClient.newCall(request)
             call.timeout().timeout(
                 when {
-                    audioTranscribe -> 45L
+                    audioTranscribe -> AUDIO_TRANSCRIBE_TIMEOUT_SECONDS
                     loginPoll -> 35L
                     method == "GET" -> 20L
                     else -> 30L
@@ -643,6 +644,13 @@ class HappyClawApiClient(
                     data.size,
                 )
             )
+    }
+
+    /** Null means the server lacks discovery. Only the upload can then establish support. */
+    suspend fun fetchAudioTranscribeStatus(): AudioTranscribeStatus? = try {
+        decode<AudioTranscribeStatus>(request("GET", "/api/audio/transcribe/status"))
+    } catch (e: HappyClawApiError.ServerError) {
+        if (e.status in setOf(404, 405, 501)) null else throw e
     }
 
     suspend fun transcribeAudio(

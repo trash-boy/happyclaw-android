@@ -14,7 +14,9 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material3.*
@@ -24,6 +26,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
@@ -31,6 +34,7 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import io.happyclaw.design.LocalHappyClawTokens
+import io.happyclaw.kit.AUDIO_TRANSCRIBE_TIMEOUT_SECONDS
 import io.happyclaw.kit.HappyClawApiError
 import io.happyclaw.kit.rethrowIfCancellation
 import java.io.File
@@ -38,14 +42,16 @@ import java.io.IOException
 import java.net.ProtocolException
 import javax.net.ssl.SSLException
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -88,8 +94,12 @@ internal object CarDictationPreferences {
 
 internal enum class CarDictationPhase {
     Idle,
+    Checking,
+    Disclosure,
     AwaitingFocus,
+    Starting,
     Recording,
+    Stopping,
     Transcribing,
 }
 
@@ -97,6 +107,7 @@ internal data class CarDictationUiState(
     val phase: CarDictationPhase = CarDictationPhase.Idle,
     val elapsedSeconds: Int = 0,
     val maxSeconds: Int = CAR_DICTATION_MAX_SECONDS,
+    val server: String = "",
 )
 
 internal fun formatDictationDuration(elapsedSeconds: Int, maxSeconds: Int): String {
@@ -122,15 +133,19 @@ internal class CarDictationSessionController(
     private val onNotifyDetail: (String) -> Unit,
     private val maxDurationSeconds: Int = CAR_DICTATION_MAX_SECONDS,
     private val minPcmBytes: Int = CAR_DICTATION_MIN_PCM_BYTES,
-    private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+    private val ioDispatcher: CoroutineDispatcher = dictationAudioDispatcher,
+    private val audioDispatcher: CoroutineDispatcher = ioDispatcher,
 ) {
     private val _uiState = MutableStateFlow(CarDictationUiState(maxSeconds = maxDurationSeconds))
     val uiState: StateFlow<CarDictationUiState> = _uiState.asStateFlow()
 
-    private class Capture(val target: String, val generation: Long) {
+    private class Capture(val target: String, val generation: Long, val requestPermission: (() -> Unit)?) {
         var session: AudioRecordingSession? = null
+        var preparation: Job? = null
+        val reachedLimit = AtomicBoolean(false)
         // Recorder callbacks may run off the UI thread before their coroutines get a turn.
         val failure = AtomicReference<Throwable?>(null)
+        var hadFocus = false
         var uploading = false
     }
 
@@ -186,15 +201,66 @@ internal class CarDictationSessionController(
         onNotifyMessage(R.string.car_voice_permission_denied)
     }
 
-    fun requestRecording(target: String, startedAtGeneration: Long) {
-        if (_uiState.value.phase != CarDictationPhase.Idle) return
-        if (store.dictationTarget(target, startedAtGeneration, currentTarget()) == null) {
+    private fun valid(capture: Capture): Boolean {
+        if (current !== capture) return false
+        if (store.dictationTarget(capture.target, capture.generation, currentTarget()) == null) {
+            cancel()
             onNotifyMessage(R.string.car_voice_changed)
+            return false
+        }
+        if (!canRecord()) {
+            cancel()
+            return false
+        }
+        return true
+    }
+
+    fun requestRecording(target: String, startedAtGeneration: Long, requestPermission: (() -> Unit)? = null) {
+        if (_uiState.value.phase != CarDictationPhase.Idle) return
+        val capture = Capture(target, startedAtGeneration, requestPermission)
+        current = capture
+        if (!valid(capture)) return
+        _uiState.value = CarDictationUiState(CarDictationPhase.Checking, 0, maxDurationSeconds)
+        capture.preparation = scope.launch {
+            try {
+                val capability = store.checkTranscriptionCapability()
+                ensureActive()
+                if (!valid(capture)) return@launch
+                when {
+                    capability == TranscriptionCapability.Unsupported -> {
+                        cancel()
+                        onFallbackToKeyboard()
+                        onNotifyMessage(R.string.car_voice_server_unsupported)
+                    }
+                    capability == TranscriptionCapability.TemporarilyUnavailable -> {
+                        cancel()
+                        onFallbackToKeyboard()
+                        onNotifyMessage(R.string.car_voice_temporary)
+                    }
+                    !store.dictationUploadConfirmed -> _uiState.value = _uiState.value.copy(
+                        phase = CarDictationPhase.Disclosure, server = store.dictationServer,
+                    )
+                    else -> awaitPermissionOrFocus(capture)
+                }
+            } finally {
+                if (current === capture && _uiState.value.phase == CarDictationPhase.Checking) cancel()
+            }
+        }
+    }
+
+    fun confirmUpload() {
+        val capture = current ?: return
+        if (_uiState.value.phase != CarDictationPhase.Disclosure || !valid(capture)) return
+        store.dictationUploadConfirmed = true
+        awaitPermissionOrFocus(capture)
+    }
+
+    private fun awaitPermissionOrFocus(capture: Capture) {
+        capture.requestPermission?.let { request ->
+            cancel()
+            request()
             return
         }
-        if (!preflightBuiltInRecording()) return
-        val capture = Capture(target, startedAtGeneration)
-        current = capture
         _uiState.value = CarDictationUiState(CarDictationPhase.AwaitingFocus, 0, maxDurationSeconds)
         // Never start a stale request when returning from navigation or a permission overlay.
         timerJob = scope.launch {
@@ -205,45 +271,66 @@ internal class CarDictationSessionController(
 
     fun onDialogFocusChanged(focused: Boolean) {
         val capture = current ?: return
-        if (_uiState.value.phase != CarDictationPhase.AwaitingFocus) {
-            if (!focused) interruptRecording()
+        if (!focused) {
+            if (capture.hadFocus) interruptRecording()
             return
         }
-        if (!focused) return // Initial attach while focus moves from the activity to its own dialog.
+        capture.hadFocus = true
+        if (_uiState.value.phase != CarDictationPhase.AwaitingFocus || !valid(capture)) return
         timerJob?.cancel()
-        if (store.dictationTarget(capture.target, capture.generation, currentTarget()) == null) {
-            cancel()
-            onNotifyMessage(R.string.car_voice_changed)
-            return
+        _uiState.value = _uiState.value.copy(phase = CarDictationPhase.Starting)
+        capture.preparation = scope.launch {
+            // Retain ownership across withContext's cancellable return to the UI dispatcher.
+            var pending: AudioRecordingSession? = null
+            try {
+                if (!valid(capture)) return@launch
+                withContext(audioDispatcher) {
+                    val token = currentCoroutineContext()
+                    fun checkActive() {
+                        token.ensureActive()
+                        if (capture.generation != store.generation) throw CancellationException("Dictation account changed")
+                    }
+                    checkActive()
+                    pending = recorder.start(
+                        maxDurationSeconds = maxDurationSeconds,
+                        checkActive = ::checkActive,
+                        onMaxDurationReached = {
+                            capture.reachedLimit.set(true)
+                            scope.launch { if (current === capture) stopAndTranscribe() }
+                        },
+                        onRecordingFailed = { error ->
+                            capture.failure.compareAndSet(null, error)
+                            scope.launch { if (current === capture) interruptRecording(error) }
+                        },
+                        onQuietPcm = {
+                            scope.launch {
+                                if (current === capture && !capture.uploading) onNotifyMessage(R.string.car_voice_silent_hint)
+                            }
+                        },
+                    )
+                }
+                ensureActive()
+                if (!valid(capture)) return@launch
+                capture.session = pending
+                pending = null
+                capture.failure.get()?.let { interruptRecording(it); return@launch }
+                beginRecording(capture)
+            } catch (e: Exception) {
+                e.rethrowIfCancellation()
+                if (current === capture) {
+                    onFallbackToKeyboard()
+                    onNotifyMessage(R.string.car_voice_record_failed)
+                }
+            } finally {
+                if (current === capture && _uiState.value.phase == CarDictationPhase.Starting) cancel()
+                pending?.let { withContext(NonCancellable + audioDispatcher) { it.cancelAndDelete() } }
+            }
         }
-        if (!canRecord()) {
-            cancel()
-            return
-        }
-        val session = try {
-            recorder.start(
-                maxDurationSeconds = maxDurationSeconds,
-                onMaxDurationReached = {
-                    scope.launch { if (current === capture) stopAndTranscribe() }
-                },
-                onRecordingFailed = { error ->
-                    capture.failure.compareAndSet(null, error)
-                    scope.launch { if (current === capture) interruptRecording(error) }
-                },
-            )
-        } catch (_: Exception) {
-            cancel()
-            onFallbackToKeyboard()
-            onNotifyMessage(R.string.car_voice_record_failed)
-            return
-        }
-        if (current !== capture) {
-            session.cancelAndDelete()
-            return
-        }
-        capture.session = session
-        capture.failure.get()?.let { interruptRecording(it); return }
+    }
+
+    private fun beginRecording(capture: Capture) {
         _uiState.value = CarDictationUiState(CarDictationPhase.Recording, 0, maxDurationSeconds)
+        if (capture.reachedLimit.get()) return stopAndTranscribe()
         timerJob = scope.launch {
             for (sec in 1..maxDurationSeconds) {
                 delay(1_000L)
@@ -267,16 +354,16 @@ internal class CarDictationSessionController(
         val generation = capture.generation
         timerJob?.cancel()
         timerJob = null
-        _uiState.value = _uiState.value.copy(phase = CarDictationPhase.Transcribing)
+        _uiState.value = _uiState.value.copy(phase = CarDictationPhase.Stopping)
 
-        transcribeJob?.cancel()
         transcribeJob = scope.launch {
             var tempFile: File? = null
             try {
-                val recorded = session.stopAndFinalize()
+                val recorded = withContext(audioDispatcher) { session.stopAndFinalize() }
                 capture.session = null
                 tempFile = recorded?.file
                 if (current !== capture) return@launch
+                _uiState.value = _uiState.value.copy(phase = CarDictationPhase.Transcribing)
                 capture.failure.get()?.let { interruptRecording(it); return@launch }
                 if (recorded == null || recorded.pcmBytes < minPcmBytes) {
                     onNotifyMessage(R.string.car_voice_empty)
@@ -289,12 +376,13 @@ internal class CarDictationSessionController(
                     } else onNotifyMessage(R.string.car_voice_transcribe_failed)
                     return@launch
                 }
-                val audioBytes = withContext(ioDispatcher) { recorded.file.readBytes() }
-                // Keep the original active until we know whether it needs to move to the queue.
-                if (queue == null) {
-                    deleteTempAudioFileQuietly(tempFile)
-                    tempFile = null
+                val audioBytes = withContext(ioDispatcher) {
+                    val bytes = recorded.file.readBytes()
+                    // A failed upload may still need the original WAV for offline retry.
+                    if (queue == null) deleteTempAudioFileQuietly(recorded.file)
+                    bytes
                 }
+                if (queue == null) tempFile = null
 
                 if (current !== capture) return@launch
                 if (store.dictationTarget(originalTarget, generation, currentTarget()) == null) {
@@ -321,10 +409,8 @@ internal class CarDictationSessionController(
                         onNotifyMessage(R.string.car_voice_changed)
                 }
             } catch (e: CancellationException) {
-                if (!currentCoroutineContext().isActive) throw e
-                if (current === capture) {
-                    onNotifyMessage(R.string.car_voice_changed)
-                }
+                if (currentCoroutineContext().isActive && current === capture) onNotifyMessage(R.string.car_voice_changed)
+                throw e
             } catch (_: HappyClawApiError.UnsupportedEndpoint) {
                 if (current === capture) {
                     onFallbackToKeyboard()
@@ -353,11 +439,12 @@ internal class CarDictationSessionController(
                     }
                 }
             } finally {
-                deleteTempAudioFileQuietly(tempFile)
                 if (current === capture) {
-                    current = null
                     transcribeJob = null
-                    _uiState.value = CarDictationUiState(CarDictationPhase.Idle, 0, maxDurationSeconds)
+                    cancel()
+                }
+                tempFile?.let { file ->
+                    withContext(NonCancellable + audioDispatcher) { deleteTempAudioFileQuietly(file) }
                 }
             }
         }
@@ -370,7 +457,10 @@ internal class CarDictationSessionController(
     private fun interruptRecording(error: Throwable? = null) {
         val capture = current ?: return
         if (capture.uploading) return
+        val phase = _uiState.value.phase
         cancel()
+        // Losing the window during preflight or disclosure only dismisses the request.
+        if (phase == CarDictationPhase.Checking || phase == CarDictationPhase.Disclosure) return
         if (error == null || error is RecordingSilencedException) {
             // Don't request keyboard focus back from navigation, a call or the car assistant.
             onNotifyMessage(R.string.car_voice_interrupted)
@@ -385,7 +475,11 @@ internal class CarDictationSessionController(
         current = null
         timerJob?.cancel()
         timerJob = null
-        capture?.session?.cancelAndDelete()
+        capture?.preparation?.cancel()
+        capture?.session?.let { session ->
+            // Disposal also cancels the composition scope. Device cleanup must survive it.
+            CoroutineScope(audioDispatcher).launch { session.cancelAndDelete() }
+        }
         transcribeJob?.cancel()
         transcribeJob = null
         _uiState.value = CarDictationUiState(CarDictationPhase.Idle, 0, maxDurationSeconds)
@@ -427,6 +521,13 @@ internal fun rememberCarDictation(store: WorkflowStore, target: String?, keyboar
         )
     }
     val uiState by controller.uiState.collectAsState()
+    val generation = store.generation
+    LaunchedEffect(store, generation, target, store.isOffline) {
+        if (target != null && !store.isDemo && !store.isOffline &&
+            (CarDictationPreferences.preferBuiltInRecording(context) ||
+                Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).resolveActivity(context.packageManager) == null)
+        ) store.checkTranscriptionCapability()
+    }
 
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     DisposableEffect(lifecycle, controller) {
@@ -451,13 +552,14 @@ internal fun rememberCarDictation(store: WorkflowStore, target: String?, keyboar
     }
 
     fun startBuiltInRecording(activeTarget: String, generation: Long) {
-        if (!controller.preflightBuiltInRecording()) return
         if (context.checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
             controller.requestRecording(activeTarget, generation)
         } else {
-            pendingPermissionGeneration = generation
-            pendingPermissionTarget = activeTarget
-            permissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+            controller.requestRecording(activeTarget, generation) {
+                pendingPermissionGeneration = generation
+                pendingPermissionTarget = activeTarget
+                permissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+            }
         }
     }
 
@@ -569,7 +671,7 @@ internal fun CarDictationDialog(
         // The hosting activity loses focus to this dialog even in full screen. Observe
         // only the dialog's window, including losses that leave the activity RESUMED.
         val view = LocalView.current
-        DisposableEffect(view, controller) {
+        DisposableEffect(view, controller, state.phase == CarDictationPhase.AwaitingFocus) {
             val listener = ViewTreeObserver.OnWindowFocusChangeListener(controller::onDialogFocusChanged)
             view.viewTreeObserver.addOnWindowFocusChangeListener(listener)
             controller.onDialogFocusChanged(view.hasWindowFocus())
@@ -577,13 +679,14 @@ internal fun CarDictationDialog(
                 view.viewTreeObserver.removeOnWindowFocusChangeListener(listener)
             }
         }
-        CarDictationDialogContent(state, controller::stopAndTranscribe, controller::cancel)
+        CarDictationDialogContent(state, controller::confirmUpload, controller::stopAndTranscribe, controller::cancel)
     }
 }
 
 @Composable
 private fun CarDictationDialogContent(
     state: CarDictationUiState,
+    onConfirmUpload: () -> Unit,
     onStopAndTranscribe: () -> Unit,
     onCancel: () -> Unit,
 ) {
@@ -596,12 +699,22 @@ private fun CarDictationDialogContent(
         border = BorderStroke(1.dp, tokens.border.copy(alpha = 0.7f)),
     ) {
         Column(
-            modifier = Modifier.padding(24.dp),
+            modifier = Modifier.verticalScroll(rememberScrollState()).padding(24.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.spacedBy(16.dp),
         ) {
             when (state.phase) {
-                CarDictationPhase.AwaitingFocus, CarDictationPhase.Recording -> {
+                CarDictationPhase.Disclosure -> {
+                    Text(stringResource(R.string.car_voice_disclosure_title),
+                        style = MaterialTheme.typography.titleLarge, color = tokens.textPrimary)
+                    Text(stringResource(R.string.car_voice_disclosure, state.maxSeconds, state.server, AUDIO_TRANSCRIBE_TIMEOUT_SECONDS),
+                        style = MaterialTheme.typography.bodyLarge, color = tokens.textSecondary)
+                    Button(onClick = onConfirmUpload,
+                        modifier = Modifier.testTag("dictation.confirm").fillMaxWidth().heightIn(min = 56.dp)) {
+                        Text(stringResource(R.string.car_voice_confirm), style = MaterialTheme.typography.titleMedium)
+                    }
+                }
+                CarDictationPhase.Recording -> {
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(10.dp),
@@ -636,43 +749,42 @@ private fun CarDictationDialogContent(
                     ) {
                         OutlinedButton(
                             onClick = onCancel,
-                            modifier = Modifier.weight(1f).heightIn(min = 56.dp),
+                            modifier = Modifier.testTag("dictation.cancel").weight(1f).heightIn(min = 56.dp),
                         ) {
                             Text(stringResource(R.string.cancel), style = MaterialTheme.typography.titleMedium)
                         }
                         Button(
                             onClick = onStopAndTranscribe,
-                            modifier = Modifier.weight(1.4f).heightIn(min = 56.dp),
+                            modifier = Modifier.testTag("dictation.stop").weight(1.4f).heightIn(min = 56.dp),
                         ) {
                             Text(stringResource(R.string.car_voice_stop_and_transcribe), style = MaterialTheme.typography.titleMedium)
                         }
                     }
                 }
 
-                CarDictationPhase.Transcribing -> {
-                    CircularProgressIndicator(
-                        modifier = Modifier.size(36.dp),
-                        color = tokens.accent,
-                    )
-                    Text(
-                        text = stringResource(R.string.car_voice_transcribing),
-                        style = MaterialTheme.typography.titleLarge,
-                        color = tokens.textPrimary,
-                    )
-                    Text(
-                        text = stringResource(R.string.car_voice_transcribing_hint),
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = tokens.textSecondary,
-                    )
-                    OutlinedButton(
-                        onClick = onCancel,
-                        modifier = Modifier.fillMaxWidth().heightIn(min = 56.dp),
-                    ) {
-                        Text(stringResource(R.string.cancel), style = MaterialTheme.typography.titleMedium)
+                CarDictationPhase.Idle -> Unit
+                else -> {
+                    CircularProgressIndicator(modifier = Modifier.size(36.dp), color = tokens.accent)
+                    val title = when (state.phase) {
+                        CarDictationPhase.Checking -> R.string.car_voice_checking
+                        CarDictationPhase.Stopping -> R.string.car_voice_stopping
+                        CarDictationPhase.Transcribing -> R.string.car_voice_transcribing
+                        else -> R.string.car_voice_preparing
+                    }
+                    Text(stringResource(title), style = MaterialTheme.typography.titleLarge, color = tokens.textPrimary)
+                    if (state.phase == CarDictationPhase.Transcribing) {
+                        Text(stringResource(R.string.car_voice_transcribing_hint),
+                            style = MaterialTheme.typography.bodyMedium, color = tokens.textSecondary)
                     }
                 }
-
-                CarDictationPhase.Idle -> Unit
+            }
+            if (state.phase != CarDictationPhase.Recording) {
+                OutlinedButton(
+                    onClick = onCancel,
+                    modifier = Modifier.testTag("dictation.cancel").fillMaxWidth().heightIn(min = 56.dp),
+                ) {
+                    Text(stringResource(R.string.cancel), style = MaterialTheme.typography.titleMedium)
+                }
             }
         }
     }

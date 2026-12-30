@@ -5,6 +5,11 @@ import java.io.RandomAccessFile
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 
+const val AUDIO_TRANSCRIBE_TIMEOUT_SECONDS = 45L
+
+@Serializable
+data class AudioTranscribeStatus(val configured: Boolean, val model: String? = null)
+
 @Serializable
 data class AudioTranscribeResponse(
     val text: String = "",

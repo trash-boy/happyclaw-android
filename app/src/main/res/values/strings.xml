@@ -35,6 +35,14 @@
     <string name="car_voice_unavailable">未能启动语音识别，请使用键盘输入或键盘上的麦克风。</string>
     <string name="car_voice_empty">没有听清，请重试。</string>
     <string name="car_voice_changed">会话已切换，未写入语音内容。</string>
+    <string name="car_voice_checking">正在检查服务端转写能力…</string>
+    <string name="car_voice_temporary">暂时无法使用服务端语音转写，请稍后重试或使用键盘输入。</string>
+    <string name="car_voice_disclosure_title">使用内置录音转写</string>
+    <string name="car_voice_disclosure">录音最长 %1$d 秒，到时自动停止。手动停止或到时后，录音将上传至当前 HappyClaw 服务器（%2$s）转写，请求超时上限为 %3$d 秒。结果只会填入草稿，不会自动发送。录音时取消则不会上传。</string>
+    <string name="car_voice_confirm">同意并开始录音</string>
+    <string name="car_voice_preparing">正在准备麦克风…</string>
+    <string name="car_voice_stopping">正在停止录音…</string>
+    <string name="car_voice_silent_hint">持续未检测到声音，请检查极拓麦克风权限或是否正在使用 EVA。</string>
     <string name="car_voice_recording">正在录音…</string>
     <string name="car_voice_recording_hint">说完后点击下方按钮转写，确认后再发送（最长 60 秒）</string>
     <string name="car_voice_stop_and_transcribe">停止并转写</string>

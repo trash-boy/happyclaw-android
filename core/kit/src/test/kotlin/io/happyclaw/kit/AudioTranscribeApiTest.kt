@@ -53,6 +53,40 @@ class AudioTranscribeApiTest {
     }
 
     @Test
+    fun statusUsesAuthenticatedBasePathAndRequiresExplicitConfiguration() = runBlocking {
+        val c = client(base = server.url("/prefix/").toString())
+        server.enqueue(MockResponse().setBody("""{"configured":true,"model":"asr","other":1}"""))
+        assertEquals(AudioTranscribeStatus(true, "asr"), c.fetchAudioTranscribeStatus())
+        val request = received()
+        assertEquals("GET", request.method)
+        assertEquals("/prefix/api/audio/transcribe/status", request.path)
+        assertEquals("Bearer bearer.sig", request.getHeader("Authorization"))
+        server.enqueue(MockResponse().setBody("""{"configured":false}"""))
+        assertEquals(AudioTranscribeStatus(false), c.fetchAudioTranscribeStatus())
+        for (body in listOf("", "{}", "{\"configured\":null}", "not json")) {
+            server.enqueue(MockResponse().setBody(body))
+            expectFailure<HappyClawApiError.DecodingError> { c.fetchAudioTranscribeStatus() }
+        }
+        server.enqueue(MockResponse().setResponseCode(401))
+        expectFailure<HappyClawApiError.Unauthorized> { c.fetchAudioTranscribeStatus() }
+        server.enqueue(MockResponse().setResponseCode(503))
+        expectFailure<HappyClawApiError.ServerError> { c.fetchAudioTranscribeStatus() }
+        assertFalse(c.isUnsupported(ServerCapability.audioTranscribe))
+    }
+
+    @Test
+    fun missingDiscoveryNeverSuppressesLegacyPost() = runBlocking {
+        val c = client()
+        for (code in listOf(404, 405, 501)) {
+            server.enqueue(MockResponse().setResponseCode(code).setBody("missing"))
+            assertNull(c.fetchAudioTranscribeStatus())
+            assertFalse(c.isUnsupported(ServerCapability.audioTranscribe))
+            server.enqueue(MockResponse().setBody("""{"text":"ok"}"""))
+            assertEquals("ok", c.transcribeAudio(byteArrayOf(1)).text)
+        }
+    }
+
+    @Test
     fun transcribeAudioSuccessWithBearerAuthAndUnknownJsonKeys() = runBlocking {
         server.enqueue(
             MockResponse()

@@ -59,6 +59,8 @@ class AppStore(
     text: (Int) -> String = { "" },
     private val loginMethods: LoginMethodRepository = MemoryLoginMethodRepository(),
     private val pendingDictations: PendingDictationQueue? = null,
+    private val dictationCacheDir: java.io.File? = null,
+    private val dictationDispatcher: CoroutineDispatcher = dictationAudioDispatcher,
 ) : Closeable {
     private val mutableState = MutableStateFlow(AppState(restoring = autoRestore))
     val state = mutableState.asStateFlow()
@@ -96,8 +98,15 @@ class AppStore(
     val platforms = PlatformStore({ service }, { sessionScope }, { state.value }, { block -> mutableState.update(block) },
         unauthorized = { expire(R.string.login_expired) }, clock = streamClock, refreshWorkspaces = { refresh(AppTab.workspaces) })
 
+    private fun cleanDictationCache() {
+        dictationCacheDir?.let { dir ->
+            scope.launch(dictationDispatcher) { cleanupStaleCarDictationFiles(dir) }
+        }
+    }
+
     init {
         pendingDictations?.let { queue -> scope.launch { queue.watchExpiry() } }
+        cleanDictationCache()
         networkMonitor?.let { monitor ->
             scope.launch {
                 monitor.available.distinctUntilChanged().collect { available ->
@@ -129,6 +138,7 @@ class AppStore(
     }
 
     private fun retire(): AppService? {
+        if (service != null || state.value.isDemo) cleanDictationCache()
         pairingJob?.cancel()
         pairingJob = null
         vault?.close(); vault = null

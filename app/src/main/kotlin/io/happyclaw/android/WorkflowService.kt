@@ -30,6 +30,7 @@ interface WorkflowService {
     suspend fun runAutomation(id: String) { error("Unsupported") }
     suspend fun saveAutomation(item: AutomationItem, create: Boolean): AutomationItem = error("Unsupported")
     suspend fun deleteAutomation(id: String) { error("Unsupported") }
+    suspend fun audioTranscribeStatus(): AudioTranscribeStatus? = null
     suspend fun transcribeAudio(
         audioBytes: ByteArray,
         fileName: String = "dictation.wav",
@@ -69,6 +70,7 @@ class ApiWorkflowService(private val api: HappyClawApiClient) : WorkflowService 
     override suspend fun runAutomation(id: String) = api.runAutomationNow(id)
     override suspend fun saveAutomation(item: AutomationItem, create: Boolean) = api.saveWorkflowAutomation(item, create)
     override suspend fun deleteAutomation(id: String) = api.deleteWorkflowAutomation(id)
+    override suspend fun audioTranscribeStatus() = api.fetchAudioTranscribeStatus()
     override suspend fun transcribeAudio(
         audioBytes: ByteArray,
         fileName: String,

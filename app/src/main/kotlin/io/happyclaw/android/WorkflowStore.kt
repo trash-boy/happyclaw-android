@@ -9,6 +9,7 @@ import java.util.UUID
 import kotlinx.coroutines.*
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 
 data class ChatSessionState(
     val messages: List<ChatMessage> = emptyList(),
@@ -165,6 +166,8 @@ internal fun mergeMessageLists(
     return merged.sortedWith(compareBy<ChatMessage> { it.displayTimestamp }.thenBy { it.id })
 }
 
+internal enum class TranscriptionCapability { Unknown, Available, Unsupported, TemporarilyUnavailable }
+
 class WorkflowStore(
     private val service: () -> AppService?,
     private val scope: () -> CoroutineScope,
@@ -292,10 +295,16 @@ class WorkflowStore(
             deletedMessages = current.deletedMessages - key,
         ) }
     }
-    var generation: Long = 0
+
+    // The audio worker checks the epoch immediately before starting the microphone.
+    @Volatile var generation: Long = 0
         private set
     fun reset() {
         generation++
+        statusLock = Mutex()
+        statusCheckedAt = null
+        transcriptionCapability = TranscriptionCapability.Unknown
+        dictationUploadConfirmed = false
         fileLoads.values.toList().forEach { it.second.cancel() }
         fileLoads.clear()
         fileRevisions.clear()
@@ -1048,8 +1057,68 @@ class WorkflowStore(
     internal val isOffline: Boolean
         get() = state().offline || (!state().isDemo && service() == null)
 
+    internal val dictationServer: String
+        get() = state().serverURL.toHttpUrlOrNull()?.newBuilder()?.username("")?.password("")
+            ?.query(null)?.fragment(null)?.build()?.toString()?.trimEnd('/').orEmpty()
+    internal var dictationUploadConfirmed = false
+    internal var transcriptionCapability = TranscriptionCapability.Unknown
+        private set
+    private var statusLock = Mutex()
+    private var statusCheckedAt: Long? = null
+    private var statusRevision = 0L
+    private val freshStatus: Boolean
+        get() = statusCheckedAt?.let { clockMs() - it in 0L until 60_000L } == true
     internal val isAudioTranscribeUnsupported: Boolean
-        get() = ServerCapability.audioTranscribe in state().workflow.unsupported
+        get() = ServerCapability.audioTranscribe in state().workflow.unsupported ||
+            (freshStatus && transcriptionCapability == TranscriptionCapability.Unsupported)
+
+    private fun rememberCapability(value: TranscriptionCapability) {
+        statusRevision++
+        transcriptionCapability = value
+        statusCheckedAt = if (value == TranscriptionCapability.TemporarilyUnavailable) null else clockMs()
+    }
+
+    // Serialize composer warm-up and a quick tap. An absent GET leaves POST eligible.
+    internal suspend fun checkTranscriptionCapability(): TranscriptionCapability {
+        val api = service() ?: return TranscriptionCapability.Unknown
+        if (isDemo || isOffline) return TranscriptionCapability.Unknown
+        val epoch = generation
+        val identity = state().identity
+        fun checkAccount() {
+            if (epoch != generation || identity != state().identity || service() !== api) {
+                throw CancellationException("Dictation account changed")
+            }
+        }
+        val revision = statusRevision
+        return statusLock.withLock {
+            checkAccount()
+            if (isAudioTranscribeUnsupported) return@withLock TranscriptionCapability.Unsupported
+            // Share a result published while waiting, even when it isn't cached for the next tap.
+            if (revision != statusRevision || freshStatus) return@withLock transcriptionCapability
+            val result = try {
+                withTimeoutOrNull(5_000L) {
+                    when (api.audioTranscribeStatus()?.configured) {
+                        true -> TranscriptionCapability.Available
+                        false -> TranscriptionCapability.Unsupported
+                        null -> TranscriptionCapability.Unknown
+                    }
+                } ?: TranscriptionCapability.TemporarilyUnavailable
+            } catch (e: Exception) {
+                e.rethrowIfCancellation()
+                currentCoroutineContext().ensureActive()
+                checkAccount()
+                if (e is HappyClawApiError.Unauthorized) {
+                    unauthorized()
+                    throw CancellationException("Dictation login expired")
+                }
+                TranscriptionCapability.TemporarilyUnavailable
+            }
+            currentCoroutineContext().ensureActive()
+            checkAccount()
+            if (revision == statusRevision) rememberCapability(result)
+            transcriptionCapability
+        }
+    }
 
     internal suspend fun transcribeDictationAudio(
         audioBytes: ByteArray,
@@ -1069,18 +1138,23 @@ class WorkflowStore(
         }
         return try {
             val response = deferred.await()
+            currentCoroutineContext().ensureActive()
             if (!isCurrentRequest()) throw CancellationException("Dictation session changed")
+            rememberCapability(TranscriptionCapability.Available)
             response
         } catch (e: CancellationException) {
             deferred.cancel(e)
             throw e
         } catch (e: HappyClawApiError.UnsupportedEndpoint) {
+            currentCoroutineContext().ensureActive()
             if (isCurrentRequest()) {
+                rememberCapability(TranscriptionCapability.Unsupported)
                 unsupported(e)
                 throw e
             }
             throw CancellationException("Dictation session changed")
         } catch (e: HappyClawApiError.Unauthorized) {
+            currentCoroutineContext().ensureActive()
             if (isCurrentRequest()) {
                 unauthorized()
                 throw e
@@ -1088,7 +1162,9 @@ class WorkflowStore(
             throw CancellationException("Dictation session changed")
         } catch (e: Exception) {
             e.rethrowIfCancellation()
+            currentCoroutineContext().ensureActive()
             if (!isCurrentRequest()) throw CancellationException("Dictation session changed")
+            rememberCapability(TranscriptionCapability.TemporarilyUnavailable)
             throw e
         }
     }
