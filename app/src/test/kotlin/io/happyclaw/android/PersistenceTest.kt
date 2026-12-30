@@ -46,6 +46,28 @@ class PersistenceTest {
         assertTrue(cleared)
     }
 
+    @Test fun signOutMarkerSurvivesRestartAndFailedLoginUntilNewCredentialsCommit() {
+        val directory = Files.createTempDirectory("hc-logout").toFile()
+        try {
+            val marker = SignedOutMarker(directory)
+            assertFalse(marker.blocksRestore())
+            repeat(2) {
+                marker.save(ServerCredentials("", "", "")) { error("must not use the encrypted store") }
+            }
+            assertEquals(0L, directory.listFiles()!!.single().length())
+            val restarted = SignedOutMarker(directory)
+            assertTrue(restarted.blocksRestore())
+            assertThrows(IllegalStateException::class.java) { restarted.save(credentials) { false } }
+            assertThrows(InvalidKeyException::class.java) { restarted.save(credentials) { throw InvalidKeyException() } }
+            assertTrue(SignedOutMarker(directory).blocksRestore())
+            restarted.save(credentials) {
+                assertTrue(restarted.blocksRestore())
+                true
+            }
+            assertFalse(SignedOutMarker(directory).blocksRestore())
+        } finally { directory.deleteRecursively() }
+    }
+
     @Test fun snapshotRoundTripScopesByAccountAndServerButNotToken() = runBlocking {
         val directory = Files.createTempDirectory("hc-snapshot").toFile()
         try {
@@ -59,6 +81,27 @@ class PersistenceTest {
             assertFalse(directory.listFiles()!!.single().readText().contains("secret"))
             disk.clear(credentials)
             assertNull(disk.read(credentials))
+        } finally { directory.deleteRecursively() }
+    }
+
+    @Test fun missingSnapshotIsAlreadyClearButDeletionErrorsAreReported() = runBlocking {
+        val directory = Files.createTempDirectory("hc-snapshot").toFile()
+        try {
+            val disk = DiskStateSnapshotStore(directory)
+            disk.clear(credentials)
+            disk.save(credentials, StateSnapshot())
+            val target = directory.listFiles()!!.single()
+            val partial = directory.resolve("${target.name}.tmp")
+            Files.move(target.toPath(), partial.toPath())
+            disk.clear(credentials)
+            assertFalse(partial.exists())
+
+            Files.createDirectory(target.toPath())
+            target.resolve("child").writeText("occupied")
+            partial.writeText("interrupted")
+            val failure = runCatching { disk.clear(credentials) }.exceptionOrNull()
+            assertTrue(failure is java.io.IOException)
+            assertFalse(partial.exists())
         } finally { directory.deleteRecursively() }
     }
 

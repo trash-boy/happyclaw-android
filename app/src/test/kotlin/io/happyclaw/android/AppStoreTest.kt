@@ -8,10 +8,13 @@ import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.test.*
 import org.junit.After
 import org.junit.Assert.*
+import org.junit.Rule
 import org.junit.Test
+import org.junit.rules.TemporaryFolder
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class AppStoreTest {
+    @get:Rule val files = TemporaryFolder()
     private val stores = mutableListOf<AppStore>()
     private val user = UserPublic("alice-id", "alice")
     private val saved = ServerCredentials("https://claw.example", "alice", "secret")
@@ -25,17 +28,19 @@ class AppStoreTest {
     private var socketCloses = 0
     private var socketReconnects = 0
     private var socketError: Exception? = null
+    private var socketCloseError: Exception? = null
     private val socketEvents = MutableSharedFlow<Boolean>()
 
     private fun TestScope.store(autoRestore: Boolean = false, factory: ((String, String?) -> AppService)? = null, monitor: NetworkMonitor? = null) = AppStore(
         credentials, appearance, factory ?: { _, _ -> creates++; service }, snapshots,
         socketFactory = { sockets++; object : AppSocket {
             override val events = flow { socketError?.let { throw it }; emitAll(socketEvents.map { if (it) HappyClawSocketEvent.Connected else HappyClawSocketEvent.Disconnected(null) }) }
-            override fun close() { socketCloses++ }
+            override fun close() { socketCloses++; socketCloseError?.let { throw it } }
             override fun reconnect() { socketReconnects++ }
         } },
         scope = CoroutineScope(SupervisorJob() + StandardTestDispatcher(testScheduler)), autoRestore = autoRestore,
         networkMonitor = monitor,
+        clearMarker = SessionClearMarker(files.root, StandardTestDispatcher(testScheduler)),
     ).also { stores += it }
 
     @After fun cleanUp() { stores.forEach { it.close() } }
@@ -268,6 +273,39 @@ class AppStoreTest {
         assertNull(snapshots.values[saved])
         assertTrue(store.state.value.data.workspaces.isEmpty())
         assertEquals("bob", credentials.value?.username)
+    }
+
+    @Test fun snapshotDeletionFailureOnAccountMismatchCannotRestorePreviousUsersData() = runTest {
+        credentials.value = saved
+        snapshots.values[saved] = initial
+        snapshots.clearError = IOException("cache unavailable")
+        service.meUser = user.copy(username = "bob")
+        service.workspaceError = IOException("offline")
+        val store = store(autoRestore = true); advanceUntilIdle()
+        assertEquals("bob", store.state.value.currentUser?.username)
+        assertEquals(StateSnapshot(), store.state.value.data)
+    }
+
+    @Test fun offlineRetryWithChangedAccountDropsOldStateEvenWhenSnapshotDeletionFails() = runTest {
+        credentials.value = saved
+        snapshots.values[saved] = initial
+        service.meError = IOException("offline")
+        val store = store(autoRestore = true); advanceUntilIdle()
+        assertTrue(store.state.value.offline)
+        assertEquals(initial, store.state.value.data)
+        val generation = store.workflows.generation
+
+        service.meError = null
+        service.meUser = user.copy(username = "bob")
+        snapshots.clearError = IOException("cache unavailable")
+        service.workspaceError = IOException("unavailable")
+        store.refresh(); advanceUntilIdle()
+        assertEquals(listOf(saved), snapshots.clearAttempts)
+        assertTrue(store.workflows.generation > generation)
+        assertFalse(store.state.value.offline)
+        assertEquals("bob", store.state.value.currentUser?.username)
+        assertEquals("bob", credentials.value?.username)
+        assertEquals(StateSnapshot(), store.state.value.data)
     }
 
     @Test fun authenticatedRefresh401ReturnsToLoginAndClosesSocket() = runTest {
@@ -709,6 +747,413 @@ class AppStoreTest {
         assertNull(snapshots.values[saved])
         assertEquals(1, service.logouts)
         assertEquals(1, socketCloses)
+        assertNull(store.state.value.authError)
+        assertFalse(store.state.value.clearingSession)
+    }
+
+    @Test fun logoutBeforeRestoreDispatchClearsOnlyTheSavedAccountsSnapshot() = runTest {
+        credentials.value = saved
+        snapshots.values[saved] = initial
+        val other = saved.copy(username = "bob")
+        snapshots.values[other] = initial
+        val store = store(autoRestore = true)
+        store.signOut().join()
+        store.signOut().join()
+        advanceUntilIdle()
+        assertNull(credentials.value)
+        assertEquals(listOf(saved), snapshots.clearAttempts)
+        assertEquals(mapOf(other to initial), snapshots.values)
+        assertEquals(0, creates)
+        assertNull(store.state.value.authError)
+    }
+
+    @Test fun ownerReadFailureStillRemovesCredentialsAndReportsUnverifiedCacheRemoval() = runTest {
+        credentials.value = saved
+        credentials.readError = IOException("unavailable")
+        val store = store(autoRestore = true)
+        store.signOut().join()
+        assertNull(credentials.value)
+        assertTrue(snapshots.clearAttempts.isEmpty())
+        assertEquals(AppMessage(R.string.snapshot_clear_failed), store.state.value.authError)
+        assertFalse(store.state.value.clearingSession)
+        assertEquals(0, creates)
+    }
+
+    @Test fun cancelledOwnerLookupStillClearsCredentialsAndReleasesLogout() = runTest {
+        credentials.value = saved
+        credentials.readError = CancellationException("read cancelled")
+        val store = store(autoRestore = true)
+        val logout = store.signOut()
+        logout.join()
+        assertTrue(logout.isCancelled)
+        assertNull(credentials.value)
+        assertEquals(1, credentials.clears)
+        assertFalse(store.state.value.clearingSession)
+        assertEquals(AppMessage(R.string.snapshot_clear_failed), store.state.value.authError)
+        assertEquals(0, creates)
+    }
+
+    @Test fun repeatedSignOutWaitsForPendingExpirationAndKeepsItsStorageWarning() = runTest {
+        val store = store()
+        store.signIn(saved.serverURL, user.username, "password"); advanceUntilIdle()
+        val gate = CompletableDeferred<Unit>()
+        credentials.beforeClear = { gate.await(); throw IOException("write failed") }
+        service.agentsError = HappyClawApiError.Unauthorized()
+        store.selectTab(AppTab.agents); runCurrent()
+        assertTrue(store.state.value.clearingSession)
+        assertNull(store.state.value.currentUser)
+        val duplicate = store.signOut(); runCurrent()
+        assertFalse(duplicate.isCompleted)
+        gate.complete(Unit); advanceUntilIdle()
+        assertTrue(duplicate.isCompleted)
+        assertEquals(1, credentials.clears)
+        assertEquals(listOf(saved), snapshots.clearAttempts)
+        assertEquals(0, service.logouts)
+        assertEquals(AppMessage(R.string.credential_clear_failed), store.state.value.authError)
+        assertFalse(store.state.value.clearingSession)
+    }
+
+    @Test fun failedCredentialClearOfflineStillClearsSnapshotAndBlocksColdRestore() = runTest {
+        val original = store()
+        original.signIn(saved.serverURL, user.username, "password"); advanceUntilIdle()
+        assertEquals(saved, credentials.value)
+        assertNotNull(snapshots.values[saved])
+        credentials.beforeClear = { throw IOException("commit failed") }
+        service.logoutError = IOException("offline")
+        original.signOut().join()
+        assertEquals(ConnectionState.signedOut, original.state.value.connection)
+        assertEquals(AppMessage(R.string.credential_clear_failed), original.state.value.authError)
+        assertFalse(original.state.value.clearingSession)
+        assertEquals(listOf(saved), snapshots.clearAttempts)
+        assertNull(snapshots.values[saved])
+        assertEquals(1, service.logouts)
+        assertEquals(1, service.closes)
+        original.close()
+
+        val restarted = store(autoRestore = true); advanceUntilIdle()
+        assertEquals(ConnectionState.signedOut, restarted.state.value.connection)
+        assertFalse(restarted.state.value.restoring)
+        assertNull(restarted.state.value.currentUser)
+        assertEquals(1, creates)
+        assertEquals(1, sockets)
+
+        service.loginResult = LoginOutcome.Authenticated(user, "replacement")
+        restarted.signIn(saved.serverURL, user.username, "password"); advanceUntilIdle()
+        assertEquals(saved.copy(sessionToken = "replacement"), credentials.value)
+        restarted.close()
+        val next = store(autoRestore = true); advanceUntilIdle()
+        assertEquals(user, next.state.value.currentUser)
+    }
+
+    @Test fun interruptedLogoutOnColdStartPurgesPendingDictationsBeforeCleanupRetry() = runTest {
+        val io = StandardTestDispatcher(testScheduler)
+        credentials.value = saved
+        snapshots.values[saved] = initial
+        val previous = PendingDictationQueue(files.root, io = io)
+        previous.reset(saved)
+        assertTrue(previous.enqueue(files.newFile().apply { writeBytes(byteArrayOf(1)) }))
+        val marker = SessionClearMarker(files.root, io)
+        marker.begin()
+
+        val queue = PendingDictationQueue(files.root, io = io)
+        val restarted = AppStore(credentials, appearance, { _, _ -> creates++; service }, snapshots,
+            scope = backgroundScope, pendingDictations = queue, clearMarker = marker)
+        runCurrent()
+        assertTrue(restarted.state.value.sessionClearBlocked)
+        assertEquals(ConnectionState.signedOut, restarted.state.value.connection)
+        assertEquals(0, creates)
+        assertTrue(files.root.resolve("pending_dictations").listFiles()!!.isEmpty())
+        restarted.retrySessionClear().join()
+        assertFalse(restarted.state.value.sessionClearBlocked)
+        assertFalse(marker.isPending())
+        assertNull(credentials.value)
+        assertNull(snapshots.values[saved])
+    }
+
+    @Test fun unconfirmedOfflineLogoutBlocksNewSessionsUntilMarkerRetrySucceeds() = runTest {
+        val original = store()
+        original.signIn(saved.serverURL, user.username, "password"); advanceUntilIdle()
+        val gate = CompletableDeferred<Unit>()
+        credentials.beforeClear = { gate.await(); throw IOException("removal failed") }
+        credentials.beforeSave = { throw IOException("marker failed") }
+        service.logoutError = IOException("offline")
+        snapshots.clearError = IOException("cache unavailable")
+        original.signOut(); runCurrent()
+        original.signIn(saved.serverURL, user.username, "password")
+        original.restoreSavedSession()
+        original.enterDemoMode()
+        gate.complete(Unit); advanceUntilIdle()
+        assertTrue(original.state.value.sessionClearBlocked)
+        assertFalse(original.state.value.clearingSession)
+        assertEquals(saved, credentials.value)
+        assertEquals(listOf(saved), snapshots.clearAttempts)
+        assertEquals(1, service.logouts)
+        assertEquals(1, creates)
+        original.close()
+
+        val restarted = store(autoRestore = true); advanceUntilIdle()
+        restarted.restoreSavedSession().join()
+        restarted.signIn(saved.serverURL, user.username, "password").join()
+        restarted.enterDemoMode()
+        assertTrue(restarted.state.value.sessionClearBlocked)
+        assertEquals(ConnectionState.signedOut, restarted.state.value.connection)
+        assertEquals(StateSnapshot(), restarted.state.value.data)
+        assertEquals(1, creates)
+        credentials.beforeSave = {}
+        snapshots.clearError = null
+        restarted.retrySessionClear().join()
+        assertFalse(restarted.state.value.sessionClearBlocked)
+        assertEquals(AppMessage(R.string.credential_clear_failed), restarted.state.value.authError)
+        assertTrue(credentials.value!!.sessionToken.isBlank())
+        assertNull(snapshots.values[saved])
+        assertEquals(1, service.logouts)
+        restarted.close()
+
+        val next = store(autoRestore = true); advanceUntilIdle()
+        assertFalse(next.state.value.sessionClearBlocked)
+        assertEquals(ConnectionState.signedOut, next.state.value.connection)
+        assertEquals(1, creates)
+    }
+
+    @Test fun snapshotFailureDoesNotPreventCredentialRemovalOrRemoteLogout() = runTest {
+        val original = store()
+        original.signIn(saved.serverURL, user.username, "password"); advanceUntilIdle()
+        snapshots.clearError = IOException("cache unavailable")
+        original.signOut().join()
+        assertNull(credentials.value)
+        assertEquals(AppMessage(R.string.snapshot_clear_failed), original.state.value.authError)
+        assertEquals(1, service.logouts)
+        assertNotNull(snapshots.values[saved])
+        val restarted = store(autoRestore = true); advanceUntilIdle()
+        assertEquals(ConnectionState.signedOut, restarted.state.value.connection)
+        assertEquals(StateSnapshot(), restarted.state.value.data)
+        assertEquals(1, creates)
+    }
+
+    @Test fun restore401SurvivesBothCleanupFailuresAndNeverReopensCachedAccount() = runTest {
+        credentials.value = saved
+        snapshots.values[saved] = initial
+        credentials.beforeClear = { throw IllegalStateException("credential removal failed") }
+        snapshots.clearError = IOException("cache unavailable")
+        service.meError = HappyClawApiError.Unauthorized()
+        val original = store(autoRestore = true); advanceUntilIdle()
+        assertEquals(ConnectionState.signedOut, original.state.value.connection)
+        assertEquals(StateSnapshot(), original.state.value.data)
+        assertEquals(AppMessage(R.string.credential_clear_failed), original.state.value.authError)
+        assertEquals(listOf(saved), snapshots.clearAttempts)
+        assertEquals(0, service.logouts)
+        assertEquals(1, service.closes)
+        original.close()
+
+        service.meError = IOException("offline")
+        val restarted = store(autoRestore = true); advanceUntilIdle()
+        assertEquals(ConnectionState.signedOut, restarted.state.value.connection)
+        assertEquals(StateSnapshot(), restarted.state.value.data)
+        assertEquals(1, creates)
+    }
+
+    @Test fun restore401ClearsLocalDataEvenWhenServiceCloseThrows() = runTest {
+        credentials.value = saved
+        snapshots.values[saved] = initial
+        service.meError = HappyClawApiError.Unauthorized()
+        service.closeError = IOException("close failed")
+        val original = store(autoRestore = true); advanceUntilIdle()
+        assertEquals(1, service.closes)
+        assertEquals(0, service.logouts)
+        assertNull(credentials.value)
+        assertNull(snapshots.values[saved])
+        assertFalse(original.state.value.clearingSession)
+        assertEquals(AppMessage(R.string.session_expired), original.state.value.authError)
+        original.close()
+
+        val restarted = store(autoRestore = true); advanceUntilIdle()
+        assertEquals(ConnectionState.signedOut, restarted.state.value.connection)
+        assertEquals(1, creates)
+    }
+
+    @Test fun refresh401PreservesCredentialWarningWhenServiceCloseIsCancelled() = runTest {
+        val store = store()
+        store.signIn(saved.serverURL, user.username, "password"); advanceUntilIdle()
+        credentials.beforeClear = { throw IOException("commit failed") }
+        service.closeError = CancellationException("close cancelled")
+        service.agentsError = HappyClawApiError.Unauthorized()
+        store.selectTab(AppTab.agents); advanceUntilIdle()
+        assertEquals(1, service.closes)
+        assertEquals(1, socketCloses)
+        assertEquals(listOf(saved), snapshots.clearAttempts)
+        assertNull(snapshots.values[saved])
+        assertFalse(store.state.value.clearingSession)
+        assertEquals(AppMessage(R.string.credential_clear_failed), store.state.value.authError)
+        val restarted = store(autoRestore = true); advanceUntilIdle()
+        assertEquals(ConnectionState.signedOut, restarted.state.value.connection)
+        assertEquals(1, creates)
+    }
+
+    @Test fun offlineLogoutSucceedsEvenWhenServiceCloseThrows() = runTest {
+        val store = store()
+        store.signIn(saved.serverURL, user.username, "password"); advanceUntilIdle()
+        service.logoutError = IOException("offline")
+        service.closeError = IllegalStateException("close failed")
+        val logout = store.signOut()
+        logout.join()
+        assertFalse(logout.isCancelled)
+        assertEquals(1, service.logouts)
+        assertEquals(1, service.closes)
+        assertNull(credentials.value)
+        assertNull(snapshots.values[saved])
+        assertFalse(store.state.value.clearingSession)
+        assertNull(store.state.value.authError)
+    }
+
+    @Test fun offlineLogoutStillClearsLocalDataWhenSocketCloseFails() = runTest {
+        val original = store()
+        original.signIn(saved.serverURL, user.username, "password"); advanceUntilIdle()
+        socketCloseError = IOException("socket unavailable")
+        service.logoutError = IOException("offline")
+        val logout = original.signOut()
+        logout.join()
+        assertFalse(logout.isCancelled)
+        assertNull(credentials.value)
+        assertEquals(listOf(saved), snapshots.clearAttempts)
+        assertNull(snapshots.values[saved])
+        assertEquals(ConnectionState.signedOut, original.state.value.connection)
+        assertFalse(original.state.value.clearingSession)
+        assertNull(original.state.value.authError)
+        assertEquals(1, service.logouts)
+        original.close()
+        assertEquals(1, socketCloses)
+        assertEquals(1, service.closes)
+    }
+
+    @Test fun socketCloseCancellationPropagatesAfterLogoutCleanup() = runTest {
+        val original = store()
+        original.signIn(saved.serverURL, user.username, "password"); advanceUntilIdle()
+        socketCloseError = CancellationException("socket cancelled")
+        val logout = original.signOut()
+        logout.join()
+        assertTrue(logout.isCancelled)
+        assertNull(credentials.value)
+        assertNull(snapshots.values[saved])
+        assertFalse(original.state.value.clearingSession)
+        assertEquals(1, socketCloses)
+        assertEquals(0, service.logouts)
+        assertEquals(1, service.closes)
+    }
+
+    @Test fun refresh401WithSocketAndCredentialFailuresCannotRestoreRetiredAccount() = runTest {
+        val original = store()
+        original.signIn(saved.serverURL, user.username, "password"); advanceUntilIdle()
+        socketCloseError = IllegalStateException("socket close failed")
+        credentials.beforeClear = { throw IOException("commit failed") }
+        service.agentsError = HappyClawApiError.Unauthorized()
+        original.selectTab(AppTab.agents); advanceUntilIdle()
+        assertEquals(AppMessage(R.string.credential_clear_failed), original.state.value.authError)
+        assertFalse(original.state.value.clearingSession)
+        assertEquals(listOf(saved), snapshots.clearAttempts)
+        assertNull(snapshots.values[saved])
+        assertEquals(1, socketCloses)
+        assertEquals(1, service.closes)
+        assertEquals(0, service.logouts)
+        original.close()
+
+        val restarted = store(autoRestore = true); advanceUntilIdle()
+        assertEquals(ConnectionState.signedOut, restarted.state.value.connection)
+        assertNull(restarted.state.value.currentUser)
+        assertEquals(1, creates)
+        assertEquals(1, sockets)
+    }
+
+    @Test fun credentialCancellationStillInvalidatesRecordAndClearsSnapshotBeforePropagating() = runTest {
+        val store = store()
+        store.signIn(saved.serverURL, user.username, "password"); advanceUntilIdle()
+        credentials.beforeClear = { throw CancellationException("clear cancelled") }
+        val logout = store.signOut()
+        logout.join()
+        assertTrue(logout.isCancelled)
+        assertEquals(0, service.logouts)
+        assertEquals(1, service.closes)
+        assertNull(snapshots.values[saved])
+        assertFalse(store.state.value.clearingSession)
+        assertEquals(AppMessage(R.string.credential_clear_failed), store.state.value.authError)
+        val restarted = store(autoRestore = true); advanceUntilIdle()
+        assertEquals(ConnectionState.signedOut, restarted.state.value.connection)
+        assertEquals(1, creates)
+    }
+
+    @Test fun snapshotCancellationReleasesPendingLogoutAndSkipsRemoteCall() = runTest {
+        val store = store()
+        store.signIn(saved.serverURL, user.username, "password"); advanceUntilIdle()
+        snapshots.clearError = CancellationException("cache clear cancelled")
+        val logout = store.signOut()
+        logout.join()
+        assertTrue(logout.isCancelled)
+        assertNull(credentials.value)
+        assertEquals(listOf(saved), snapshots.clearAttempts)
+        assertFalse(store.state.value.clearingSession)
+        assertEquals(AppMessage(R.string.snapshot_clear_failed), store.state.value.authError)
+        assertEquals(0, service.logouts)
+        assertEquals(1, service.closes)
+    }
+
+    @Test fun failedFallbackWriteDuringRefresh401StillClearsSnapshotAndReportsFailure() = runTest {
+        val store = store()
+        store.signIn(saved.serverURL, user.username, "password"); advanceUntilIdle()
+        credentials.beforeClear = { throw IOException("removal failed") }
+        credentials.beforeSave = { throw IOException("write failed") }
+        service.agentsError = HappyClawApiError.Unauthorized()
+        store.selectTab(AppTab.agents); advanceUntilIdle()
+        assertEquals(ConnectionState.signedOut, store.state.value.connection)
+        assertEquals(AppMessage(R.string.credential_clear_failed), store.state.value.authError)
+        assertNull(snapshots.values[saved])
+        assertEquals(1, socketCloses)
+        assertTrue(store.state.value.sessionClearBlocked)
+        assertEquals(saved, credentials.value)
+        store.close()
+
+        service.meError = IOException("offline")
+        val restarted = store(autoRestore = true); advanceUntilIdle()
+        assertEquals(ConnectionState.signedOut, restarted.state.value.connection)
+        assertTrue(restarted.state.value.sessionClearBlocked)
+        assertFalse(restarted.state.value.restoring)
+        assertEquals(AppMessage(R.string.credential_clear_failed), restarted.state.value.authError)
+        assertNull(restarted.state.value.currentUser)
+        assertEquals(1, creates)
+        assertEquals(1, sockets)
+
+        restarted.retrySessionClear().join()
+        assertTrue(restarted.state.value.sessionClearBlocked)
+        assertEquals(saved, credentials.value)
+        credentials.beforeClear = {}
+        restarted.retrySessionClear().join()
+        assertFalse(restarted.state.value.sessionClearBlocked)
+        assertNull(credentials.value)
+        restarted.close()
+
+        val next = store(autoRestore = true); advanceUntilIdle()
+        assertFalse(next.state.value.sessionClearBlocked)
+        assertEquals(ConnectionState.signedOut, next.state.value.connection)
+        assertEquals(1, creates)
+    }
+
+    @Test fun cancelledLogoutFinishesCleanupBeforeNextLoginWithoutPublishingStaleError() = runTest {
+        val store = store()
+        store.signIn(saved.serverURL, user.username, "password"); advanceUntilIdle()
+        val gate = CompletableDeferred<Unit>()
+        credentials.beforeClear = { gate.await(); throw IOException("removal failed") }
+        val logout = store.signOut()
+        assertTrue(store.state.value.clearingSession)
+        assertNull(store.state.value.currentUser)
+        logout.cancel()
+        service.loginResult = LoginOutcome.Authenticated(user, "replacement")
+        store.signIn(saved.serverURL, user.username, "password"); runCurrent()
+        assertEquals(saved, credentials.value)
+        gate.complete(Unit); advanceUntilIdle()
+        assertEquals(listOf(saved), snapshots.clearAttempts)
+        assertEquals(saved.copy(sessionToken = "replacement"), credentials.value)
+        assertEquals(ConnectionState.connected, store.state.value.connection)
+        assertNull(store.state.value.authError)
+        assertFalse(store.state.value.clearingSession)
+        assertEquals(1, service.closes)
     }
 
     @Test fun responseAfterLogoutCannotResurrectAccount() = runTest {
@@ -1031,6 +1476,7 @@ class AppStoreTest {
         var beforePair: suspend () -> Unit = {}
         var meError: Exception? = null
         var logoutError: Exception? = null
+        var closeError: Exception? = null
         var workspaceError: Exception? = null
         var agentsError: Exception? = null
         var automationError: Exception? = null
@@ -1065,17 +1511,19 @@ class AppStoreTest {
         override suspend fun workspaces(): HappyClawApiClient.WorkspacesWithSessions { beforeWorkspace(); workspaceError?.let { throw it }; return workspaceResult }
         override suspend fun agents(): List<AgentProfile> { agentCalls++; beforeAgents(); agentsError?.let { throw it }; return emptyList() }
         override suspend fun automations(): List<AutomationItem> { automationCalls++; beforeAutomations(); automationError?.let { throw it }; return emptyList() }
-        override fun close() { closes++ }
+        override fun close() { closes++; closeError?.let { throw it } }
     }
 }
 
 internal class MemoryCredentials : CredentialStore {
     var value: ServerCredentials? = null
     var clears = 0
-    override suspend fun read() = value
+    var readError: Exception? = null
+    override suspend fun read(): ServerCredentials? { readError?.let { throw it }; return value }
     var beforeSave: suspend () -> Unit = {}
     override suspend fun save(credentials: ServerCredentials) { beforeSave(); value = credentials }
-    override suspend fun clear() { clears++; value = null }
+    var beforeClear: suspend () -> Unit = {}
+    override suspend fun clear() { clears++; beforeClear(); value = null }
 }
 internal class MemoryAppearance : AppearanceRepository {
     override val preferences = MutableStateFlow(AppearancePreferences())
@@ -1086,5 +1534,11 @@ internal class MemorySnapshots : StateSnapshotStore {
     val values = mutableMapOf<ServerCredentials, StateSnapshot>()
     override suspend fun read(credentials: ServerCredentials) = values[credentials]
     override suspend fun save(credentials: ServerCredentials, value: StateSnapshot) { values[credentials] = value }
-    override suspend fun clear(credentials: ServerCredentials) { values.remove(credentials) }
+    var clearError: Exception? = null
+    val clearAttempts = mutableListOf<ServerCredentials>()
+    override suspend fun clear(credentials: ServerCredentials) {
+        clearAttempts += credentials
+        clearError?.let { throw it }
+        values.remove(credentials)
+    }
 }

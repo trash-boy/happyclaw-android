@@ -5,24 +5,38 @@ import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import android.util.Base64
 import io.happyclaw.kit.*
+import java.io.File
+import java.nio.file.Files
 import java.security.GeneralSecurityException
 import java.security.KeyStore
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.encodeToString
 
 private const val ALIAS = "io.happyclaw.android.credentials.v1"
 
+internal data class CredentialClearResult(
+    val invalidated: Boolean,
+    val failure: Exception? = null,
+)
+
+internal interface ConfirmingCredentialStore : CredentialStore {
+    suspend fun clearConfirmed(): CredentialClearResult
+}
+
 /**
  * Credentials are one authenticated AES-GCM record; only ciphertext and the IV leave the Keystore.
  */
-class KeystoreCredentialStore(context: Context) : CredentialStore {
+internal class KeystoreCredentialStore(context: Context) : ConfirmingCredentialStore {
     private val preferences =
         context.getSharedPreferences("happyclaw_credentials", Context.MODE_PRIVATE)
+    private val signedOut by lazy { SignedOutMarker(context.noBackupFilesDir) }
     private val lock = Any()
 
     private fun key(create: Boolean = true): SecretKey {
@@ -54,6 +68,7 @@ class KeystoreCredentialStore(context: Context) : CredentialStore {
     override suspend fun read(): ServerCredentials? =
         withContext(Dispatchers.IO) {
             synchronized(lock) {
+                if (signedOut.blocksRestore()) return@synchronized null
                 readCredentialRecord(
                     readRecord = { preferences.getString("record", null) },
                     decrypt = { record ->
@@ -78,26 +93,101 @@ class KeystoreCredentialStore(context: Context) : CredentialStore {
     override suspend fun save(credentials: ServerCredentials) {
         withContext(Dispatchers.IO) {
             synchronized(lock) {
-                val bytes = encryptCredentialRecord(credentials, { key() }, ::deleteKey)
-                check(
-                    preferences
-                        .edit()
+                signedOut.save(credentials) {
+                    val bytes = encryptCredentialRecord(credentials, { key() }, ::deleteKey)
+                    preferences.edit()
                         .putString("record", Base64.encodeToString(bytes, Base64.NO_WRAP))
                         .commit()
-                ) {
-                    "Credential write failed"
                 }
             }
         }
     }
 
     override suspend fun clear() {
+        clearConfirmed().failure?.let { throw it }
+    }
+
+    override suspend fun clearConfirmed(): CredentialClearResult =
         withContext(Dispatchers.IO) {
             synchronized(lock) {
-                check(preferences.edit().clear().commit()) { "Credential removal failed" }
+                clearCredentialRecordConfirmed(::deleteKey) { preferences.edit().clear().commit() }
             }
         }
+}
+
+/** Empty write-ahead flag, independent of the credential record and its signed-out fallback. */
+class SessionClearMarker(directory: File, private val io: CoroutineDispatcher = Dispatchers.IO) {
+    private val file = File(directory, "session-clear-pending")
+
+    suspend fun isPending(): Boolean = withContext(io) { !Files.notExists(file.toPath()) }
+
+    suspend fun begin() = withContext(io) {
+        file.createNewFile()
+        check(Files.exists(file.toPath())) { "Could not confirm pending sign-out" }
     }
+
+    suspend fun finish() = withContext(io) {
+        Files.deleteIfExists(file.toPath())
+        Unit
+    }
+}
+
+/** The fallback must work even when neither the Keystore nor SharedPreferences is writable. */
+internal class SignedOutMarker(directory: File) {
+    private val marker = File(directory, "credentials-signed-out")
+
+    // Unknown file status must not grant access to a possibly retired account.
+    fun blocksRestore(): Boolean = !Files.notExists(marker.toPath())
+
+    // Writing must positively confirm the marker file exists on disk.
+    fun isConfirmed(): Boolean = Files.exists(marker.toPath())
+
+    fun save(credentials: ServerCredentials, commitRecord: () -> Boolean) {
+        if (credentials.sessionToken.isBlank()) {
+            marker.createNewFile()
+            check(isConfirmed()) { "Sign-out marker creation failed" }
+            return
+        }
+        check(commitRecord()) { "Credential write failed" }
+        Files.deleteIfExists(marker.toPath())
+    }
+}
+
+/** Invalidate the ciphertext first and report whether either key or record removal confirmed invalidation. */
+internal fun clearCredentialRecordConfirmed(
+    deleteKey: () -> Unit,
+    removeRecord: () -> Boolean,
+): CredentialClearResult {
+    // Defer any key error until removal has run. A failed commit must never mask cancellation.
+    val keyFailure = try {
+        deleteKey()
+        null
+    } catch (e: Exception) { e }
+    val removalFailure = try {
+        check(removeRecord()) { "Credential removal failed" }
+        null
+    } catch (e: Exception) { e }
+    val failure = when {
+        removalFailure == null -> keyFailure
+        keyFailure == null || keyFailure === removalFailure -> removalFailure
+        keyFailure is CancellationException -> {
+            keyFailure.addSuppressed(removalFailure)
+            keyFailure
+        }
+        else -> {
+            removalFailure.addSuppressed(keyFailure)
+            removalFailure
+        }
+    }
+    return CredentialClearResult(
+        invalidated = keyFailure == null || removalFailure == null,
+        failure = failure,
+    )
+}
+
+/** Invalidate the ciphertext first, even if SharedPreferences cannot persist its removal. */
+internal fun clearCredentialRecord(deleteKey: () -> Unit, removeRecord: () -> Boolean) {
+    clearCredentialRecordConfirmed(deleteKey, removeRecord).failure?.let { throw it }
 }
 
 internal fun encryptCredentialRecord(

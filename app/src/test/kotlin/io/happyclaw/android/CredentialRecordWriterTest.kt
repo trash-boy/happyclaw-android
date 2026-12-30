@@ -20,6 +20,77 @@ class CredentialRecordWriterTest {
     private val credentials = ServerCredentials("https://claw.example", "alice", "secret")
     private val validKey = KeyGenerator.getInstance("AES").apply { init(256) }.generateKey()
 
+    @Test fun clearDeletesKeyBeforeRemovingRecord() {
+        val events = mutableListOf<String>()
+        clearCredentialRecord({ events += "delete" }, { events += "remove"; true })
+        assertEquals(listOf("delete", "remove"), events)
+    }
+
+    @Test fun failedCommitLeavesCiphertextUnreadableEvenAfterKeyRecreation() {
+        var key: SecretKey? = validKey
+        val record = encryptCredentialRecord(credentials, { checkNotNull(key) }, { error("unexpected deletion") })
+        assertThrows(IllegalStateException::class.java) {
+            clearCredentialRecord({ key = null }, { false })
+        }
+        assertEquals(null, key)
+        val replacement = KeyGenerator.getInstance("AES").apply { init(256) }.generateKey()
+        assertThrows(GeneralSecurityException::class.java) { decrypt(record, replacement) }
+    }
+
+    @Test fun throwingRemovalStillInvalidatesKeyAndReportsError() {
+        var deletions = 0
+        val failure = IllegalStateException("preferences unavailable")
+        val thrown = assertThrows(IllegalStateException::class.java) {
+            clearCredentialRecord({ deletions++ }, { throw failure })
+        }
+        assertSame(failure, thrown)
+        assertEquals(1, deletions)
+    }
+
+    @Test fun failedKeyDeletionStillRemovesRecordAndReportsError() {
+        var removals = 0
+        val failure = KeyStoreException("key unavailable")
+        val thrown = assertThrows(KeyStoreException::class.java) {
+            clearCredentialRecord({ throw failure }, { removals++; true })
+        }
+        assertSame(failure, thrown)
+        assertEquals(1, removals)
+    }
+
+    @Test fun onlyFailureOfBothKeyAndRecordRemovalLeavesInvalidationUnconfirmed() {
+        val failedKey = { throw KeyStoreException("unavailable") }
+        val keyDeleted = clearCredentialRecordConfirmed({}, { false })
+        assertEquals(true, keyDeleted.invalidated)
+        assertEquals(IllegalStateException::class.java, keyDeleted.failure?.javaClass)
+        val recordRemoved = clearCredentialRecordConfirmed(failedKey, { true })
+        assertEquals(true, recordRemoved.invalidated)
+        assertEquals(KeyStoreException::class.java, recordRemoved.failure?.javaClass)
+        val neither = clearCredentialRecordConfirmed(failedKey, { false })
+        assertEquals(false, neither.invalidated)
+        assertEquals(IllegalStateException::class.java, neither.failure?.javaClass)
+    }
+
+    @Test fun failedCommitCannotMaskKeyDeletionCancellation() {
+        val cancellation = CancellationException("key deletion cancelled")
+        var removals = 0
+        val thrown = assertThrows(CancellationException::class.java) {
+            clearCredentialRecord({ throw cancellation }, { removals++; false })
+        }
+        assertSame(cancellation, thrown)
+        assertEquals(1, removals)
+        assertEquals(IllegalStateException::class.java, thrown.suppressed.single().javaClass)
+    }
+
+    @Test fun removalCancellationPreservesConcurrentKeyFailure() {
+        val failure = KeyStoreException("key unavailable")
+        val cancellation = CancellationException("removal cancelled")
+        val thrown = assertThrows(CancellationException::class.java) {
+            clearCredentialRecord({ throw failure }, { throw cancellation })
+        }
+        assertSame(cancellation, thrown)
+        assertSame(failure, thrown.suppressed.single())
+    }
+
     @Test fun healthyKeyIsUsedOnceWithoutDeletion() {
         var lookups = 0
         val record = encryptCredentialRecord(credentials, { lookups++; validKey }, { error("unexpected deletion") })

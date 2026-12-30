@@ -60,6 +60,7 @@ class AppViewModel(private val store: AppStore) : ViewModel() {
     fun cancelTwoFactor() = store.cancelTwoFactor()
     fun enterDemo() = store.enterDemoMode()
     fun signOut() { store.signOut() }
+    fun retrySessionClear() { store.retrySessionClear() }
     fun selectTab(tab: AppTab) = store.selectTab(tab)
     fun selectSession(workspace: String, session: String) = store.selectSession(workspace, session)
     fun refresh() { store.refresh(userInitiated = true) }
