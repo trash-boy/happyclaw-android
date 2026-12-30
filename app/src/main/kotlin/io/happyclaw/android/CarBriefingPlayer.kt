@@ -16,14 +16,17 @@ internal interface BriefingAudioFocus {
     fun abandon()
 }
 
-internal class AndroidBriefingAudioFocus(private val manager: AudioManager) : BriefingAudioFocus {
+internal class AndroidBriefingAudioFocus(
+    private val manager: AudioManager,
+    private val gain: Int = AudioManager.AUDIOFOCUS_GAIN,
+) : BriefingAudioFocus {
     private var held: AudioFocusRequest? = null
 
     override fun request(onLoss: () -> Unit): Boolean {
         val attributes = AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_MEDIA)
             .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH).build()
         lateinit var request: AudioFocusRequest
-        request = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
+        request = AudioFocusRequest.Builder(gain)
             .setAudioAttributes(attributes)
             .setWillPauseWhenDucked(true)
             .setOnAudioFocusChangeListener { change ->
