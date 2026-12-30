@@ -49,6 +49,40 @@ class InsetBottomSheetUiTest {
         }
     }
 
+    @Test fun inspectorCloseTargetsHeaderInsteadOfEquallyNamedBackdrop() {
+        var closed = false
+        var backdropTapped = false
+        val view = ComposeView(paparazzi.context).apply {
+            setContent {
+                HappyClawTheme(AppearancePreferences(appearanceMode = HappyClawAppearanceMode.dark), carMode = true) {
+                    WideSheetDialogContent(onDismissRequest = { backdropTapped = true }) {
+                        InspectorHeader { closed = true }
+                    }
+                }
+            }
+        }
+        val root = object : FrameLayout(paparazzi.context) {
+            override fun dispatchDraw(canvas: Canvas) {
+                super.dispatchDraw(canvas)
+                if (closed) return
+                val tree = (view.getChildAt(0) as ViewRootForTest).semanticsOwner.rootSemanticsNode
+                val dismissals = descendants(tree).filter {
+                    it.config.getOrNull(SemanticsProperties.ContentDescription)?.contains("关闭提示") == true &&
+                        it.config.contains(SemanticsActions.OnClick)
+                }
+                assertEquals(2, dismissals.size)
+                val close = dismissals.single { it.config.getOrNull(SemanticsProperties.TestTag) == "inspector.close" }
+                assertTrue(close.config[SemanticsActions.OnClick].action!!.invoke())
+            }
+        }
+        root.addView(view)
+        paparazzi.snapshot(root)
+        assertTrue(closed)
+        assertFalse(backdropTapped)
+    }
+
+    private fun descendants(node: SemanticsNode): List<SemanticsNode> = listOf(node) + node.children.flatMap(::descendants)
+
     private fun checkDialog(mode: HappyClawAppearanceMode, content: @Composable () -> Unit) {
         var ime by mutableIntStateOf(0)
         var observedIme = -1
@@ -64,7 +98,6 @@ class InsetBottomSheetUiTest {
                 }
             }
         }
-        fun descendants(node: SemanticsNode): List<SemanticsNode> = listOf(node) + node.children.flatMap(::descendants)
         var checks = 0
         val root = object : FrameLayout(paparazzi.context) {
             var frame = 0
@@ -75,7 +108,13 @@ class InsetBottomSheetUiTest {
                 assertEquals(ime, observedIme)
                 val owner = (view.getChildAt(0) as ViewRootForTest).semanticsOwner
                 val nodes = descendants(owner.unmergedRootSemanticsNode)
-                val panel = nodes.single { it.config.getOrNull(SemanticsProperties.TestTag) == "panel" }.boundsInRoot
+                val tagged = nodes.single { it.config.getOrNull(SemanticsProperties.TestTag) == "panel" }
+                @OptIn(androidx.compose.ui.ExperimentalComposeUiApi::class)
+                val exported = generateSequence(tagged) { it.parent }.any {
+                    it.config.getOrNull(SemanticsPropertiesAndroid.TestTagsAsResourceId) == true
+                }
+                assertTrue(exported)
+                val panel = tagged.boundsInRoot
                 val bottom = 540 - maxOf(24, ime)
                 assertEquals(640f, panel.width, 1f)
                 assertEquals((32 + 1024) / 2f, panel.center.x, 1f)

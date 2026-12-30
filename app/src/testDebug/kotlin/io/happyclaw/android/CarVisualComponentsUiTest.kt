@@ -88,6 +88,8 @@ class CarVisualComponentsUiTest(private val car: Boolean, private val wide: Bool
                 val all = nodes(view)
                 val title = view.context.getString(R.string.car_auto_night)
                 assertEquals(car, all.any { it.config.getOrNull(SemanticsProperties.Text)?.any { text -> text.text == title } == true })
+                assertEquals(car, all.any { it.config.getOrNull(SemanticsProperties.TestTag) == "appearance.autoNight" })
+                assertTrue(all.any { it.config.getOrNull(SemanticsProperties.TestTag) == "appearance.preview.light" })
                 assertFalse(dark)
                 if (car) {
                     val toggle = all.first { it.config.getOrNull(SemanticsProperties.Role) == Role.Switch }
@@ -720,6 +722,10 @@ class CarVisualComponentsUiTest(private val car: Boolean, private val wide: Bool
                     val copy = all.buttons("复制")
                     assertEquals(2, read.size)
                     assertEquals(2, copy.size)
+                    assertEquals(listOf(first, second).map { "reply.read.${it.id}" },
+                        read.map { it.config[SemanticsProperties.TestTag] })
+                    assertEquals(listOf(first, second).map { "reply.copy.${it.id}" },
+                        copy.map { it.config[SemanticsProperties.TestTag] })
                     assertTrue((read + copy).all { it.boundsInRoot.height >= (if (car) 64f else 48f) })
                     assertTrue(spoken.isEmpty())
                     assertTrue(copy.first().config[SemanticsActions.OnClick].action!!.invoke())
@@ -731,6 +737,9 @@ class CarVisualComponentsUiTest(private val car: Boolean, private val wide: Bool
                     assertEquals(first.id, speech.activeId.value)
                     assertTrue(stop.single().config[SemanticsProperties.Selected])
                     assertEquals(1, all.buttons("已复制").size)
+                    assertEquals("reply.read.${first.id}", stop.single().config[SemanticsProperties.TestTag])
+                    assertEquals("reply.copy.${first.id}", all.buttons("已复制").single().config[SemanticsProperties.TestTag])
+                    assertEquals("reply.copy.${second.id}", all.buttons("复制").single().config[SemanticsProperties.TestTag])
                     assertTrue(read.single().config[SemanticsActions.OnClick].action!!.invoke())
                 }
                 9 -> {

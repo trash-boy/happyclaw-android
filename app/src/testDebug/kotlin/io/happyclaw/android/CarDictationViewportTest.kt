@@ -244,6 +244,8 @@ class CarDictationViewportTest(private val viewportWidth: Int, private val dark:
                         val labels = nodes.flatMap { it.config.getOrNull(SemanticsProperties.Text).orEmpty() }.map { it.text }
                         assertTrue(labels.containsAll(listOf("有 1 条离线语音待转写", "补转写", "清除")))
                         assertEquals(2, actions.size)
+                        assertEquals(listOf("pending_dictation.retry", "pending_dictation.clear"),
+                            actions.map { it.config[SemanticsProperties.TestTag] })
                         assertTrue(actions.first().config.contains(SemanticsProperties.Disabled))
                         assertFalse(actions.last().config.contains(SemanticsProperties.Disabled))
                         assertTrue(actions.first().boundsInRoot.right <= actions.last().boundsInRoot.left)

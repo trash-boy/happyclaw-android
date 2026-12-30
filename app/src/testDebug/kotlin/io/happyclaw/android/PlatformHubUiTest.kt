@@ -87,7 +87,11 @@ class PlatformHubUiTest(private val wide: Boolean) {
 
     @Test fun commuteBriefingOpensOnlyInCarMode() {
         renderHub(false, { assertFalse(hasText("今日通勤播报")) })
-        renderHub(true, { click(row("今日通勤播报")) })
+        renderHub(true, {
+            val entry = row("今日通勤播报")
+            assertEquals("briefing.open", entry.config[SemanticsProperties.TestTag])
+            click(entry)
+        })
         assertEquals(listOf(BRIEFING_ROUTE), opened)
     }
 

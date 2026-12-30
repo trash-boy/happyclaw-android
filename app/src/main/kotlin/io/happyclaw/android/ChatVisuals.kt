@@ -145,7 +145,7 @@ internal fun ReplyActions(message: ChatMessage, speech: ReplySpeechController) {
         }
         FilledTonalButton(
             onClick = { speech.toggle(message.id, message.content) },
-            modifier = button.semantics { selected = reading },
+            modifier = button.testTag("reply.read.${message.id}").semantics { selected = reading },
             colors = if (reading) ButtonDefaults.buttonColors() else ButtonDefaults.filledTonalButtonColors(),
             contentPadding = padding,
         ) {
@@ -155,10 +155,17 @@ internal fun ReplyActions(message: ChatMessage, speech: ReplySpeechController) {
         }
         TextButton(
             onClick = {
-                copied = runCatching { clipboard.setText(AnnotatedString(message.content)) }.isSuccess
+                copied = try {
+                    clipboard.setText(AnnotatedString(message.content))
+                    true
+                } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                    throw cancelled
+                } catch (_: Exception) {
+                    false
+                }
                 if (!copied) android.widget.Toast.makeText(context, R.string.reply_copy_failed, android.widget.Toast.LENGTH_SHORT).show()
             },
-            modifier = button,
+            modifier = button.testTag("reply.copy.${message.id}"),
             contentPadding = padding,
         ) {
             Icon(if (copied) Icons.Rounded.Check else Icons.Rounded.ContentCopy, null, icon)
@@ -286,7 +293,7 @@ internal fun FloatingComposer(chat: ChatSessionState, store: WorkflowStore, targ
             // The composer is measured before the weighted timeline. Leave space for messages
             // even when a multiline draft sits above a second row of controls.
             val shortEditor = compactHeight && maxHeight < 200.dp && (stackedCarActions || (stopping && followUpsSupported))
-            val editorModifier = Modifier
+            val editorModifier = Modifier.testTag("composer.input")
                 .heightIn(min = if (stackedCarActions) 44.dp else 0.dp, max = when {
                     shortEditor -> 48.dp
                     compactHeight -> 80.dp
@@ -355,7 +362,7 @@ internal fun FloatingComposer(chat: ChatSessionState, store: WorkflowStore, targ
                                 }
                             }
                             if (carMode && dictate != null) {
-                                TextButton(onClick = dictate, enabled = hasTarget, modifier = Modifier.heightIn(min = 48.dp)) { Text(stringResource(R.string.car_voice_input)) }
+                                TextButton(onClick = dictate, enabled = hasTarget, modifier = Modifier.testTag("composer.voice").heightIn(min = 48.dp)) { Text(stringResource(R.string.car_voice_input)) }
                             }
                             if (chat.streaming && hasDraft) FilledTonalIconButton(onClick = {
                                 haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove); send()
@@ -385,7 +392,7 @@ internal fun FloatingComposer(chat: ChatSessionState, store: WorkflowStore, targ
                             FilledTonalButton(
                                 onClick = dictate,
                                 enabled = hasTarget,
-                                modifier = Modifier.weight(1f).heightIn(min = 56.dp),
+                                modifier = Modifier.testTag("composer.voice").weight(1f).heightIn(min = 56.dp),
                                 contentPadding = PaddingValues(horizontal = 4.dp),
                             ) { Text(stringResource(R.string.car_voice_input)) }
                         }

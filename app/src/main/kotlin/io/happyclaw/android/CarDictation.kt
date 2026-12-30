@@ -647,12 +647,12 @@ internal fun PendingDictationBar(
                     }
                 },
                 enabled = connected && target != null && !busy && supported,
-                modifier = Modifier.heightIn(min = 48.dp),
+                modifier = Modifier.testTag("pending_dictation.retry").heightIn(min = 48.dp),
             ) {
                 if (busy) CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp)
                 else Text(stringResource(R.string.car_voice_retry))
             }
-            TextButton(onClick = queue::clear, enabled = !busy, modifier = Modifier.heightIn(min = 48.dp)) {
+            TextButton(onClick = queue::clear, enabled = !busy, modifier = Modifier.testTag("pending_dictation.clear").heightIn(min = 48.dp)) {
                 Text(stringResource(R.string.car_voice_clear))
             }
         }

@@ -80,6 +80,10 @@ class AccountUiTest(private val scenario: Scenario) {
                 super.dispatchDraw(canvas)
                 val owner = (view.getChildAt(0) as ViewRootForTest).semanticsOwner
                 val nodes = descendants(owner.unmergedRootSemanticsNode)
+                val version = descendants(owner.rootSemanticsNode).single {
+                    it.config.getOrNull(SemanticsProperties.TestTag) == "settings.version"
+                }
+                assertEquals(listOf(BuildConfig.VERSION_NAME), version.texts())
                 val pane = nodes.single { it.config.contains(SemanticsProperties.VerticalScrollAxisRange) }
                 assertEquals(minOf(width - 32, 720).toFloat(), pane.boundsInRoot.width, 1f)
                 assertEquals(width / 2f, pane.boundsInRoot.center.x, 1f)
@@ -92,6 +96,8 @@ class AccountUiTest(private val scenario: Scenario) {
                 assertEquals(!car, "扫码配对或切换服务器" in texts)
                 assertEquals(car || scenario == Scenario.ShortLandscape, "粘贴配对链接" in texts)
                 assertEquals(car, "优先使用内置录音转写" in texts)
+                assertEquals(car, nodes.any { it.config.getOrNull(SemanticsProperties.TestTag) == "settings.preferBuiltIn" &&
+                    it.config.contains(SemanticsProperties.ToggleableState) })
                 assertEquals(state.isDemo, "Demo 体验模式" in texts)
                 assertEquals(!state.isDemo, "真实服务器" in texts)
                 assertEquals(!state.isDemo, "WebSocket" in texts)

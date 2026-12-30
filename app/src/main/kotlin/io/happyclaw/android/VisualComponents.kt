@@ -43,9 +43,12 @@ internal fun BrandMark(modifier: Modifier = Modifier.size(40.dp)) {
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-internal fun ActionIcon(icon: ImageVector, label: String, enabled: Boolean = true, selected: Boolean = false, onClick: () -> Unit) {
+internal fun ActionIcon(
+    icon: ImageVector, label: String, enabled: Boolean = true, selected: Boolean = false,
+    modifier: Modifier = Modifier, onClick: () -> Unit,
+) {
     TooltipBox(positionProvider = TooltipDefaults.rememberPlainTooltipPositionProvider(), tooltip = { PlainTooltip { Text(label) } }, state = rememberTooltipState()) {
-        IconButton(onClick, enabled = enabled) {
+        IconButton(onClick, modifier = modifier, enabled = enabled) {
             Icon(icon, label, Modifier.size(20.dp), tint = if (selected) MaterialTheme.colorScheme.primary else LocalContentColor.current)
         }
     }
