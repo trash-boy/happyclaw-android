@@ -232,6 +232,9 @@ private fun AppearanceControls(preferences: AppearancePreferences, update: (Appe
     val p = preferences
     val isDark = LocalHappyClawTokens.current.isDark
     AppearanceModePicker(p.appearanceMode) { update(p.copy(appearanceMode = it)) }
+    if (LocalCarMode.current) {
+        SettingSwitch(stringResource(R.string.car_auto_night), p.carAutoNight) { update(p.copy(carAutoNight = it)) }
+    }
     SettingSwitch(stringResource(R.string.separate_themes), p.separateLightDarkThemes) { enabled ->
         update(p.copy(
             separateLightDarkThemes = enabled,

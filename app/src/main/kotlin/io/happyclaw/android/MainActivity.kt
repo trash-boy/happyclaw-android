@@ -20,7 +20,12 @@ import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.Modifier
+import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.repeatOnLifecycle
+import java.time.Clock
+import java.time.Instant
+import java.time.ZoneId
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewmodel.compose.viewModel
@@ -109,7 +114,17 @@ class MainActivity : ComponentActivity() {
                 }
             }
             val canScanQr = remember { canUseGmsBarcodeScanner() }
-            HappyClawTheme(appearance, carMode = BuildConfig.JITUO) {
+            // Refresh immediately on waking the head unit and at local minute boundaries.
+            val visualTime by produceState(System.currentTimeMillis()) {
+                lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+                    while (true) {
+                        value = System.currentTimeMillis()
+                        kotlinx.coroutines.delay(60_000L - value % 60_000L)
+                    }
+                }
+            }
+            val clock = Clock.fixed(Instant.ofEpochMilli(visualTime), ZoneId.systemDefault())
+            HappyClawTheme(appearance, carMode = BuildConfig.JITUO, clock = clock) {
                 val tokens = LocalHappyClawTokens.current
                 val dark = tokens.isDark
                 DisposableEffect(dark, tokens.canvas) {
@@ -130,9 +145,6 @@ class MainActivity : ComponentActivity() {
                     if (keepAwake) window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
                     else window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
                     onDispose { window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON) }
-                }
-                val visualTime by produceState(System.currentTimeMillis()) {
-                    while (true) { kotlinx.coroutines.delay(60_000); value = System.currentTimeMillis() }
                 }
                 CompositionLocalProvider(
                     LocalChatAppearance provides appearance,

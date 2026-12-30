@@ -34,6 +34,9 @@ import io.happyclaw.design.LocalHappyClawTokens
 import io.happyclaw.kit.HappyClawApiError
 import io.happyclaw.kit.rethrowIfCancellation
 import java.io.File
+import java.io.IOException
+import java.net.ProtocolException
+import javax.net.ssl.SSLException
 import java.util.Locale
 import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.CancellationException
@@ -164,7 +167,7 @@ internal class CarDictationSessionController(
             onNotifyMessage(R.string.car_voice_demo_unsupported)
             return false
         }
-        if (store.isOffline) {
+        if (store.isOffline && store.pendingDictations == null) {
             onFallbackToKeyboard()
             onNotifyMessage(R.string.car_voice_offline)
             return false
@@ -279,9 +282,19 @@ internal class CarDictationSessionController(
                     onNotifyMessage(R.string.car_voice_empty)
                     return@launch
                 }
+                val queue = store.pendingDictations
+                if (store.isOffline && queue != null) {
+                    if (generation == store.generation && queue.enqueue(recorded.file)) {
+                        onNotifyMessage(R.string.car_voice_saved)
+                    } else onNotifyMessage(R.string.car_voice_transcribe_failed)
+                    return@launch
+                }
                 val audioBytes = withContext(ioDispatcher) { recorded.file.readBytes() }
-                deleteTempAudioFileQuietly(tempFile)
-                tempFile = null
+                // Keep the original active until we know whether it needs to move to the queue.
+                if (queue == null) {
+                    deleteTempAudioFileQuietly(tempFile)
+                    tempFile = null
+                }
 
                 if (current !== capture) return@launch
                 if (store.dictationTarget(originalTarget, generation, currentTarget()) == null) {
@@ -330,8 +343,14 @@ internal class CarDictationSessionController(
             } catch (e: Exception) {
                 e.rethrowIfCancellation()
                 if (current === capture) {
-                    if (capture.session != null) interruptRecording(e)
-                    else onNotifyMessage(R.string.car_voice_transcribe_failed)
+                    val failedUpload = capture.uploading && e is IOException && e !is SSLException && e !is ProtocolException
+                    when {
+                        capture.session != null -> interruptRecording(e)
+                        failedUpload && currentCoroutineContext().isActive && generation == store.generation &&
+                            tempFile != null && store.pendingDictations?.enqueue(tempFile) == true ->
+                            onNotifyMessage(R.string.car_voice_saved)
+                        else -> onNotifyMessage(R.string.car_voice_transcribe_failed)
+                    }
                 }
             } finally {
                 deleteTempAudioFileQuietly(tempFile)
@@ -494,6 +513,46 @@ internal fun rememberCarDictation(store: WorkflowStore, target: String?, keyboar
                     startBuiltInRecording(activeTarget, generation)
                 },
             )
+        }
+    }
+}
+
+@Composable
+internal fun PendingDictationBar(
+    store: WorkflowStore, target: String?, generation: Long, connected: Boolean, supported: Boolean,
+) {
+    val queue = store.pendingDictations ?: return
+    val count by queue.count.collectAsState()
+    val busy by queue.retrying.collectAsState()
+    LaunchedEffect(queue, connected) { queue.prune() }
+    if (count == 0) return
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    Surface(
+        Modifier.fillMaxWidth().padding(top = 4.dp),
+        shape = RoundedCornerShape(12.dp),
+        color = MaterialTheme.colorScheme.secondaryContainer,
+    ) {
+        Row(Modifier.padding(start = 12.dp, end = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+            Text(stringResource(R.string.car_voice_pending, count), Modifier.weight(1f), style = MaterialTheme.typography.titleSmall)
+            Button(
+                onClick = {
+                    if (target != null) scope.launch {
+                        val language = Locale.getDefault().language.takeUnless { it.isBlank() || it == "und" }
+                        queue.retry(store, target, generation, language)?.let {
+                            Toast.makeText(context, it, Toast.LENGTH_SHORT).show()
+                        }
+                    }
+                },
+                enabled = connected && target != null && !busy && supported,
+                modifier = Modifier.heightIn(min = 48.dp),
+            ) {
+                if (busy) CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp)
+                else Text(stringResource(R.string.car_voice_retry))
+            }
+            TextButton(onClick = queue::clear, enabled = !busy, modifier = Modifier.heightIn(min = 48.dp)) {
+                Text(stringResource(R.string.car_voice_clear))
+            }
         }
     }
 }

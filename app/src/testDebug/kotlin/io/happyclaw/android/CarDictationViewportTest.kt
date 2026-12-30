@@ -28,7 +28,9 @@ import com.android.resources.ScreenOrientation
 import io.happyclaw.design.HappyClawTheme
 import io.happyclaw.domain.AppearancePreferences
 import io.happyclaw.domain.HappyClawAppearanceMode
+import io.happyclaw.kit.ServerCredentials
 import java.io.File
+import java.nio.file.Files
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.test.TestScope
@@ -177,6 +179,85 @@ class CarDictationViewportTest(private val viewportWidth: Int, private val dark:
             controller.cancel()
             scope.cancel()
             file.delete()
+        }
+    }
+
+    @Test fun pendingBarFitsAndAllowsClearingEvenOffline() {
+        val dir = Files.createTempDirectory("pending-bar").toFile()
+        val queue = PendingDictationQueue(dir)
+        queue.reset(ServerCredentials("https://claw.example", "alice", "tok"))
+        kotlinx.coroutines.test.runTest {
+            assertTrue(queue.enqueue(dir.resolve("test.wav").apply { writeBytes(byteArrayOf(1)) }))
+        }
+        val scope = TestScope()
+        val service = CarDictationTest.DictationFakeService()
+        val state = AppState(data = StateSnapshot(selectedWorkspaceJid = "ws", selectedSessionId = "s1"))
+        val store = WorkflowStore({ service }, { scope }, { state }, {}, {}, pendingDictations = queue)
+        val connected = androidx.compose.runtime.mutableStateOf(false)
+        val supported = androidx.compose.runtime.mutableStateOf(true)
+        val mode = if (dark) HappyClawAppearanceMode.dark else HappyClawAppearanceMode.light
+        val view = ComposeView(paparazzi.context).apply { setContent {
+            HappyClawTheme(AppearancePreferences(appearanceMode = mode), carMode = true) {
+                Box(Modifier.fillMaxSize().padding(16.dp)) {
+                    PendingDictationBar(store, state.composerKey(), store.generation, connected.value, supported.value)
+                }
+            }
+        } }
+        var checks = 0
+        val root = object : FrameLayout(paparazzi.context) {
+            var frame = 0
+            override fun dispatchDraw(canvas: Canvas) {
+                super.dispatchDraw(canvas)
+                invalidate()
+                val owner = (view.getChildAt(0) as ViewRootForTest).semanticsOwner
+                val nodes = descendants(owner.unmergedRootSemanticsNode)
+                val actions = nodes.filter { it.config.contains(SemanticsActions.OnClick) }.sortedBy { it.boundsInRoot.left }
+                when (frame++) {
+                    4 -> {
+                        val labels = nodes.flatMap { it.config.getOrNull(SemanticsProperties.Text).orEmpty() }.map { it.text }
+                        assertTrue(labels.containsAll(listOf("有 1 条离线语音待转写", "补转写", "清除")))
+                        assertEquals(2, actions.size)
+                        assertTrue(actions.first().config.contains(SemanticsProperties.Disabled))
+                        assertFalse(actions.last().config.contains(SemanticsProperties.Disabled))
+                        assertTrue(actions.first().boundsInRoot.right <= actions.last().boundsInRoot.left)
+                        assertTrue(actions.all { it.boundsInRoot.height >= 48 && it.boundsInRoot.right <= width })
+                        connected.value = true
+                        checks++
+                    }
+                    7 -> {
+                        assertNull(service.lastAudioBytes)
+                        assertFalse(actions.first().config.contains(SemanticsProperties.Disabled))
+                        supported.value = false
+                        checks++
+                    }
+                    10 -> {
+                        assertTrue(actions.first().config.contains(SemanticsProperties.Disabled))
+                        assertFalse(actions.last().config.contains(SemanticsProperties.Disabled))
+                        supported.value = true
+                        checks++
+                    }
+                    13 -> {
+                        assertNull(service.lastAudioBytes)
+                        assertFalse(actions.first().config.contains(SemanticsProperties.Disabled))
+                        assertTrue(actions.last().config[SemanticsActions.OnClick].action!!.invoke())
+                        checks++
+                    }
+                    16 -> {
+                        assertTrue(actions.isEmpty())
+                        assertEquals(0, queue.count.value)
+                        assertNull(service.lastAudioBytes)
+                        checks++
+                    }
+                }
+            }
+        }
+        root.addView(view)
+        try {
+            paparazzi.gif(root, end = 700, fps = 30)
+            assertEquals(5, checks)
+        } finally {
+            scope.cancel()
+            dir.deleteRecursively()
         }
     }
 
