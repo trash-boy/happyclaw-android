@@ -271,7 +271,11 @@ internal class VaultBulkDraft(private val app: CredentialApp) {
         update = VaultBulkUpdate.parse(app, value)
     }
 
-    fun cancelDeletion() { confirming = false }
+    fun cancelDeletion() {
+        // Give the unchanged text a fresh review identity so a queued Confirm from
+        // the dismissed dialog cannot authorize a later Save of the same draft.
+        if (confirming) edit(text)
+    }
 
     fun submit(reviewed: VaultBulkUpdate?, confirmed: Boolean, save: (VaultBulkUpdate, Boolean) -> Unit) {
         // An IME edit or a second tap can arrive before the next composition.

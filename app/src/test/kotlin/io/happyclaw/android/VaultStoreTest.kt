@@ -1,5 +1,6 @@
 package io.happyclaw.android
 
+import androidx.compose.runtime.snapshots.Snapshot
 import io.happyclaw.kit.*
 import kotlinx.coroutines.*
 import kotlinx.coroutines.test.*
@@ -228,8 +229,18 @@ class VaultStoreTest {
         store.close()
     }
 
-    @Test fun bulkSaveIgnoresTapsFromBeforeAnEditAndConsumesTheCurrentDraftOnce() {
-        val draft = VaultBulkDraft(app)
+    // Discard draft mutations locally. Publishing them to the shared JVM's global
+    // snapshot can leave a notification pending between Paparazzi render sessions.
+    private fun withBulkDraft(test: (VaultBulkDraft) -> Unit) {
+        val snapshot = Snapshot.takeMutableSnapshot()
+        try {
+            snapshot.enter { test(VaultBulkDraft(app)) }
+        } finally {
+            snapshot.dispose()
+        }
+    }
+
+    @Test fun bulkSaveIgnoresTapsFromBeforeAnEditAndConsumesTheCurrentDraftOnce() = withBulkDraft { draft ->
         val writes = mutableListOf<Pair<VaultBulkUpdate, Boolean>>()
         fun save(update: VaultBulkUpdate, confirmed: Boolean) { writes += update to confirmed }
         assertNull(draft.update)
@@ -250,8 +261,7 @@ class VaultStoreTest {
         assertEquals("", draft.text)
     }
 
-    @Test fun bulkConfirmationCannotSurviveCancelOrAnInterveningEdit() {
-        val draft = VaultBulkDraft(app)
+    @Test fun bulkConfirmationCannotSurviveCancelOrAnInterveningEdit() = withBulkDraft { draft ->
         val writes = mutableListOf<Pair<VaultBulkUpdate, Boolean>>()
         fun save(update: VaultBulkUpdate, confirmed: Boolean) { writes += update to confirmed }
         draft.edit("NEW=value")
@@ -263,20 +273,45 @@ class VaultStoreTest {
         draft.submit(original, true, ::save)
         assertFalse(draft.confirming)
         assertEquals("NEW=value", draft.text)
-        draft.submit(original, false, ::save)
+        val reopened = checkNotNull(draft.update)
+        draft.submit(reopened, false, ::save)
+        assertTrue(draft.confirming)
         draft.edit("")
         assertFalse(draft.confirming)
-        draft.submit(original, true, ::save)
+        draft.submit(reopened, true, ::save)
         draft.edit("NEW=value")
         val current = checkNotNull(draft.update)
         draft.submit(current, false, ::save)
         draft.submit(original, true, ::save)
+        draft.submit(reopened, true, ::save)
         assertTrue(writes.isEmpty())
         assertTrue(draft.confirming)
         repeat(2) { draft.submit(current, true, ::save) }
         assertEquals(listOf(current to true), writes)
         assertFalse(draft.confirming)
         assertNull(draft.update)
+    }
+
+    @Test fun reopeningDeletionWithoutEditingOnlyAcceptsTheNewConfirmationOnce() = withBulkDraft { draft ->
+        val writes = mutableListOf<VaultBulkUpdate>()
+        fun save(update: VaultBulkUpdate, confirmed: Boolean) {
+            assertTrue(confirmed)
+            writes += update
+        }
+        draft.edit("NEW=value")
+        val first = checkNotNull(draft.update)
+        draft.submit(first, false, ::save)
+        draft.cancelDeletion()
+        draft.submit(first, false, ::save)
+        assertFalse(draft.confirming)
+        val second = checkNotNull(draft.update)
+        assertEquals(first.values, second.values)
+        draft.submit(second, false, ::save)
+        draft.submit(first, true, ::save)
+        assertTrue(writes.isEmpty())
+        repeat(2) { draft.submit(second, true, ::save) }
+        assertEquals(listOf(second), writes)
+        assertFalse(draft.confirming)
     }
 
     @Test fun bulkDeletionRequiresConfirmationOfTheCurrentAppAndKeySet() = runTest {
