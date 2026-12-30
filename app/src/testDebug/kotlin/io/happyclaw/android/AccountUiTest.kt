@@ -83,7 +83,10 @@ class AccountUiTest(private val scenario: Scenario) {
                 val version = descendants(owner.rootSemanticsNode).single {
                     it.config.getOrNull(SemanticsProperties.TestTag) == "settings.version"
                 }
-                assertEquals(listOf(BuildConfig.VERSION_NAME), version.texts())
+                val expectedVersion = if (BuildConfig.JITUO) {
+                    "${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})"
+                } else BuildConfig.VERSION_NAME
+                assertEquals(listOf(expectedVersion), version.texts())
                 val pane = nodes.single { it.config.contains(SemanticsProperties.VerticalScrollAxisRange) }
                 assertEquals(minOf(width - 32, 720).toFloat(), pane.boundsInRoot.width, 1f)
                 assertEquals(width / 2f, pane.boundsInRoot.center.x, 1f)
@@ -92,7 +95,9 @@ class AccountUiTest(private val scenario: Scenario) {
                 assertTrue(headings.zipWithNext().all { (a, b) -> a.positionInRoot.y + a.size.height < b.positionInRoot.y })
 
                 val texts = nodes.flatMap { it.texts() }
-                assertTrue(texts.containsAll(listOf("当前账号", "角色权限", "服务器地址", "连接模式", BuildConfig.VERSION_NAME)))
+                assertTrue(texts.containsAll(listOf("当前账号", "角色权限", "服务器地址", "连接模式", expectedVersion)))
+                assertEquals(BuildConfig.JITUO, "本地构建未配置更新源" in texts)
+                assertFalse("检查更新" in texts)
                 assertEquals(!car, "扫码配对或切换服务器" in texts)
                 assertEquals(car || scenario == Scenario.ShortLandscape, "粘贴配对链接" in texts)
                 assertEquals(car, "优先使用内置录音转写" in texts)

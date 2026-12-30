@@ -16,7 +16,6 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
@@ -28,7 +27,6 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 @Composable
 internal fun JituoUpdateHost(updates: JituoUpdates) {
     val context = LocalContext.current
-    val browser = LocalUriHandler.current
     // Settings can pause the Activity before Compose sees AwaitingPermission.
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     DisposableEffect(lifecycle, updates) {
@@ -41,8 +39,19 @@ internal fun JituoUpdateHost(updates: JituoUpdates) {
         is UpdateState.Blocked -> {
             val later = { updates.postpone(value) }
             InsetDialog(later) {
-                UpdateBlockedPrompt(value.reason, retry = { updates.retryPermission(value) },
-                    browse = { updates.downloadInBrowser(value, browser::openUri) }, later = later)
+                UpdateBlockedPrompt(
+                    value.reason,
+                    retry = { updates.retryPermission(value) },
+                    browse = {
+                        // SafeUriHandler consumes launch failures. Let the updater handle them here.
+                        val failure = updates.downloadInBrowser(value) { url ->
+                            context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)).addCategory(Intent.CATEGORY_BROWSABLE))
+                            true
+                        }
+                        if (failure != null) Toast.makeText(context, failure.message, Toast.LENGTH_LONG).show()
+                    },
+                    later = later,
+                )
             }
         }
         is UpdateState.Checking -> if (value.manual) InsetDialog(updates::dismiss) {

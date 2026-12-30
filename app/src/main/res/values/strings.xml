@@ -3,6 +3,8 @@
     <string name="app_name">HappyClaw</string>
     <string name="car_app_name">小氪助手</string>
     <string name="car_settings">设置</string>
+    <string name="car_settings_version">%1$s (%2$s)</string>
+    <string name="car_update_unconfigured">本地构建未配置更新源</string>
     <string name="car_update_check">检查更新</string>
     <string name="car_update_checking">正在检查更新…</string>
     <string name="car_update_latest">已是最新版本</string>
