@@ -50,29 +50,32 @@ internal interface RestWindow {
     var keepAwake: Boolean
     fun systemBrightness(): Float?
     fun enterFullscreen()
-    fun hideSystemBars()
     fun leaveFullscreen()
 }
 
-/** Each START owns exactly one snapshot. STOP/disposal restores synchronously even mid-fade. */
+/** STOP, configuration changes and disposal restore the window synchronously, even mid-fade. */
 internal class RestWindowLease(private val window: RestWindow) {
     private class Original(val brightness: Float, val awake: Boolean)
+    private class Resize(val original: Original, val brightness: Float)
     private var original: Original? = null
+    private var pendingResize: Resize? = null
 
-    fun acquire(counting: Boolean = true) {
-        if (original != null) return
-        original = Original(window.brightness, window.keepAwake)
+    fun acquire(counting: Boolean = true): Boolean {
+        if (original != null) return false
+        val resize = pendingResize
+        pendingResize = null
+        // Compose disposes and reinstalls the effect on Main in one pass. Reuse the
+        // snapshot identity so the existing fade and any greeting waiting on it continue.
+        original = resize?.original ?: Original(window.brightness, window.keepAwake)
         try {
             setCounting(counting)
             window.enterFullscreen()
+            if (resize != null) window.brightness = resize.brightness
+            return true
         } catch (error: Exception) {
             release()
             throw error
         }
-    }
-
-    fun refreshFullscreen() {
-        if (original != null) window.hideSystemBars()
     }
 
     fun setCounting(counting: Boolean) {
@@ -99,8 +102,10 @@ internal class RestWindowLease(private val window: RestWindow) {
         if (original === saved) window.brightness = target
     }
 
-    fun release() {
+    fun release(forConfiguration: Boolean = false) {
+        pendingResize = null
         val saved = original ?: return
+        if (forConfiguration) pendingResize = Resize(saved, window.brightness)
         original = null
         try {
             window.brightness = saved.brightness
@@ -135,11 +140,16 @@ internal class CarRestSession(
     private var fade: Job? = null
     private var greeting: Job? = null
 
-    fun refreshFullscreen() = window.refreshFullscreen()
+    fun releaseWindow() = window.release(forConfiguration = true)
+
+    fun reacquireWindow() {
+        if (ticker == null || timer.phase == RestPhase.Cancelled) return
+        window.acquire(counting = timer.phase != RestPhase.Finished || waking)
+    }
 
     override fun onStart(owner: LifecycleOwner) {
         if (ticker != null || timer.phase == RestPhase.Cancelled) return
-        window.acquire(counting = timer.phase != RestPhase.Finished)
+        window.acquire(counting = timer.phase != RestPhase.Finished || waking)
         adjustBrightness()
         restartTicker()
     }

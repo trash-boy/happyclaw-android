@@ -33,14 +33,24 @@ class CarRestSessionTest {
         assertThrows(IllegalArgumentException::class.java) { RestTimer.start(0, 0, 0) }
     }
 
+    internal data class ReleaseSnapshot(val brightness: Float, val keepAwake: Boolean)
+
     internal class Window(override var brightness: Float = -1f, override var keepAwake: Boolean = false) : RestWindow {
         var fullscreen = false
         var fail = false
-        var releases = 0
+        var acquires = 0
+        val releaseLog = mutableListOf<ReleaseSnapshot>()
+        val releases get() = releaseLog.size
         override fun systemBrightness() = 0.6f
-        override fun enterFullscreen() { hideSystemBars(); check(!fail) }
-        override fun hideSystemBars() { fullscreen = true }
-        override fun leaveFullscreen() { fullscreen = false; releases++ }
+        override fun enterFullscreen() {
+            fullscreen = true
+            acquires++
+            check(!fail)
+        }
+        override fun leaveFullscreen() {
+            fullscreen = false
+            releaseLog += ReleaseSnapshot(brightness, keepAwake)
+        }
     }
 
     private class Owner : LifecycleOwner {
@@ -88,41 +98,96 @@ class CarRestSessionTest {
         assertEquals(RestPhase.Cancelled, rest.timer.phase)
     }
 
-    @Test fun inPlaceChangesPreserveTheFadeAndManualBrightnessOnlyWhileStarted() = runTest {
+    @Test fun inPlaceChangesRestoreAndReacquireWindowOnlyWhileStarted() = runTest {
         val owner = Owner()
         val window = Window(0.45f)
         val rest = create(window) { _, _ -> error("unexpected wake") }
-        rest.refreshFullscreen()
+        rest.releaseWindow()
+        rest.reacquireWindow()
         assertFalse(window.fullscreen || window.keepAwake)
+        assertEquals(0, window.releases)
+
         rest.onStart(owner)
         advanceTimeBy(250)
         val partial = window.brightness
         assertTrue(partial in 0.03f..0.44f)
+        // The resize must restore the window without restarting the in-flight fade.
         window.fullscreen = false
-        rest.refreshFullscreen()
+        rest.releaseWindow()
+        assertEquals(0.45f, window.brightness)
+        assertFalse(window.fullscreen || window.keepAwake)
+        assertEquals(listOf(ReleaseSnapshot(0.45f, false)), window.releaseLog)
+        rest.reacquireWindow()
         assertTrue(window.fullscreen && window.keepAwake)
         assertEquals(partial, window.brightness)
         advanceTimeBy(320)
         assertEquals(0.025f, window.brightness)
+
+        // Settled dim config change restores original brightness & flags, then immediately re-applies dim without brightening.
+        rest.releaseWindow()
+        assertEquals(0.45f, window.brightness)
+        assertFalse(window.fullscreen || window.keepAwake)
+        rest.reacquireWindow()
+        assertTrue(window.fullscreen && window.keepAwake)
+        assertEquals(0.025f, window.brightness)
+        assertEquals(2, window.releases)
+
+        // Manual restored brightness is preserved across restore + re-acquire.
         rest.toggleBrightness()
         advanceTimeBy(600)
-        rest.refreshFullscreen()
+        assertEquals(0.45f, window.brightness)
+        rest.releaseWindow()
+        assertEquals(0.45f, window.brightness)
+        assertFalse(window.fullscreen || window.keepAwake)
+        rest.reacquireWindow()
         advanceTimeBy(600)
         assertEquals(0.45f, window.brightness)
         assertFalse(rest.state.value.dim)
-        assertEquals(0, window.releases)
+        assertEquals(3, window.releases)
+
+        // Stopped or cancelled sessions never re-acquire on configuration change.
         rest.onStop(owner)
+        assertEquals(4, window.releases)
         window.brightness = 0.27f
-        rest.refreshFullscreen()
+        rest.releaseWindow()
+        rest.reacquireWindow()
         assertFalse(window.fullscreen || window.keepAwake)
+        assertEquals(4, window.releases)
         rest.onStart(owner)
         rest.toggleBrightness()
         advanceTimeBy(600)
         rest.cancel()
-        rest.refreshFullscreen()
+        rest.releaseWindow()
+        rest.reacquireWindow()
         assertEquals(0.27f, window.brightness)
-        assertEquals(2, window.releases)
+        assertEquals(5, window.releases)
+        assertEquals(ReleaseSnapshot(0.27f, false), window.releaseLog.last())
         assertFalse(window.fullscreen || window.keepAwake)
+    }
+
+    @Test fun resizeDuringWakeFadePreservesItsDeadlineAndOriginalKeepAwakeFlag() = runTest {
+        val window = Window(0.45f, keepAwake = true)
+        val greetings = mutableListOf<Long>()
+        val rest = create(window) { _, _ ->
+            assertEquals(0.45f, window.brightness)
+            greetings += testScheduler.currentTime
+            null
+        }
+        rest.onStart(Owner())
+        advanceTimeBy(1_200_250)
+        val partial = window.brightness
+        assertTrue(partial in 0.03f..0.44f)
+        rest.releaseWindow()
+        assertEquals(listOf(ReleaseSnapshot(0.45f, true)), window.releaseLog)
+        rest.reacquireWindow()
+        assertEquals(partial, window.brightness)
+        advanceTimeBy(310)
+        assertTrue(greetings.isEmpty())
+        runCurrent()
+        assertEquals(listOf(1_200_560L), greetings)
+        rest.cancel()
+        assertTrue(window.keepAwake)
+        assertEquals(0.45f, window.brightness)
     }
 
     @Test fun failedSetupRollsBackAndAnAlreadyDarkerWindowNeverBrightens() = runTest {
@@ -131,9 +196,12 @@ class CarRestSessionTest {
         assertThrows(IllegalStateException::class.java) { lease.acquire() }
         assertFalse(window.fullscreen || window.keepAwake)
         window.fail = false
-        lease.acquire()
-        lease.acquire()
+        assertTrue(lease.acquire())
+        assertFalse(lease.acquire())
         lease.fade(true)
+        assertEquals(0.01f, window.brightness)
+        lease.release(forConfiguration = true)
+        assertTrue(lease.acquire())
         assertEquals(0.01f, window.brightness)
         lease.release()
         lease.release()
@@ -268,5 +336,30 @@ class CarRestSessionTest {
         advanceTimeBy(2000)
         rest.cancel()
         assertFalse(rest.waking)
+    }
+
+    @Test fun statusSemanticsThrottlesSteadyTicksButPublishesActionsAndPhasesImmediately() {
+        val semantics = RestStatusSemantics(minIntervalSeconds = 3L)
+        val initial = RestTimer.start(20, wall = 1000, elapsed = 0)
+        assertEquals("剩余 20:00", semantics.resolve(initial, 1200, "剩余 20:00"))
+        assertEquals("剩余 20:00", semantics.resolve(initial.tick(1_000), 1199, "剩余 19:59"))
+        assertEquals("剩余 20:00", semantics.resolve(initial.tick(2_000), 1198, "剩余 19:58"))
+        assertEquals("剩余 19:57", semantics.resolve(initial.tick(3_000), 1197, "剩余 19:57"))
+        assertEquals("剩余 19:57", semantics.resolve(initial.tick(4_000), 1196, "剩余 19:56"))
+
+        val extended = initial.tick(4_000).extend(4_000)
+        assertEquals("剩余 24:56", semantics.resolve(extended, 1496, "剩余 24:56"))
+
+        val paused = extended.toggle(5_000)
+        assertEquals("已暂停 24:55", semantics.resolve(paused, 1495, "已暂停 24:55"))
+
+        val resumed = paused.toggle(10_000)
+        assertEquals("剩余 24:55", semantics.resolve(resumed, 1495, "剩余 24:55"))
+
+        val preset = RestTimer.start(10, wall = 11_000, elapsed = 10_000)
+        assertEquals("剩余 10:00", semantics.resolve(preset, 600, "剩余 10:00"))
+
+        val finished = preset.tick(preset.deadline)
+        assertEquals("小憩结束", semantics.resolve(finished, 0, "小憩结束"))
     }
 }

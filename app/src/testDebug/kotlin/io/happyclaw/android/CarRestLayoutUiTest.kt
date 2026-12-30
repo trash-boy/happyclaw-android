@@ -1,7 +1,15 @@
 package io.happyclaw.android
 
+import android.graphics.Canvas
+import android.widget.FrameLayout
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.platform.ComposeView
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.ViewRootForTest
 import androidx.compose.ui.semantics.SemanticsNode
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.semantics.getOrNull
@@ -50,5 +58,62 @@ class CarRestLayoutUiTest {
             }
         }
         assertTrue("Missing frame with system bars", checked)
+    }
+
+    @Test fun oneSecondTicksKeepStatusSemanticsAndBoundsQuietUntilIntervalOrAction() {
+        val initial = RestTimer.start(20, wall = 0, elapsed = 0)
+        var timer by mutableStateOf(initial)
+        val view = ComposeView(paparazzi.context).apply {
+            setContent {
+                HappyClawTheme(AppearancePreferences(), carMode = true) {
+                    CarRestContent("12:38", timer, true, false, null, {}, {}, {}, {}, {}, {})
+                }
+            }
+        }
+        fun statusNode(): SemanticsNode {
+            fun descendants(node: SemanticsNode): List<SemanticsNode> = listOf(node) + node.children.flatMap(::descendants)
+            return descendants((view.getChildAt(0) as ViewRootForTest).semanticsOwner.rootSemanticsNode)
+                .single { it.config.getOrNull(SemanticsProperties.TestTag) == "rest.status" }
+        }
+        val texts = mutableListOf<String>()
+        val bounds = mutableListOf<Rect>()
+        var frame = 0
+        val root = object : FrameLayout(paparazzi.context) {
+            override fun dispatchDraw(canvas: Canvas) {
+                super.dispatchDraw(canvas)
+                when (++frame) {
+                    2 -> {
+                        val node = statusNode()
+                        texts += node.config[SemanticsProperties.Text].single().text
+                        bounds += node.boundsInRoot
+                        timer = initial.tick(1_000)
+                    }
+                    4 -> {
+                        val node = statusNode()
+                        texts += node.config[SemanticsProperties.Text].single().text
+                        bounds += node.boundsInRoot
+                        timer = initial.tick(3_000)
+                    }
+                    6 -> {
+                        val node = statusNode()
+                        texts += node.config[SemanticsProperties.Text].single().text
+                        bounds += node.boundsInRoot
+                        timer = initial.tick(4_000).toggle(4_000)
+                    }
+                    8 -> {
+                        val node = statusNode()
+                        texts += node.config[SemanticsProperties.Text].single().text
+                        bounds += node.boundsInRoot
+                    }
+                }
+                invalidate()
+            }
+        }
+        root.addView(view)
+        paparazzi.gif(root, end = 1_000L, fps = 10)
+        assertEquals(listOf("剩余 20:00", "剩余 20:00", "剩余 19:57", "已暂停 19:56"), texts)
+        assertEquals(bounds.first(), bounds[1])
+        assertEquals(bounds.first(), bounds[2])
+        assertEquals(bounds.first(), bounds[3])
     }
 }

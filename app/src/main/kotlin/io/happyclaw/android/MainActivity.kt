@@ -128,19 +128,22 @@ class MainActivity : ComponentActivity() {
             HappyClawTheme(appearance, carMode = BuildConfig.JITUO, clock = clock) {
                 val tokens = LocalHappyClawTokens.current
                 val dark = tokens.isDark
-                DisposableEffect(dark, tokens.canvas) {
-                    // Follow the selected app appearance and paint decorView to prevent white flashes on dark/resize.
-                    enableEdgeToEdge(
-                        statusBarStyle = SystemBarStyle.auto(android.graphics.Color.TRANSPARENT, android.graphics.Color.TRANSPARENT) { dark },
-                        navigationBarStyle = SystemBarStyle.auto(android.graphics.Color.TRANSPARENT, android.graphics.Color.TRANSPARENT) { dark },
-                    )
-                    window.decorView.setBackgroundColor(tokens.canvas.toArgb())
-                    onDispose {}
-                }
                 val connected = state.connection == ConnectionState.connected
                 var resting by remember(state.identity, connected) { mutableStateOf(false) }
+                val restOverlay = BuildConfig.JITUO && resting
+                val darkBars = dark || restOverlay
+                val backdropArgb = if (restOverlay) android.graphics.Color.BLACK else tokens.canvas.toArgb()
+                DisposableEffect(darkBars, backdropArgb) {
+                    // Follow the selected app appearance and paint decorView to prevent white flashes on dark/resize.
+                    enableEdgeToEdge(
+                        statusBarStyle = SystemBarStyle.auto(android.graphics.Color.TRANSPARENT, android.graphics.Color.TRANSPARENT) { darkBars },
+                        navigationBarStyle = SystemBarStyle.auto(android.graphics.Color.TRANSPARENT, android.graphics.Color.TRANSPARENT) { darkBars },
+                    )
+                    window.decorView.setBackgroundColor(backdropArgb)
+                    onDispose {}
+                }
                 // The rest overlay owns the window while the shell is covered.
-                val keepAwake = !resting && connected &&
+                val keepAwake = !restOverlay && connected &&
                     state.selectedTab == AppTab.chat &&
                     (state.wsConnected || state.isDemo) &&
                     state.activeChat().streaming
@@ -158,7 +161,7 @@ class MainActivity : ComponentActivity() {
                     KeyboardAsLeft()
                     Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
                         // Destinations own system/IME insets; do not consume IME at the app root.
-                        Column(Modifier.fillMaxSize().then(if (resting) Modifier.clearAndSetSemantics {} else Modifier)
+                        Column(Modifier.fillMaxSize().then(if (restOverlay) Modifier.clearAndSetSemantics {} else Modifier)
                             .then(if (state.banner != null)
                             Modifier.windowInsetsPadding(appSystemInsets.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal))
                             else Modifier)) {
@@ -179,17 +182,17 @@ class MainActivity : ComponentActivity() {
                                 }
                             }
                         }
-                        if (BuildConfig.JITUO && resting) {
+                        if (restOverlay) {
                             CarRestScreen(window, model.state, state.identity) { resting = false }
-                            return@Surface
-                        }
-                        if (updates != null) JituoUpdateHost(updates)
-                        state.pendingPairing?.let { link ->
-                            AppAlertDialog(onDismissRequest = model::dismissPairing,
-                                title = { Text(androidx.compose.ui.res.stringResource(R.string.pair_title)) },
-                                text = { Text(androidx.compose.ui.res.stringResource(R.string.pair_message, link.serverURL)) },
-                                confirmButton = { TextButton(onClick = model::confirmPairing) { Text(androidx.compose.ui.res.stringResource(R.string.pair_confirm)) } },
-                                dismissButton = { TextButton(onClick = model::dismissPairing) { Text(androidx.compose.ui.res.stringResource(R.string.cancel)) } })
+                        } else {
+                            if (updates != null) JituoUpdateHost(updates)
+                            state.pendingPairing?.let { link ->
+                                AppAlertDialog(onDismissRequest = model::dismissPairing,
+                                    title = { Text(androidx.compose.ui.res.stringResource(R.string.pair_title)) },
+                                    text = { Text(androidx.compose.ui.res.stringResource(R.string.pair_message, link.serverURL)) },
+                                    confirmButton = { TextButton(onClick = model::confirmPairing) { Text(androidx.compose.ui.res.stringResource(R.string.pair_confirm)) } },
+                                    dismissButton = { TextButton(onClick = model::dismissPairing) { Text(androidx.compose.ui.res.stringResource(R.string.cancel)) } })
+                            }
                         }
                     }
                 }

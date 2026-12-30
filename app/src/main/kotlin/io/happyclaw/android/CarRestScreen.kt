@@ -23,6 +23,9 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.text
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -47,8 +50,9 @@ private val clockFormat = DateTimeFormatter.ofPattern("HH:mm", Locale.ROOT)
 
 private class AndroidRestWindow(private val window: Window) : RestWindow {
     private val bars = WindowCompat.getInsetsController(window, window.decorView)
-    private var behavior = 0
+    private var behavior = WindowInsetsControllerCompat.BEHAVIOR_DEFAULT
     private var visibleBars = 0
+    private var lastShownBars = 0
     override var brightness: Float
         get() = window.attributes.screenBrightness
         set(value) { window.attributes = window.attributes.apply { screenBrightness = value } }
@@ -62,23 +66,53 @@ private class AndroidRestWindow(private val window: Window) : RestWindow {
     } catch (_: SecurityException) { null }
 
     override fun enterFullscreen() {
-        behavior = bars.systemBarsBehavior
+        behavior = bars.systemBarsBehavior.takeIf { it != 0 } ?: WindowInsetsControllerCompat.BEHAVIOR_DEFAULT
         val insets = ViewCompat.getRootWindowInsets(window.decorView)
-        visibleBars = 0
+        var detected = 0
         for (type in listOf(WindowInsetsCompat.Type.statusBars(), WindowInsetsCompat.Type.navigationBars())) {
-            if (insets?.isVisible(type) != false) visibleBars = visibleBars or type
+            if (insets?.isVisible(type) != false) detected = detected or type
         }
-        hideSystemBars()
-    }
-
-    override fun hideSystemBars() {
+        // Preserve bars requested by a synchronous leaveFullscreen() before async insets update.
+        visibleBars = detected.takeIf { it != 0 } ?: lastShownBars
+        lastShownBars = 0
         bars.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
         bars.hide(WindowInsetsCompat.Type.statusBars() or WindowInsetsCompat.Type.navigationBars())
     }
 
     override fun leaveFullscreen() {
         bars.systemBarsBehavior = behavior
-        bars.show(visibleBars)
+        lastShownBars = visibleBars
+        if (visibleBars != 0) bars.show(visibleBars)
+    }
+}
+
+/**
+ * Decouples the 1 Hz visual countdown from Android accessibility events so that
+ * steady-state ticks never starve UIAutomator's 1000 ms waitForIdle() window while
+ * preserving immediate updates for entry, presets, extensions, pause/resume, and completion.
+ */
+internal class RestStatusSemantics(
+    private val minIntervalSeconds: Long = 3L,
+) {
+    private var lastPhase: RestPhase? = null
+    private var lastEnteredAt: Long = Long.MIN_VALUE
+    private var lastDeadline: Long = Long.MIN_VALUE
+    private var lastSeconds: Long = Long.MIN_VALUE
+    private var published: String = ""
+
+    fun resolve(timer: RestTimer, seconds: Long, status: String): String {
+        val changed = lastPhase != timer.phase ||
+            lastEnteredAt != timer.enteredAt ||
+            lastDeadline != timer.deadline
+        val stepped = lastSeconds - seconds >= minIntervalSeconds || seconds > lastSeconds
+        if (changed || timer.phase != RestPhase.Running || stepped) {
+            lastPhase = timer.phase
+            lastEnteredAt = timer.enteredAt
+            lastDeadline = timer.deadline
+            lastSeconds = seconds
+            published = status
+        }
+        return published
     }
 }
 
@@ -112,11 +146,13 @@ internal fun CarRestScreen(window: Window, state: StateFlow<AppState>, identity:
 @Composable
 internal fun RestSessionEffects(session: CarRestSession) {
     val lifecycle = LocalLifecycleOwner.current.lifecycle
-    // In-place resize and night changes can reveal the bars. Keep the same window snapshot,
-    // fade and greeting until STOP, window replacement or removal of the overlay.
-    DisposableEffect(session, LocalConfiguration.current) {
-        session.refreshFullscreen()
-        onDispose {}
+    val configuration = LocalConfiguration.current
+    // In-place configuration changes (split resize, night switch, density/font changes) must
+    // unconditionally restore the original window brightness and flags before re-acquiring for
+    // the new configuration, while keeping the monotonic timer and active wake greeting intact.
+    DisposableEffect(session, configuration) {
+        session.reacquireWindow()
+        onDispose { session.releaseWindow() }
     }
     DisposableEffect(lifecycle, session) {
         lifecycle.addObserver(session)
@@ -143,6 +179,8 @@ internal fun CarRestContent(
         RestPhase.Finished -> stringResource(R.string.rest_finished)
         else -> stringResource(R.string.rest_remaining, countdown)
     }
+    val statusSemantics = remember(LocalConfiguration.current) { RestStatusSemantics() }
+    val accessibleStatus = statusSemantics.resolve(timer, seconds, status)
     Surface(Modifier.fillMaxSize().testTag("rest.screen").pointerInput(waking, mute) {
         if (waking) awaitEachGesture {
             // A sleepy tap on a preset should only silence this wake-up.
@@ -154,8 +192,8 @@ internal fun CarRestContent(
             contentAlignment = Alignment.Center) {
             val density = LocalDensity.current
             val wide = maxWidth >= 720.dp
-            val clockSize = with(density) { minOf(maxWidth * 0.28f, maxHeight * 0.27f).toSp() }
-            val statusSize = with(density) { minOf(maxWidth / 8, MaterialTheme.typography.displayMedium.fontSize.toDp()).toSp() }
+            val clockSize = with(density) { minOf(maxWidth * 0.28f, maxHeight * 0.27f).coerceAtLeast(12.dp).toSp() }
+            val statusSize = with(density) { minOf(maxWidth / 8, MaterialTheme.typography.displayMedium.fontSize.toDp()).coerceAtLeast(12.dp).toSp() }
             val label = if (wide) MaterialTheme.typography.titleLarge else MaterialTheme.typography.titleMedium
             // Four rows with wrapped labels need the extra space when split-screen bars are visible.
             val compact = !wide && maxHeight < 640.dp
@@ -165,8 +203,15 @@ internal fun CarRestContent(
                 Text(clock, Modifier.testTag("rest.clock"), color = colors.textMuted,
                     style = MaterialTheme.typography.displayLarge.copy(fontSize = clockSize, lineHeight = clockSize * 1.15f,
                         fontWeight = FontWeight.Light, fontFamily = FontFamily.Monospace))
-                Text(status, Modifier.testTag("rest.status"), textAlign = TextAlign.Center,
-                    style = MaterialTheme.typography.displayMedium.copy(fontSize = statusSize, lineHeight = statusSize * 1.25f))
+                Box(
+                    Modifier.fillMaxWidth().testTag("rest.status").clearAndSetSemantics {
+                        text = AnnotatedString(accessibleStatus)
+                    },
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(status, textAlign = TextAlign.Center,
+                        style = MaterialTheme.typography.displayMedium.copy(fontSize = statusSize, lineHeight = statusSize * 1.25f))
+                }
                 if (waking) TextButton(mute, Modifier.heightIn(min = 56.dp).testTag("rest.mute")) {
                     Text(stringResource(R.string.rest_mute), style = label, color = colors.textSecondary)
                 }
