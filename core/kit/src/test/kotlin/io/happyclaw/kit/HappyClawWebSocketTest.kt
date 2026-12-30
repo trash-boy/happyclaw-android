@@ -513,6 +513,49 @@ class HappyClawWebSocketTest {
     }
 
     @Test
+    fun reconnectInsideDisconnectedCallbackDoesNotThrottleNextForce() = runBlocking {
+        MockWebServer().use { s ->
+            s.start()
+            s.enqueue(MockResponse().setResponseCode(503))
+            repeat(2) { s.enqueue(upgrade()) }
+            val events = Channel<HappyClawSocketEvent>(Channel.UNLIMITED)
+            var retriedOnInitialDisconnect = false
+            HappyClawWebSocketClient(
+                    s.url("/").toString(),
+                    "t",
+                    sleep = { fail("Immediate reconnect from Disconnected callback entered backoff") },
+                    clock = { 0L },
+                )
+                .use { c ->
+                    val job = launch(Dispatchers.Unconfined) {
+                        c.events().collect { event ->
+                            if (event is HappyClawSocketEvent.Disconnected && !retriedOnInitialDisconnect) {
+                                retriedOnInitialDisconnect = true
+                                c.reconnect()
+                            }
+                            events.send(event)
+                        }
+                    }
+                    try {
+                        withTimeout(5000) {
+                            assertTrue(events.receive() is HappyClawSocketEvent.Disconnected)
+                            assertEquals(HappyClawSocketEvent.Connected, events.receive())
+                            assertEquals(2, s.requestCount)
+
+                            // Same clock tick: inline reconnect on Disconnected must not consume the force window.
+                            c.reconnect()
+                            assertTrue(events.receive() is HappyClawSocketEvent.Disconnected)
+                            assertEquals(HappyClawSocketEvent.Connected, events.receive())
+                            assertEquals(3, s.requestCount)
+                        }
+                    } finally {
+                        job.cancelAndJoin()
+                    }
+                }
+        }
+    }
+
+    @Test
     fun reconnectInterruptsHandshakeAndResetsAccumulatedBackoff() = runBlocking {
         MockWebServer().use { s ->
             s.start()

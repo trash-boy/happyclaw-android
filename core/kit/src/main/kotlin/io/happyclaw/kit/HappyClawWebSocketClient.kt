@@ -175,11 +175,14 @@ class HappyClawWebSocketClient(
                                     }
                                 },
                             )
+                        val attempt = ActiveSocket(socket, frames)
                         synchronized(lock) {
-                            if (generation == ownGeneration) activeSocket = ActiveSocket(socket, frames)
+                            if (generation == ownGeneration) activeSocket = attempt
                             else socket.cancel()
                         }
                         var openedAt: Long? = null
+                        var disconnectReason: String? = null
+                        var emitDisconnect = false
                         try {
                             loop@ while (isActive) when (val frame = frames.receive()) {
                                 Frame.Open -> {
@@ -194,7 +197,8 @@ class HappyClawWebSocketClient(
                                             resetBackoffRequested.also { resetBackoffRequested = false }
                                         }
                                     if (resetNow == null) {
-                                        send(HappyClawSocketEvent.Disconnected(null))
+                                        emitDisconnect = true
+                                        disconnectReason = null
                                         break@loop
                                     }
                                     openedAt = clock()
@@ -217,7 +221,8 @@ class HappyClawWebSocketClient(
                                 }
                                 is Frame.End -> {
                                     if (frame.status == 401) throw HappyClawApiError.Unauthorized()
-                                    send(HappyClawSocketEvent.Disconnected(frame.reason))
+                                    emitDisconnect = true
+                                    disconnectReason = frame.reason
                                     break@loop
                                 }
                             }
@@ -225,13 +230,18 @@ class HappyClawWebSocketClient(
                             socket.cancel()
                             frames.cancel()
                             synchronized(lock) {
-                                if (generation == ownGeneration) {
+                                if (generation == ownGeneration && activeSocket === attempt) {
                                     connected = false
                                     activeSocket = null
                                 }
                             }
                         }
                         val healthyDrop = openedAt?.let { clock() - it >= HEALTHY_SESSION_MS } == true
+                        // Clear attempt state before publishing Disconnected so an inline reconnect()
+                        // in the collector does not treat the dead socket as an active force-reconnect.
+                        if (emitDisconnect && synchronized(lock) { generation == ownGeneration }) {
+                            send(HappyClawSocketEvent.Disconnected(disconnectReason))
+                        }
                         val (manualReconnect, resetBackoff) =
                             synchronized(lock) {
                                 if (generation == ownGeneration) {
