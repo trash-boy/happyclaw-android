@@ -11,6 +11,7 @@ import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
@@ -109,7 +110,9 @@ internal class JituoUpdateClient(
             }
         } catch (cancelled: CancellationException) {
             // Cancellation can win the dispatch back to main after the atomic move.
-            published?.delete()
+            published?.let { file ->
+                withContext(NonCancellable + Dispatchers.IO) { file.delete() }
+            }
             throw cancelled
         }
     }

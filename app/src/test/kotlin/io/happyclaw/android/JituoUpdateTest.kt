@@ -8,9 +8,14 @@ import java.io.IOException
 import java.security.MessageDigest
 import java.util.concurrent.TimeUnit
 import java.util.zip.GZIPOutputStream
+import kotlin.coroutines.CoroutineContext
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.job
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.runTest
 import okhttp3.Call
 import okhttp3.OkHttpClient
@@ -708,5 +713,39 @@ class JituoUpdateTest {
             updates.onPermissionResult(ready)
             assertEquals(UpdateState.Idle, updates.state.value)
         }
+    }
+
+    @Test fun cancellationAfterPublishDeletesPublishedApkOnIo() = runTest {
+        server.enqueue(MockResponse().setBody(payload))
+        val base = StandardTestDispatcher(testScheduler)
+        var dispatches = 0
+        var published: File? = null
+        val caller = object : CoroutineDispatcher() {
+            override fun dispatch(context: CoroutineContext, block: Runnable) {
+                base.dispatch(context) {
+                    // Cancel just before the caller receives the result of the atomic move.
+                    if (++dispatches == 2) {
+                        published = updatesDir.listFiles()?.singleOrNull()
+                        context.job.cancel()
+                    }
+                    block.run()
+                }
+            }
+        }
+        var caught: Throwable? = null
+        val job = launch(caller) {
+            try {
+                client.download(manifest, temp.root) { _, _ -> }
+            } catch (failure: Throwable) {
+                caught = failure
+                assertTrue(updatesDir.listFiles()!!.isEmpty())
+                throw failure
+            }
+        }
+        job.join()
+        assertEquals("apk", published?.extension)
+        assertTrue(caught is CancellationException)
+        assertEquals(3, dispatches) // Launch, return from download, return from IO cleanup.
+        assertTrue(updatesDir.listFiles()!!.isEmpty())
     }
 }
