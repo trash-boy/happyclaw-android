@@ -3,6 +3,7 @@ package io.happyclaw.android
 import io.happyclaw.kit.*
 import java.io.File
 import java.io.IOException
+import java.nio.file.Files
 import java.security.MessageDigest
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -59,7 +60,13 @@ class DiskStateSnapshotStore(private val directory: File) : StateSnapshotStore {
     }
 
     override suspend fun clear(credentials: ServerCredentials) = withContext(Dispatchers.IO) {
-        file(credentials).delete()
+        val target = file(credentials)
+        try {
+            Files.deleteIfExists(target.toPath())
+        } finally {
+            // A failed or interrupted write may have left a partial snapshot behind.
+            Files.deleteIfExists(File(directory, "${target.name}.tmp").toPath())
+        }
         Unit
     }
 }

@@ -19,6 +19,8 @@ data class AppState(
     val identity: Long = 0,
     val connection: ConnectionState = ConnectionState.signedOut,
     val restoring: Boolean = false,
+    val clearingSession: Boolean = false,
+    val sessionClearBlocked: Boolean = false,
     val isDemo: Boolean = false,
     val serverURL: String = "",
     val currentUser: UserPublic? = null,
@@ -59,6 +61,7 @@ class AppStore(
     text: (Int) -> String = { "" },
     private val loginMethods: LoginMethodRepository = MemoryLoginMethodRepository(),
     private val pendingDictations: PendingDictationQueue? = null,
+    private val clearMarker: SessionClearMarker? = null,
 ) : Closeable {
     private val mutableState = MutableStateFlow(AppState(restoring = autoRestore))
     val state = mutableState.asStateFlow()
@@ -74,6 +77,7 @@ class AppStore(
     private var service: AppService? = null
     private var socket: AppSocket? = null
     private var activeCredentials: ServerCredentials? = null
+    private var pendingClear: PendingSessionClear? = null
     private var retryJob: Job? = null
     private var pairingJob: Job? = null
     private var networkRevision = 0L
@@ -128,25 +132,38 @@ class AppStore(
         appearanceWrites.trySend(mutableAppearance.value)
     }
 
+    private class RetiredSession(val service: AppService?, val socket: AppSocket?)
+    private data class PendingSessionClear(
+        val owner: ServerCredentials?,
+        val expiredMessage: Int?,
+        val clearSnapshot: Boolean,
+    )
+
     private fun retire(): AppService? {
+        val old = detachSession(clearingSession = false)
+        old.socket?.close()
+        return old.service
+    }
+
+    private fun detachSession(clearingSession: Boolean): RetiredSession {
         pairingJob?.cancel()
         pairingJob = null
         vault?.close(); vault = null
         lifetime.cancel()
-        socket?.close()
+        val old = RetiredSession(service, socket)
         socket = null
         refreshJobs.clear()
         retryJob = null
         wasSuspended = false
         platforms.reset()
         workflows.reset()
-        val old = service
         service = null
         activeCredentials = null
+        pendingClear = null
         lifetime = SupervisorJob(scope.coroutineContext[Job])
         sessionScope = CoroutineScope(scope.coroutineContext + lifetime)
         val server = state.value.serverURL
-        mutableState.value = AppState(identity = ++identity, serverURL = server)
+        mutableState.value = AppState(identity = ++identity, serverURL = server, clearingSession = clearingSession)
         return old
     }
 
@@ -193,12 +210,29 @@ class AppStore(
         }
     }
 
+    // A failed removal can leave a signed-out record. Never use it for offline restore or
+    // roll it back as a valid account during pairing.
+    private suspend fun savedCredentials() = credentials.read()?.takeIf { it.sessionToken.isNotBlank() }
+
+    private val AppState.cleanupPending get() = clearingSession || sessionClearBlocked
+
     fun restoreSavedSession(): Job {
+        if (state.value.cleanupPending) return Job().apply { complete() }
         retire()?.close()
         mutableState.update { it.copy(restoring = true) }
         return sessionScope.launch {
             try {
-                val saved = persistence.withLock { credentials.read() }
+                val saved = persistence.withLock {
+                    // An interrupted or unconfirmed logout takes precedence over a readable token.
+                    if (clearMarker != null && optional { clearMarker.isPending() } != false) {
+                        ensureActive()
+                        pendingDictations?.reset()
+                        mutableState.update { it.copy(restoring = false, pendingPairing = null,
+                            sessionClearBlocked = true, authError = AppMessage(R.string.credential_clear_failed)) }
+                        return@launch
+                    }
+                    savedCredentials()
+                }
                 ensureActive()
                 if (saved == null) {
                     pendingDictations?.reset()
@@ -242,7 +276,7 @@ class AppStore(
             platforms.reset()
             pendingDictations?.reset(verified)
             mutableState.update { it.copy(data = StateSnapshot(), workflow = WorkflowState(), platform = PlatformState()) }
-            persistence.withLock { snapshots.clear(saved) }
+            optional { persistence.withLock { snapshots.clear(saved) } }
             currentCoroutineContext().ensureActive()
         }
         return verified
@@ -273,6 +307,14 @@ class AppStore(
     }
 
     fun signIn(serverURL: String, username: String, password: String): Job {
+        if (state.value.sessionClearBlocked) return Job().apply { complete() }
+        if (state.value.clearingSession) {
+            val waitingFor = identity
+            return scope.launch {
+                state.first { !it.clearingSession }
+                if (identity == waitingFor) signIn(serverURL, username, password).join()
+            }
+        }
         retire()?.close()
         return sessionScope.launch {
             try {
@@ -305,9 +347,13 @@ class AppStore(
         catch (e: Exception) { e.rethrowIfCancellation(); ensureActive(); authFailed(e) }
     }
 
-    fun cancelTwoFactor() { retire()?.close() }
+    fun cancelTwoFactor() {
+        if (state.value.cleanupPending) return
+        retire()?.close()
+    }
 
     fun handleIncomingURL(raw: String) {
+        if (state.value.cleanupPending) return
         val link = HCPairingLink.parse(raw)
         if (link == null) mutableState.update { it.copy(banner = AppMessage(R.string.invalid_pairing)) }
         else mutableState.update { it.copy(pendingPairing = link) }
@@ -315,6 +361,7 @@ class AppStore(
     fun dismissPairing() { mutableState.update { it.copy(pendingPairing = null) } }
 
     fun confirmPairing(): Job? {
+        if (state.value.cleanupPending) return null
         val link = state.value.pendingPairing ?: return null
         if (state.value.connection == ConnectionState.connected) return switchByPairing(link)
         retire()?.close()
@@ -366,7 +413,7 @@ class AppStore(
         currentCoroutineContext().ensureActive()
         persistence.withLock {
             // Demo mode can have a saved account without active credentials.
-            val previous = activeCredentials ?: credentials.read()
+            val previous = activeCredentials ?: savedCredentials()
             try {
                 credentials.save(saved)
                 currentCoroutineContext().ensureActive()
@@ -555,6 +602,7 @@ class AppStore(
     }
 
     fun enterDemoMode() {
+        if (state.value.cleanupPending) return
         retire()?.close()
         val fixtures = HappyClawFixtures
         mutableState.value = AppState(identity = identity, connection = ConnectionState.connected, isDemo = true,
@@ -567,31 +615,135 @@ class AppStore(
     }
 
     fun signOut(): Job {
-        val wasDemo = state.value.isDemo
-        val saved = activeCredentials
-        pendingDictations?.reset()
-        val old = retire()
+        // A second tap must not retire the pending cleanup or overwrite its failure message.
+        if (state.value.clearingSession) return scope.launch { state.first { !it.clearingSession } }
+        if (state.value.sessionClearBlocked) return retrySessionClear()
         // Cleanup has application lifetime and completes before any later credential save.
+        return scope.launch(start = CoroutineStart.UNDISPATCHED) { endSession() }
+    }
+
+    fun retrySessionClear(): Job {
+        if (state.value.clearingSession) return scope.launch { state.first { !it.clearingSession } }
+        if (!state.value.sessionClearBlocked) return Job().apply { complete() }
+        // After a restart, recover the snapshot owner from disk only for deletion.
+        val pending = pendingClear ?: PendingSessionClear(owner = null, expiredMessage = null, clearSnapshot = true)
+        mutableState.update { it.copy(clearingSession = true) }
         return scope.launch(start = CoroutineStart.UNDISPATCHED) {
-            if (!wasDemo) optional {
-                persistence.withLock { credentials.clear(); saved?.let { snapshots.clear(it) } }
-            }
-            try { if (!wasDemo) old?.logout() }
-            catch (e: CancellationException) { throw e }
-            catch (_: Exception) { /* Local logout still succeeds offline. */ }
-            finally { old?.close() }
+            clearLocalSession(pending.owner, pending.expiredMessage, clearSnapshot = pending.clearSnapshot)
         }
     }
 
     private suspend fun expire(message: Int) {
+        currentCoroutineContext().ensureActive()
+        endSession(message)
+    }
+
+    private suspend fun endSession(expiredMessage: Int? = null) {
+        val wasDemo = state.value.isDemo
         val saved = activeCredentials
-        pendingDictations?.reset()
-        val old = retire()
-        old?.close()
-        mutableState.update { it.copy(authError = AppMessage(message)) }
-        // Retiring cancels this coroutine; durable cleanup must survive that cancellation.
+        val old = detachSession(clearingSession = !wasDemo)
+        try {
+            try {
+                pendingDictations?.reset()
+                optional { old.socket?.close() }
+            } finally {
+                // Even cancellation during transport shutdown must leave the account invalidated.
+                if (!wasDemo) clearLocalSession(saved, expiredMessage)
+            }
+            if (!wasDemo && expiredMessage == null) {
+                currentCoroutineContext().ensureActive()
+                optional { old.service?.logout() } // The server may be unreachable.
+            }
+        } finally { optional { old.service?.close() } }
+    }
+
+    private suspend fun clearLocalSession(
+        saved: ServerCredentials?,
+        expiredMessage: Int?,
+        clearSnapshot: Boolean = true,
+    ) {
+        val retiredIdentity = identity
+        var failure: Int? = null
+        var cancellation: CancellationException? = null
+        var invalidated = false
+        var snapshotCleared = !clearSnapshot
+        var resolvedOwner = saved
+
+        // A store can cancel its own operation even inside NonCancellable. Propagate that
+        // cancellation only after the independent cleanup steps and before remote logout.
+        suspend fun <T> attempt(error: Int, block: suspend () -> T): T? {
+            try {
+                return block()
+            } catch (e: CancellationException) {
+                if (cancellation == null) cancellation = e
+            } catch (_: Exception) {
+                // Record the local failure below, giving credential warnings precedence.
+            }
+            if (failure == null || error == R.string.credential_clear_failed) failure = error
+            return null
+        }
+
+        // expire() retires its own coroutine. Finish both disk operations even on cancellation.
         withContext(NonCancellable) {
-            persistence.withLock { credentials.clear(); saved?.let { optional { snapshots.clear(it) } } }
+            try {
+                persistence.withLock {
+                    val credentialError = R.string.credential_clear_failed
+                    if (clearMarker != null) attempt(credentialError) { clearMarker.begin() }
+                    // Sign-out may win the race with the initial credential read.
+                    if (clearSnapshot && saved == null) {
+                        resolvedOwner = attempt(R.string.snapshot_clear_failed) { savedCredentials() }
+                        snapshotCleared = resolvedOwner == null && failure == null
+                    }
+                    attempt(credentialError) {
+                        if (credentials is ConfirmingCredentialStore) {
+                            val result = credentials.clearConfirmed()
+                            invalidated = result.invalidated
+                            result.failure?.let { throw it }
+                        } else {
+                            credentials.clear()
+                            invalidated = true
+                        }
+                    }
+                    if (!invalidated) {
+                        // A tokenless record blocks restore until a successful login replaces it.
+                        attempt(credentialError) {
+                            credentials.save(ServerCredentials("", "", ""))
+                            invalidated = true
+                        }
+                    }
+                    resolvedOwner?.let { owner ->
+                        snapshotCleared = attempt(R.string.snapshot_clear_failed) { snapshots.clear(owner) } != null
+                    }
+                    if (invalidated && clearMarker != null) {
+                        invalidated = attempt(credentialError) { clearMarker.finish() } != null
+                    }
+                }
+            } finally {
+                if (identity == retiredIdentity) {
+                    val blocked = !invalidated
+                    pendingClear = if (blocked) {
+                        PendingSessionClear(
+                            owner = if (snapshotCleared) null else resolvedOwner,
+                            expiredMessage = expiredMessage,
+                            clearSnapshot = !snapshotCleared,
+                        )
+                    } else {
+                        null
+                    }
+                    val message = when {
+                        blocked -> AppMessage(R.string.credential_clear_failed)
+                        else -> (failure ?: expiredMessage)?.let { AppMessage(it) }
+                    }
+                    mutableState.update {
+                        it.copy(
+                            clearingSession = false,
+                            sessionClearBlocked = blocked,
+                            authError = message,
+                        )
+                    }
+                }
+            }
+            cancellation?.let { throw it }
         }
     }
 

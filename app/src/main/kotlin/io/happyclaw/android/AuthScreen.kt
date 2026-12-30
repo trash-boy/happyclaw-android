@@ -17,6 +17,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.input.*
 import androidx.compose.ui.unit.dp
@@ -30,13 +31,55 @@ internal fun AppMessage.text(): String = if (detail == null) stringResource(reso
 
 @Composable
 internal fun ServerLoginScreen(model: AppViewModel, state: AppState, appearance: AppearancePreferences, scan: () -> Unit, openAppearance: () -> Unit, canScanQr: Boolean = true) {
-    LoginContent(state, scan, openAppearance, model::signIn, model::verify, model::cancelTwoFactor, model::enterDemo, canScanQr, model::incomingURL)
+    LoginContent(state, scan, openAppearance, model::signIn, model::verify, model::cancelTwoFactor, model::enterDemo, canScanQr, model::incomingURL, model::retrySessionClear)
 }
 
 @Composable
 internal fun LoginContent(state: AppState, scan: () -> Unit, openAppearance: () -> Unit,
     signIn: (String, String, String) -> Unit, verify: (String) -> Unit, cancelTwoFactor: () -> Unit, enterDemo: () -> Unit,
-    canScanQr: Boolean = true, pastePairing: (String) -> Unit = {}) {
+    canScanQr: Boolean = true, pastePairing: (String) -> Unit = {}, retrySessionClear: () -> Unit = {}) {
+    if (state.clearingSession) {
+        Column(Modifier.fillMaxSize().padding(24.dp), verticalArrangement = Arrangement.Center,
+            horizontalAlignment = Alignment.CenterHorizontally) {
+            LinearProgressIndicator()
+            Spacer(Modifier.height(12.dp))
+            Text(stringResource(R.string.clearing_session))
+        }
+        return
+    }
+    if (state.sessionClearBlocked) {
+        val carMode = LocalCarMode.current
+        Box(
+            Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(24.dp),
+            contentAlignment = Alignment.Center,
+        ) {
+            PaperCard(Modifier.widthIn(max = 440.dp).fillMaxWidth()) {
+                Icon(
+                    Icons.Rounded.ErrorOutline,
+                    contentDescription = null,
+                    modifier = Modifier.size(36.dp),
+                    tint = MaterialTheme.colorScheme.error,
+                )
+                Text(
+                    stringResource(R.string.credential_clear_blocked_title),
+                    style = MaterialTheme.typography.titleLarge,
+                    fontWeight = FontWeight.SemiBold,
+                )
+                Text(
+                    stringResource(R.string.credential_clear_blocked_hint),
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.error,
+                )
+                Button(
+                    onClick = retrySessionClear,
+                    modifier = Modifier.fillMaxWidth().height(if (carMode) 54.dp else 48.dp).testTag("retry_clear_session"),
+                ) {
+                    Text(stringResource(R.string.retry_clear_session))
+                }
+            }
+        }
+        return
+    }
     var server by rememberSaveable { mutableStateOf(state.serverURL) }
     var username by rememberSaveable { mutableStateOf("") }
     // Secrets intentionally stay out of saved instance state and disk snapshots.

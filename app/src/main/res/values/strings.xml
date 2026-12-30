@@ -94,6 +94,12 @@
     <string name="auth_rejected">登录失败，请检查账号密码、验证码或配对码。</string>
     <string name="login_expired">登录已失效，请重新登录。</string>
     <string name="session_expired">上次登录会话已过期，请重新登录。</string>
+    <string name="clearing_session">正在清除本地登录信息，请稍候…</string>
+    <string name="credential_clear_failed">未能完全清除本地登录凭据。共享设备前，请在系统设置中清除本应用的数据。</string>
+    <string name="credential_clear_blocked_title">未能确认旧凭据已清除</string>
+    <string name="credential_clear_blocked_hint">请重试清除。清除成功前，请勿重启或将设备交给他人。若重试仍失败，请在系统设置中清除本应用的数据。</string>
+    <string name="retry_clear_session">重试清除</string>
+    <string name="snapshot_clear_failed">未能清除本地缓存。共享设备前，请在系统设置中清除本应用的缓存。</string>
     <string name="offline_cache">暂时无法连接服务器，当前显示本地缓存。</string>
     <string name="network_error">无法连接服务器，请检查服务器地址与网络连接。</string>
     <string name="server_error">服务器返回错误：%1$s</string>
