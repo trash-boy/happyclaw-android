@@ -75,52 +75,57 @@ class WorkflowPanelsUiTest {
                 }
             }
         }
-        var checks = 0
-        frames(view) { frame ->
-            when (frame) {
-                5 -> {
+        var stage = 0
+        frames(view, end = 1200) { frame ->
+            when (stage) {
+                0 -> if (frame >= 3) {
                     val all = nodes(view)
-                    assertTrue(all.any { hasText(it, "Claude Opus 4.6") })
-                    assertTrue(all.any { hasText(it, "Anthropic Official · 200k") })
-                    assertFalse("Selected models must not rely on plain checkmark text", all.any { hasTextContaining(it, "✓") })
-                    assertTrue(
-                        "Selected state and OnClick must live on the same model row semantics node",
-                        all.any {
-                            it.config.getOrNull(SemanticsProperties.Selected) == true &&
-                                it.config.contains(SemanticsActions.OnClick) &&
-                                containsText(it, "Claude Opus 4.6")
-                        },
-                    )
-                    assertTrue(
-                        "Unselected model row must expose Selected=false alongside OnClick",
-                        all.any {
-                            it.config.getOrNull(SemanticsProperties.Selected) == false &&
-                                it.config.contains(SemanticsActions.OnClick) &&
-                                containsText(it, "Claude Sonnet 4.6")
-                        },
-                    )
-                    assertTrue(all.any { it.config.getOrNull(SemanticsProperties.Selected) == true && it.config.contains(SemanticsActions.OnClick) && containsText(it, "high") })
-                    assertFalse(all.any { it.config.getOrNull(SemanticsProperties.Selected) == true && it.config.contains(SemanticsActions.OnClick) && containsText(it, "medium") })
-                    assertTrue(all.any { it.config.getOrNull(SemanticsProperties.ContentDescription)?.contains("收藏模型") == true })
-                    clickText(view, "medium")
-                    checks++
+                    if (all.any { hasText(it, "Claude Opus 4.6") }) {
+                        assertTrue(all.any { hasText(it, "Anthropic Official · 200k") })
+                        assertFalse("Selected models must not rely on plain checkmark text", all.any { hasTextContaining(it, "✓") })
+                        assertTrue(
+                            "Selected state and OnClick must live on the same model row semantics node",
+                            all.any {
+                                it.config.getOrNull(SemanticsProperties.Selected) == true &&
+                                    it.config.contains(SemanticsActions.OnClick) &&
+                                    containsText(it, "Claude Opus 4.6")
+                            },
+                        )
+                        assertTrue(
+                            "Unselected model row must expose Selected=false alongside OnClick",
+                            all.any {
+                                it.config.getOrNull(SemanticsProperties.Selected) == false &&
+                                    it.config.contains(SemanticsActions.OnClick) &&
+                                    containsText(it, "Claude Sonnet 4.6")
+                            },
+                        )
+                        assertTrue(all.any { it.config.getOrNull(SemanticsProperties.Selected) == true && it.config.contains(SemanticsActions.OnClick) && containsText(it, "high") })
+                        assertFalse(all.any { it.config.getOrNull(SemanticsProperties.Selected) == true && it.config.contains(SemanticsActions.OnClick) && containsText(it, "medium") })
+                        assertTrue(all.any { it.config.getOrNull(SemanticsProperties.ContentDescription)?.contains("收藏模型") == true })
+                        clickText(view, "medium")
+                        stage = 1
+                    }
                 }
-                12 -> {
-                    assertEquals(Triple("conn-anthropic", "claude-opus-4-6", "medium"), selectedEvents.lastOrNull())
+                1 -> {
                     val all = nodes(view)
-                    assertTrue(all.any { it.config.getOrNull(SemanticsProperties.Selected) == true && it.config.contains(SemanticsActions.OnClick) && containsText(it, "medium") })
-                    assertFalse(all.any { it.config.getOrNull(SemanticsProperties.Selected) == true && it.config.contains(SemanticsActions.OnClick) && containsText(it, "high") })
-                    clickContentDescription(view, "收藏模型")
-                    checks++
+                    val switched = selectedEvents.lastOrNull() == Triple("conn-anthropic", "claude-opus-4-6", "medium") &&
+                        all.any { it.config.getOrNull(SemanticsProperties.Selected) == true && it.config.contains(SemanticsActions.OnClick) && containsText(it, "medium") } &&
+                        all.none { it.config.getOrNull(SemanticsProperties.Selected) == true && it.config.contains(SemanticsActions.OnClick) && containsText(it, "high") }
+                    if (switched) {
+                        clickContentDescription(view, "收藏模型")
+                        stage = 2
+                    }
                 }
-                18 -> {
-                    assertEquals(1, toggledFavorites.size)
-                    assertTrue(nodes(view).any { it.config.getOrNull(SemanticsProperties.ContentDescription)?.contains("取消收藏") == true })
-                    checks++
+                2 -> {
+                    if (toggledFavorites.size == 1 &&
+                        nodes(view).any { it.config.getOrNull(SemanticsProperties.ContentDescription)?.contains("取消收藏") == true }
+                    ) {
+                        stage = 3
+                    }
                 }
             }
         }
-        assertEquals(3, checks)
+        assertEquals("All bounded-frame model picker assertions must complete", 3, stage)
     }
 
     @Test fun modelPickerScrollsAndSelectsModelInConstrainedHeight() {
@@ -228,29 +233,28 @@ class WorkflowPanelsUiTest {
                 }
             }
         }
-        var checks = 0
-        frames(view) { frame ->
-            when (frame) {
-                5 -> {
+        var stage = 0
+        frames(view, end = 1200) { frame ->
+            when (stage) {
+                0 -> if (frame >= 3) {
                     val all = nodes(view)
-                    assertTrue(all.any { hasText(it, "Packages") })
-                    assertFalse("Directory rows must use icons instead of raw triangle text", all.any { hasTextContaining(it, "▸") })
-                    assertTrue(all.any { hasText(it, "512 B") })
-                    assertTrue(all.any { hasText(it, "2.4 KB") })
-                    assertTrue(all.any { hasText(it, "1.5 MB") })
-                    assertFalse("Raw byte counts must not be displayed", all.any { hasText(it, "2480") })
-                    clickText(view, "Packages")
-                    clickText(view, "上级目录")
-                    checks++
+                    if (all.any { hasText(it, "Packages") }) {
+                        assertFalse("Directory rows must use icons instead of raw triangle text", all.any { hasTextContaining(it, "▸") })
+                        assertTrue(all.any { hasText(it, "512 B") })
+                        assertTrue(all.any { hasText(it, "2.4 KB") })
+                        assertTrue(all.any { hasText(it, "1.5 MB") })
+                        assertFalse("Raw byte counts must not be displayed", all.any { hasText(it, "2480") })
+                        clickText(view, "Packages")
+                        clickText(view, "上级目录")
+                        stage = 1
+                    }
                 }
-                12 -> {
-                    assertEquals(listOf("Packages"), opened.map { it.name })
-                    assertEquals(1, navigatedParent)
-                    checks++
+                1 -> if (opened.map { it.name } == listOf("Packages") && navigatedParent == 1) {
+                    stage = 2
                 }
             }
         }
-        assertEquals(2, checks)
+        assertEquals("All bounded-frame files browser assertions must complete", 2, stage)
     }
 
     @Test fun chatCodecValidatesSmallImagesAndSamplesBeforeReencodingLargeOnes() {
@@ -299,24 +303,24 @@ class WorkflowPanelsUiTest {
                 }
             }
         }
-        var checks = 0
-        frames(view) { frame ->
-            when (frame) {
-                5 -> {
+        var stage = 0
+        frames(view, end = 1200) { frame ->
+            when (stage) {
+                0 -> if (frame >= 3) {
                     val all = nodes(view)
-                    assertTrue(all.any { hasText(it, "查看原图") })
-                    assertFalse("Original preview must use a close icon button instead of a text button", all.any { hasText(it, "关闭提示") })
-                    assertTrue(all.any { it.config.getOrNull(SemanticsProperties.ContentDescription)?.contains("关闭提示") == true })
-                    clickContentDescription(view, "关闭提示")
-                    checks++
+                    if (all.any { hasText(it, "查看原图") }) {
+                        assertFalse("Original preview must use a close icon button instead of a text button", all.any { hasText(it, "关闭提示") })
+                        assertTrue(all.any { it.config.getOrNull(SemanticsProperties.ContentDescription)?.contains("关闭提示") == true })
+                        clickContentDescription(view, "关闭提示")
+                        stage = 1
+                    }
                 }
-                10 -> {
-                    assertEquals(1, dismissed)
-                    checks++
+                1 -> if (dismissed == 1) {
+                    stage = 2
                 }
             }
         }
-        assertEquals(2, checks)
+        assertEquals("All bounded-frame original preview assertions must complete", 2, stage)
     }
 
     @Test fun autocompleteCardDisplaysOptionsAndAppliesReplacement() {
@@ -335,23 +339,23 @@ class WorkflowPanelsUiTest {
                 }
             }
         }
-        var checks = 0
-        frames(view) { frame ->
-            when (frame) {
-                5 -> {
+        var stage = 0
+        frames(view, end = 1200) { frame ->
+            when (stage) {
+                0 -> if (frame >= 3) {
                     val all = nodes(view)
-                    assertTrue(all.any { hasText(it, "/clear") })
-                    assertTrue(all.any { hasText(it, "/fresh") })
-                    clickText(view, "/clear")
-                    checks++
+                    if (all.any { hasText(it, "/clear") }) {
+                        assertTrue(all.any { hasText(it, "/fresh") })
+                        clickText(view, "/clear")
+                        stage = 1
+                    }
                 }
-                10 -> {
-                    assertEquals(listOf("/clear"), applied)
-                    checks++
+                1 -> if (applied == listOf("/clear")) {
+                    stage = 2
                 }
             }
         }
-        assertEquals(2, checks)
+        assertEquals("All bounded-frame autocomplete assertions must complete", 2, stage)
     }
 
     @Test fun jumpToBottomPillRendersLabelWithoutUnicodeArrowAndInvokesClick() {
@@ -365,23 +369,23 @@ class WorkflowPanelsUiTest {
                 }
             }
         }
-        var checks = 0
-        frames(view) { frame ->
-            when (frame) {
-                5 -> {
+        var stage = 0
+        frames(view, end = 1200) { frame ->
+            when (stage) {
+                0 -> if (frame >= 3) {
                     val all = nodes(view)
-                    assertTrue(all.any { hasText(it, "新消息") })
-                    assertFalse("JumpToBottom must use vector icon instead of raw arrow text", all.any { hasTextContaining(it, "↓") })
-                    clickText(view, "新消息")
-                    checks++
+                    if (all.any { hasText(it, "新消息") }) {
+                        assertFalse("JumpToBottom must use vector icon instead of raw arrow text", all.any { hasTextContaining(it, "↓") })
+                        clickText(view, "新消息")
+                        stage = 1
+                    }
                 }
-                10 -> {
-                    assertEquals(1, clicks)
-                    checks++
+                1 -> if (clicks == 1) {
+                    stage = 2
                 }
             }
         }
-        assertEquals(2, checks)
+        assertEquals("All bounded-frame jump-to-bottom assertions must complete", 2, stage)
     }
 
     @Test fun floatingComposerKeepsLocalEditsUntilEchoAndResetsSelectionOnSessionSwitch() {
@@ -467,33 +471,36 @@ class WorkflowPanelsUiTest {
                 }
             }
         }
-        var checks = 0
-        frames(view) { frame ->
-            when (frame) {
-                5 -> {
+        var stage = 0
+        frames(view, end = 1200) { frame ->
+            when (stage) {
+                0 -> if (frame >= 3) {
                     val all = nodes(view)
-                    assertTrue(all.any { hasText(it, "排队发送") })
-                    assertTrue(all.any { hasText(it, "插队引导") })
-                    assertEquals(
-                        "Queue toggle segments must not use Role.Tab so shell tab counts stay accurate",
-                        0,
-                        all.count { it.config.getOrNull(SemanticsProperties.Role) == Role.Tab },
-                    )
-                    assertTrue(all.any { it.config.getOrNull(SemanticsProperties.Selected) == true && containsText(it, "排队发送") })
-                    assertTrue(all.any { it.config.getOrNull(SemanticsProperties.Selected) == false && containsText(it, "插队引导") })
-                    clickText(view, "插队引导")
-                    checks++
+                    if (all.any { hasText(it, "排队发送") }) {
+                        assertTrue(all.any { hasText(it, "插队引导") })
+                        assertEquals(
+                            "Queue toggle segments must not use Role.Tab so shell tab counts stay accurate",
+                            0,
+                            all.count { it.config.getOrNull(SemanticsProperties.Role) == Role.Tab },
+                        )
+                        assertTrue(all.any { it.config.getOrNull(SemanticsProperties.Selected) == true && containsText(it, "排队发送") })
+                        assertTrue(all.any { it.config.getOrNull(SemanticsProperties.Selected) == false && containsText(it, "插队引导") })
+                        clickText(view, "插队引导")
+                        stage = 1
+                    }
                 }
-                12 -> {
-                    assertEquals(listOf(FollowUpMode.steer), selectedModes)
+                1 -> {
                     val all = nodes(view)
-                    assertTrue(all.any { it.config.getOrNull(SemanticsProperties.Selected) == true && containsText(it, "插队引导") })
-                    assertTrue(all.any { it.config.getOrNull(SemanticsProperties.Selected) == false && containsText(it, "排队发送") })
-                    checks++
+                    val switched = selectedModes == listOf(FollowUpMode.steer) &&
+                        all.any { it.config.getOrNull(SemanticsProperties.Selected) == true && containsText(it, "插队引导") } &&
+                        all.any { it.config.getOrNull(SemanticsProperties.Selected) == false && containsText(it, "排队发送") }
+                    if (switched) {
+                        stage = 2
+                    }
                 }
             }
         }
-        assertEquals(2, checks)
+        assertEquals("All bounded-frame queue toggle assertions must complete", 2, stage)
     }
 
     private fun nodes(view: ComposeView): List<SemanticsNode> {
