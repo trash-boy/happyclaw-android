@@ -1,5 +1,6 @@
 package io.happyclaw.android
 
+import kotlinx.coroutines.CancellationException
 import org.junit.Assert.*
 import org.junit.Test
 
@@ -59,6 +60,41 @@ class CarAudioFocusManagerTest {
         assertFalse(focus.manager.request { losses++ })
         assertEquals(4, losses)
         assertEquals(4, focus.abandons)
+    }
+
+    @Test fun cancellationPropagatesWithoutLeavingAnOwnerOrSwallowingLoss() {
+        val cancelled = CancellationException("cancelled")
+        var stage = "create"
+        var abandons = 0
+        lateinit var change: (Int) -> Unit
+        val focus = CarAudioFocusManager { callback ->
+            if (stage == "create") throw cancelled
+            change = callback
+            object : CarAudioFocusManager.Request {
+                override fun acquire(): Boolean {
+                    if (stage == "acquire") throw cancelled
+                    return true
+                }
+                override fun abandon() {
+                    abandons++
+                    if (stage == "loss") throw cancelled
+                }
+            }
+        }
+        for (step in listOf("create", "acquire")) {
+            stage = step
+            assertSame(cancelled, assertThrows(CancellationException::class.java) { focus.request { fail() } })
+        }
+        assertEquals(1, abandons)
+        stage = "loss"
+        var losses = 0
+        assertTrue(focus.request { losses++ })
+        assertSame(cancelled, assertThrows(CancellationException::class.java) { change(AUDIOFOCUS_LOSS) })
+        assertEquals(1, losses)
+        stage = "retry"
+        assertTrue(focus.request { fail() })
+        focus.abandon()
+        assertEquals(3, abandons)
     }
 
     @Test fun unavailableDeniedAndThrowingRequestsFailClosedAndPermitRetry() {

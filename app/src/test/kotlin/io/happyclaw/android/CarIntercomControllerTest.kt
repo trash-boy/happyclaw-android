@@ -5,7 +5,10 @@ import io.happyclaw.kit.AudioTranscribeResponse
 import io.happyclaw.kit.ChatMessage
 import io.happyclaw.kit.HappyClawSocketEvent as Event
 import io.happyclaw.kit.StreamEventPayload
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.job
@@ -36,7 +39,7 @@ class CarIntercomControllerTest {
         override fun shutdown() { releases++ }
     }
 
-    private inner class Fixture(scope: TestScope) {
+    private inner class Fixture(scope: TestScope, owner: CoroutineScope = scope) {
         val api = CarDictationTest.DictationFakeService()
         var state = AppState(data = StateSnapshot(selectedWorkspaceJid = "ws", selectedSessionId = "s1"))
         val target = requireNotNull(state.composerKey())
@@ -47,7 +50,7 @@ class CarIntercomControllerTest {
         val mic = TestAudioFocus()
         val playback = TestAudioFocus()
         val notices = mutableListOf<Int>()
-        val speech = ReplySpeechController(scope, { voice }, playback.manager) { notices += it }
+        val speech = ReplySpeechController(owner, { voice }, playback.manager) { notices += it }
         val recorder = CarDictationTest.FakeCarAudioRecorder(folder.newFile().apply { writeBytes(ByteArray(3200)) })
         val buttons = mutableListOf<() -> Unit>()
         val playbackStates = mutableListOf<Boolean>()
@@ -55,7 +58,7 @@ class CarIntercomControllerTest {
         var releases = 0
         var permission = true
         var prompts = 0
-        val controller = CarIntercomController(store, target, scope, speech, recorder, mic.manager,
+        val controller = CarIntercomController(store, target, owner, speech, recorder, mic.manager,
             { permission }, { prompts++ }, { notices += it }, { dispatch ->
                 transport = dispatch
                 buttons += { dispatch(IntercomMediaCommand.Toggle) }
@@ -195,6 +198,73 @@ class CarIntercomControllerTest {
         assertEquals(1, f.releases)
         f.controller.close()
         assertEquals(2, f.releases)
+    }
+
+    @Test fun commandsFromReleasedSessionCannotOpenStopOrSubmitAfterReactivation() = runTest {
+        val f = Fixture(this)
+        f.enter()
+        val old = f.transport
+        f.controller.setActive(false)
+        f.enter()
+        old(IntercomMediaCommand.Play)
+        assertEquals(0, f.recorder.startCalls)
+        f.transport(IntercomMediaCommand.Toggle)
+        old(IntercomMediaCommand.Pause)
+        old(IntercomMediaCommand.Toggle)
+        runCurrent()
+        assertEquals(CarDictationPhase.Recording, f.controller.recording.value.phase)
+        assertEquals(1, f.recorder.startCalls)
+        assertNull(f.api.lastAudioBytes)
+        f.controller.close()
+        assertEquals(2, f.releases)
+    }
+
+    @Test fun cancellingRecorderStartOrFinalizationDropsDeferredSpeechAndAllowsRetry() = runTest {
+        val f = Fixture(this)
+        f.enter()
+        f.recorder.startError = CancellationException("cancel start")
+        assertThrows(CancellationException::class.java) { f.controller.toggle() }
+        assertEquals(CarDictationPhase.Idle, f.controller.recording.value.phase)
+        assertEquals(1, f.mic.abandons)
+        f.recorder.startError = null
+        f.controller.toggle()
+        f.recorder.lastSession!!.beforeFinalize = { throw CancellationException("cancel finalize") }
+        f.reply()
+        f.controller.toggle()
+        runCurrent()
+        assertTrue(f.recorder.lastSession!!.cancelled)
+        assertFalse(f.recorder.nextFile!!.exists())
+        assertEquals(2, f.mic.abandons)
+        assertEquals(CarDictationPhase.Idle, f.controller.recording.value.phase)
+        assertTrue(f.notices.isEmpty())
+        assertTrue(f.voice.chunks.isEmpty())
+        assertNull(f.api.lastAudioBytes)
+        f.controller.close()
+    }
+
+    @Test fun cancellingOwnerCleansUpWindowCaptureAndNativePlaybackWithoutExplicitClose() = runTest {
+        for (record in listOf(true, false)) {
+            val owner = this + SupervisorJob(coroutineContext.job)
+            val f = Fixture(this, owner)
+            f.enter()
+            if (record) f.controller.toggle() else f.reply()
+            runCurrent()
+            owner.cancel()
+            runCurrent()
+            f.enter()
+            f.buttons.single()()
+            assertEquals(1, f.releases)
+            assertEquals(CarDictationPhase.Idle, f.controller.recording.value.phase)
+            assertNull(f.controller.speaking.value)
+            assertNull(f.api.lastAudioBytes)
+            if (record) {
+                assertTrue(f.recorder.lastSession!!.cancelled)
+                assertEquals(1, f.mic.abandons)
+            } else {
+                assertEquals(1, f.voice.releases)
+                assertEquals(1, f.playback.abandons)
+            }
+        }
     }
 
     @Test fun permissionResultWaitsForWindowAndLateOrDeniedResultsNeverStart() = runTest {

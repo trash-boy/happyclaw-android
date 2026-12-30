@@ -5,9 +5,15 @@ import android.content.Intent
 import android.media.AudioAttributes
 import android.media.session.MediaSession
 import android.media.session.PlaybackState
+import android.view.Gravity
 import android.view.KeyEvent
 import android.view.View
+import android.view.ViewGroup
+import android.view.WindowManager.LayoutParams.FLAG_DIM_BEHIND
+import android.view.WindowManager.LayoutParams.FLAG_DRAWS_SYSTEM_BAR_BACKGROUNDS
 import android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON
+import android.view.WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
+import android.view.WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS
 import android.widget.FrameLayout
 import androidx.compose.ui.window.DialogWindowProvider
 import app.cash.paparazzi.Paparazzi
@@ -32,6 +38,10 @@ class CarIntercomPlatformTest {
     @get:Rule val folder = TemporaryFolder()
 
     @Test fun speechUsesTransientDuckingWithoutDelayedFocus() {
+        val attrs = CarAudioFocusManager.speechAudioAttributes()
+        assertEquals(AudioAttributes.USAGE_ASSISTANT, attrs.usage)
+        assertEquals(AudioAttributes.CONTENT_TYPE_SPEECH, attrs.contentType)
+
         val request = CarAudioFocusManager.speechRequest { fail() }
         // Layoutlib's AudioManager omits the public constant AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK (3).
         assertEquals(3, request.focusGain)
@@ -39,6 +49,30 @@ class CarIntercomPlatformTest {
         assertEquals(AudioAttributes.CONTENT_TYPE_SPEECH, request.audioAttributes.contentType)
         assertTrue(request.willPauseWhenDucked())
         assertFalse(request.acceptsDelayedFocusGain())
+
+        var applied: AudioAttributes? = null
+        assertTrue(applyReplySpeechAudioAttributes(ready = true, audioAttributes = attrs) { applied = it })
+        assertEquals(attrs, applied)
+
+        applied = null
+        assertFalse(applyReplySpeechAudioAttributes(ready = false, audioAttributes = attrs) { applied = it })
+        assertNull(applied)
+        assertTrue(applyReplySpeechAudioAttributes(ready = true, audioAttributes = null) { applied = it })
+        assertNull(applied)
+    }
+
+    @Test fun intercomDialogWindowFillsScreenWithoutStatusBarOffset() {
+        val window = requireNotNull(Dialog(paparazzi.context).window)
+        val view = View(paparazzi.context)
+        window.addFlags(FLAG_DIM_BEHIND or FLAG_LAYOUT_NO_LIMITS)
+        configureIntercomDialogWindow(window, view, dark = true)
+        assertEquals(ViewGroup.LayoutParams.MATCH_PARENT, window.attributes.width)
+        assertEquals(ViewGroup.LayoutParams.MATCH_PARENT, window.attributes.height)
+        assertEquals(Gravity.FILL, window.attributes.gravity)
+        assertNotEquals(0, window.attributes.flags and FLAG_LAYOUT_IN_SCREEN)
+        assertNotEquals(0, window.attributes.flags and FLAG_DRAWS_SYSTEM_BAR_BACKGROUNDS)
+        assertEquals(0, window.attributes.flags and FLAG_DIM_BEHIND)
+        assertEquals(0, window.attributes.flags and FLAG_LAYOUT_NO_LIMITS)
     }
 
     @Test fun dialogKeepsScreenOnOnlyWhileIntercomIsActive() {

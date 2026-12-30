@@ -3,6 +3,7 @@ package io.happyclaw.android
 import io.happyclaw.domain.MessageKind
 import io.happyclaw.domain.messageKind
 import io.happyclaw.kit.ChatMessage
+import io.happyclaw.kit.rethrowIfCancellation
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
@@ -12,6 +13,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import java.util.Locale
 
@@ -48,6 +50,7 @@ internal class CarIntercomController(
 ) {
     private val generation = store.generation
     private var window: IntercomWindow? = null
+    private var activation = 0L
     private var replies: AutoCloseable? = null
     private var windowState: Job? = null
     private var pendingReply: ChatMessage? = null
@@ -99,14 +102,20 @@ internal class CarIntercomController(
             windowState = null
             pendingReply = null
             submitted.value = null
-            dictation.cancel()
-            speech.stop()
-            previous?.close()
+            try {
+                dictation.cancel()
+            } finally {
+                try { speech.stop() } finally { previous?.close() }
+            }
             return
         }
-        window = activateWindow(::mediaCommand)
+        if (!scope.isActive || currentTarget() == null) return
+        val version = ++activation
+        window = activateWindow { command ->
+            if (activation == version) mediaCommand(command)
+        }
         replies = store.observeLiveReplies { message ->
-            if (window == null || message.chatJid != currentTarget() ||
+            if (activation != version || window == null || message.chatJid != currentTarget() ||
                 message.turnId?.startsWith("automation-run-") == true || message.automationRunId != null
             ) return@observeLiveReplies
             submitted.value = null
@@ -114,9 +123,13 @@ internal class CarIntercomController(
             speakWhenIdle()
         }
         windowState = scope.launch(start = CoroutineStart.UNDISPATCHED) {
-            combine(recording, speaking) { capture, speechId ->
-                capture.phase == CarDictationPhase.Recording || speechId != null
-            }.distinctUntilChanged().collect { window?.setPlaying(it) }
+            try {
+                combine(recording, speaking) { capture, speechId ->
+                    capture.phase == CarDictationPhase.Recording || speechId != null
+                }.distinctUntilChanged().collect { if (activation == version) window?.setPlaying(it) }
+            } finally {
+                if (activation == version && !scope.isActive) close()
+            }
         }
         dictation.onDialogFocusChanged(true)
     }
@@ -156,7 +169,14 @@ internal class CarIntercomController(
                 if (!dictation.preflightBuiltInRecording()) return
                 if (hasPermission()) startRecording() else {
                     pendingPermission = true
-                    try { askPermission() } catch (_: RuntimeException) { permissionResult(false) }
+                    try {
+                        askPermission()
+                    } catch (error: RuntimeException) {
+                        pendingPermission = false
+                        error.rethrowIfCancellation()
+                        dictation.onPermissionDenied()
+                        speakWhenIdle()
+                    }
                 }
             }
         }
@@ -182,10 +202,12 @@ internal class CarIntercomController(
 
     fun close() {
         if (closed) return
-        setActive(false)
-        closed = true
         pendingPermission = false
-        dictation.cancel()
-        speech.dispose()
+        try {
+            if (window != null) setActive(false) else dictation.cancel()
+        } finally {
+            closed = true
+            speech.dispose()
+        }
     }
 }

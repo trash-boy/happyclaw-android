@@ -3,12 +3,23 @@ package io.happyclaw.android
 import android.Manifest
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.graphics.Color
+import android.graphics.drawable.ColorDrawable
 import android.media.session.MediaSession
 import android.media.session.PlaybackState
+import android.os.Build
+import android.view.Gravity
 import android.view.KeyEvent
 import android.view.View
+import android.view.ViewGroup
 import android.view.ViewTreeObserver
+import android.view.Window
+import android.view.WindowManager
+import android.view.WindowManager.LayoutParams.FLAG_DIM_BEHIND
+import android.view.WindowManager.LayoutParams.FLAG_DRAWS_SYSTEM_BAR_BACKGROUNDS
 import android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON
+import android.view.WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
+import android.view.WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -28,17 +39,22 @@ import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.window.DialogWindowProvider
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import io.happyclaw.design.LocalHappyClawTokens
 
 private val intercomCommands = mapOf(
     KeyEvent.KEYCODE_MEDIA_PLAY to IntercomMediaCommand.Play,
@@ -87,38 +103,93 @@ internal fun intercomMediaSessionCallback(
 
 internal fun activateIntercomWindow(view: View, dispatch: (IntercomMediaCommand) -> Unit): IntercomWindow {
     val window = (view.parent as? DialogWindowProvider)?.window
-    window?.addFlags(FLAG_KEEP_SCREEN_ON)
     var active = true
-    val session = runCatching { MediaSession(view.context, "CarIntercom") }.getOrNull()
-    runCatching {
-        session?.apply {
-            setCallback(intercomMediaSessionCallback({ active }, dispatch))
-            setPlaybackState(intercomPlaybackState(false))
-            isActive = true
+    // Window key handling remains available if the OEM media service cannot create a session.
+    val session = carPlatformResult {
+        val media = MediaSession(view.context, "CarIntercom")
+        var started = false
+        try {
+            media.setCallback(intercomMediaSessionCallback({ active }, dispatch))
+            media.setPlaybackState(intercomPlaybackState(false))
+            media.isActive = true
+            started = true
+            media
+        } finally {
+            if (!started) media.release()
         }
-    }
+    }.getOrNull()
+    window?.addFlags(FLAG_KEEP_SCREEN_ON)
     return object : IntercomWindow {
         override fun setPlaying(playing: Boolean) {
-            if (active) runCatching { session?.setPlaybackState(intercomPlaybackState(playing)) }
+            if (active) carPlatformResult { session?.setPlaybackState(intercomPlaybackState(playing)) }
         }
 
         override fun close() {
+            if (!active) return
             active = false
-            window?.clearFlags(FLAG_KEEP_SCREEN_ON)
-            runCatching { session?.isActive = false }
-            runCatching { session?.release() }
+            try {
+                window?.clearFlags(FLAG_KEEP_SCREEN_ON)
+                carPlatformResult { session?.isActive = false }
+            } finally {
+                carPlatformResult { session?.release() }
+            }
         }
     }
 }
 
+internal fun configureIntercomDialogWindow(window: Window, view: View, dark: Boolean) {
+    // Compose's DialogWindowTheme is floating by default, which shifts the window down by the status bar
+    // height on API 35 while measuring content at full screen height (clipping the bottom action bar).
+    // Pin the dialog window to full screen edge-to-edge so insets and layout bounds align on all viewports.
+    // The first decor access installs the floating theme's WRAP_CONTENT defaults.
+    val decor = window.decorView
+    window.setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
+    window.setGravity(Gravity.FILL)
+    window.clearFlags(FLAG_DIM_BEHIND or FLAG_LAYOUT_NO_LIMITS)
+    window.addFlags(FLAG_LAYOUT_IN_SCREEN or FLAG_DRAWS_SYSTEM_BAR_BACKGROUNDS)
+    window.attributes = window.attributes.apply {
+        width = ViewGroup.LayoutParams.MATCH_PARENT
+        height = ViewGroup.LayoutParams.MATCH_PARENT
+        dimAmount = 0f
+        layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+    }
+    WindowCompat.setDecorFitsSystemWindows(window, false)
+    if (Build.VERSION.SDK_INT >= 29) {
+        carPlatformResult { window.isNavigationBarContrastEnforced = false }
+    }
+    carPlatformResult {
+        WindowCompat.getInsetsController(window, view).apply {
+            isAppearanceLightStatusBars = !dark
+            isAppearanceLightNavigationBars = !dark
+        }
+    }
+    carPlatformResult { ViewCompat.requestApplyInsets(decor) }
+}
+
 @Composable
 internal fun CarIntercom(store: WorkflowStore, target: String, chat: ChatSessionState, dismiss: () -> Unit) {
+    // Capture host Activity system-bar/cutout insets before entering the separate Dialog window so
+    // bottom gesture-bar clearance is always preserved even if a car OEM dialog omits nav-bar insets.
+    val density = LocalDensity.current
+    val layoutDirection = LocalLayoutDirection.current
+    val hostSafe = appSystemInsets
+    val hostInsets = WindowInsets(
+        left = hostSafe.getLeft(density, layoutDirection),
+        top = hostSafe.getTop(density),
+        right = hostSafe.getRight(density, layoutDirection),
+        bottom = hostSafe.getBottom(density),
+    )
+    val dark = LocalHappyClawTokens.current.isDark
     Dialog(onDismissRequest = dismiss, properties = DialogProperties(
         usePlatformDefaultWidth = false, decorFitsSystemWindows = false, dismissOnClickOutside = false,
     )) {
         val context = LocalContext.current
         val lifecycle = LocalLifecycleOwner.current.lifecycle
         val view = LocalView.current
+        val dialogWindow = (view.parent as? DialogWindowProvider)?.window
+        LaunchedEffect(dialogWindow, view, dark) {
+            dialogWindow?.let { configureIntercomDialogWindow(it, view, dark) }
+        }
         val scope = rememberCoroutineScope()
         val speech = rememberReplySpeech(store, target)
         var permissionResult by remember { mutableStateOf<Boolean?>(null) }
@@ -158,11 +229,14 @@ internal fun CarIntercom(store: WorkflowStore, target: String, chat: ChatSession
         // Some head units dispatch steering-wheel events straight to the focused window.
         val keys = remember { FocusRequester() }
         LaunchedEffect(keys) { keys.requestFocus() }
-        Box(Modifier.onPreviewKeyEvent {
+        Box(Modifier.fillMaxSize().onPreviewKeyEvent {
             val event = it.nativeKeyEvent
             controller.mediaKey(event.keyCode, event.action, event.repeatCount)
         }.focusRequester(keys).focusable()) {
-            CarIntercomContent(captions, recording, speaking != null, chat.error, controller::toggle, controller::interrupt) {
+            CarIntercomContent(
+                captions, recording, speaking != null, chat.error, controller::toggle, controller::interrupt,
+                extraInsets = hostInsets,
+            ) {
                 controller.close()
                 dismiss()
             }
@@ -173,50 +247,66 @@ internal fun CarIntercom(store: WorkflowStore, target: String, chat: ChatSession
 @Composable
 internal fun CarIntercomContent(
     captions: IntercomCaptions, recording: CarDictationUiState, speaking: Boolean, error: String?,
-    toggle: () -> Unit, interrupt: () -> Unit, exit: () -> Unit,
+    toggle: () -> Unit, interrupt: () -> Unit,
+    extraInsets: WindowInsets = WindowInsets(0),
+    exit: () -> Unit,
 ) {
     val listening = recording.phase == CarDictationPhase.Recording
     val idle = recording.phase == CarDictationPhase.Idle
+    val safeInsets = WindowInsets.safeDrawing.union(appSystemInsets).union(extraInsets)
     Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.surface) {
-        BoxWithConstraints(Modifier.safeDrawingPadding().padding(16.dp)) {
+        BoxWithConstraints(Modifier.fillMaxSize().windowInsetsPadding(safeInsets).padding(16.dp)) {
             val compact = maxWidth < 600.dp || maxHeight < 420.dp
+            val type = MaterialTheme.typography
+            // At the compact theme's 90% scale, displaySmall still provides 32.4sp captions.
+            val actionStyle = type.headlineMedium
+            val actionLine = with(LocalDensity.current) { actionStyle.lineHeight.toDp() }
+            val showTitle = maxHeight >= 200.dp + actionLine * 3
             Column(Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                Text(stringResource(R.string.intercom_title), style = MaterialTheme.typography.headlineSmall)
+                if (showTitle) {
+                    Text(stringResource(R.string.intercom_title), style = type.headlineSmall)
+                }
                 Row(Modifier.weight(1f).fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(if (compact) 12.dp else 32.dp)) {
                     Button(onClick = toggle, enabled = idle || listening, shape = CircleShape,
-                        modifier = Modifier.size(if (compact) 104.dp else 160.dp), contentPadding = PaddingValues(0.dp),
+                        modifier = Modifier.testTag("intercom_mic").size(if (compact) 104.dp else 160.dp),
+                        contentPadding = PaddingValues(0.dp),
                         colors = if (listening) ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error,
                             contentColor = MaterialTheme.colorScheme.onError) else ButtonDefaults.buttonColors()) {
                         Icon(if (listening) Icons.Rounded.Stop else Icons.Rounded.Mic,
                             stringResource(if (listening) R.string.intercom_send else R.string.intercom_talk), Modifier.size(64.dp))
                     }
                     val scroll = rememberScrollState()
-                    LaunchedEffect(scroll.maxValue, captions, recording.phase) { scroll.scrollTo(scroll.maxValue) }
+                    val empty = captions.question.isBlank() && captions.reply.isBlank() && error.isNullOrBlank()
+                    LaunchedEffect(scroll.maxValue, captions, recording.phase, error, speaking) {
+                        scroll.scrollTo(if (empty) 0 else scroll.maxValue)
+                    }
                     Column(Modifier.weight(1f).verticalScroll(scroll), verticalArrangement = Arrangement.spacedBy(16.dp)) {
                         if (captions.question.isNotBlank()) Text(stringResource(R.string.intercom_question, captions.question),
-                            Modifier.fillMaxWidth(), fontSize = 32.sp, lineHeight = 44.sp, color = MaterialTheme.colorScheme.primary)
+                            Modifier.fillMaxWidth(), style = type.displaySmall, color = MaterialTheme.colorScheme.primary)
                         if (captions.reply.isNotBlank()) Text(stringResource(R.string.intercom_reply, captions.reply),
-                            Modifier.fillMaxWidth(), fontSize = if (compact) 32.sp else 40.sp, lineHeight = if (compact) 44.sp else 54.sp)
-                        if (!error.isNullOrBlank()) Text(error, fontSize = 32.sp, lineHeight = 44.sp, color = MaterialTheme.colorScheme.error)
+                            Modifier.fillMaxWidth(), style = if (compact) type.displaySmall else type.displayMedium)
+                        if (!error.isNullOrBlank()) Text(error, style = type.displaySmall, color = MaterialTheme.colorScheme.error)
                         val hint = when {
                             listening -> stringResource(R.string.intercom_recording, formatDictationDuration(recording.elapsedSeconds, recording.maxSeconds))
                             !idle -> stringResource(R.string.car_voice_transcribing)
                             speaking -> stringResource(R.string.intercom_speaking)
-                            else -> stringResource(R.string.intercom_hint)
+                            empty -> stringResource(R.string.intercom_hint)
+                            else -> null
                         }
-                        Text(hint, fontSize = 22.sp, lineHeight = 32.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        if (hint != null) Text(hint, style = type.titleLarge, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
                 }
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                     val action = Modifier.weight(1f).heightIn(min = 64.dp)
-                    FilledTonalButton(onClick = interrupt, enabled = speaking, modifier = action, contentPadding = PaddingValues(8.dp)) {
-                        Text(stringResource(R.string.intercom_interrupt), Modifier.fillMaxWidth(), textAlign = TextAlign.Center,
-                            fontSize = 24.sp, lineHeight = 32.sp)
+                    FilledTonalButton(onClick = interrupt, enabled = speaking,
+                        modifier = action.testTag("intercom_interrupt"), contentPadding = PaddingValues(8.dp)) {
+                        Text(stringResource(R.string.intercom_interrupt), Modifier.fillMaxWidth(),
+                            textAlign = TextAlign.Center, style = actionStyle)
                     }
-                    OutlinedButton(onClick = exit, modifier = action, contentPadding = PaddingValues(8.dp)) {
-                        Text(stringResource(R.string.intercom_exit), Modifier.fillMaxWidth(), textAlign = TextAlign.Center,
-                            fontSize = 24.sp, lineHeight = 32.sp)
+                    OutlinedButton(onClick = exit, modifier = action.testTag("intercom_exit"), contentPadding = PaddingValues(8.dp)) {
+                        Text(stringResource(R.string.intercom_exit), Modifier.fillMaxWidth(),
+                            textAlign = TextAlign.Center, style = actionStyle)
                     }
                 }
             }

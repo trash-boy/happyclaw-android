@@ -43,6 +43,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -220,14 +221,15 @@ internal class CarDictationSessionController(
             cancel()
             return
         }
-        if (audioFocus?.request { if (current === capture) interruptRecording() } == false) {
-            if (current === capture) {
-                cancel()
-                onNotifyMessage(R.string.car_focus_unavailable)
-            }
-            return
-        }
         val session = try {
+            scope.ensureActive()
+            if (audioFocus?.request { if (current === capture) interruptRecording() } == false) {
+                if (current === capture) {
+                    cancel()
+                    onNotifyMessage(R.string.car_focus_unavailable)
+                }
+                return
+            }
             recorder.start(
                 maxDurationSeconds = maxDurationSeconds,
                 onMaxDurationReached = {
@@ -238,8 +240,9 @@ internal class CarDictationSessionController(
                     scope.launch { if (current === capture) interruptRecording(error) }
                 },
             )
-        } catch (_: Exception) {
-            cancel()
+        } catch (error: Exception) {
+            if (current === capture) cancel()
+            error.rethrowIfCancellation()
             onFallbackToKeyboard()
             onNotifyMessage(R.string.car_voice_record_failed)
             return
@@ -314,6 +317,7 @@ internal class CarDictationSessionController(
                     language = localeLanguage(),
                     expectedGeneration = generation,
                 )
+                ensureActive()
                 if (current !== capture) return@launch
                 val transcript = response.text.trim()
                 when {
@@ -322,10 +326,12 @@ internal class CarDictationSessionController(
                         onNotifyMessage(R.string.car_voice_changed)
                 }
             } catch (e: CancellationException) {
-                if (!currentCoroutineContext().isActive) throw e
                 if (current === capture) {
-                    onNotifyMessage(R.string.car_voice_changed)
+                    val notifyChange = currentCoroutineContext().isActive && capture.uploading
+                    cancel()
+                    if (notifyChange) onNotifyMessage(R.string.car_voice_changed)
                 }
+                throw e
             } catch (_: HappyClawApiError.UnsupportedEndpoint) {
                 if (current === capture) {
                     onFallbackToKeyboard()
@@ -381,12 +387,18 @@ internal class CarDictationSessionController(
         current = null
         timerJob?.cancel()
         timerJob = null
-        audioFocus?.abandon()
-        capture?.session?.cancelAndDelete()
         transcribeJob?.cancel()
         transcribeJob = null
-        _uiState.value = CarDictationUiState(CarDictationPhase.Idle, 0, maxDurationSeconds)
-        if (capture != null) onCaptureFinished(true)
+        try {
+            capture?.session?.cancelAndDelete()
+        } finally {
+            try {
+                audioFocus?.abandon()
+            } finally {
+                _uiState.value = CarDictationUiState(CarDictationPhase.Idle, 0, maxDurationSeconds)
+                if (capture != null) onCaptureFinished(true)
+            }
+        }
     }
 }
 

@@ -6,6 +6,11 @@ import android.media.AudioFocusRequest
 import android.media.AudioManager
 import android.os.Handler
 import android.os.Looper
+import io.happyclaw.kit.rethrowIfCancellation
+
+/** Head units can lack system audio services. Cancellation must still reach the owner. */
+internal inline fun <T> carPlatformResult(block: () -> T): Result<T> =
+    runCatching(block).onFailure { it.rethrowIfCancellation() }
 
 /** One main-thread owner per recorder or player. Never resume a preempted operation on GAIN. */
 internal class CarAudioFocusManager(private val createRequest: ((Int) -> Unit) -> Request?) {
@@ -18,36 +23,41 @@ internal class CarAudioFocusManager(private val createRequest: ((Int) -> Unit) -
 
     fun request(onLoss: () -> Unit): Boolean {
         if (current != null) return false
-        val request = runCatching {
+        val request = carPlatformResult {
             lateinit var owner: Request
             owner = createRequest { change ->
                 // A queued callback may belong to a previous recording or utterance.
                 if (change < 0 && current === owner) {
-                    abandon()
-                    onLoss()
+                    try { abandon() } finally { onLoss() }
                 }
             } ?: return false
             owner
         }.getOrNull() ?: return false
         current = request
-        val granted = runCatching { request.acquire() }.getOrDefault(false)
-        if (current !== request) return false
-        if (!granted) abandon()
-        return granted
+        var granted = false
+        try {
+            granted = carPlatformResult { request.acquire() }.getOrDefault(false)
+            return granted && current === request
+        } finally {
+            if (!granted && current === request) abandon()
+        }
     }
 
     fun abandon() {
         val request = current ?: return
         current = null
-        runCatching { request.abandon() }
+        carPlatformResult { request.abandon() }
     }
 
     companion object {
+        internal fun speechAudioAttributes(): AudioAttributes = AudioAttributes.Builder()
+            .setUsage(AudioAttributes.USAGE_ASSISTANT)
+            .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+            .build()
+
         internal fun speechRequest(changed: (Int) -> Unit): AudioFocusRequest =
             AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK)
-                .setAudioAttributes(AudioAttributes.Builder()
-                    .setUsage(AudioAttributes.USAGE_ASSISTANT)
-                    .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH).build())
+                .setAudioAttributes(speechAudioAttributes())
                 .setWillPauseWhenDucked(true)
                 .setOnAudioFocusChangeListener({ changed(it) }, Handler(Looper.getMainLooper()))
                 .build()

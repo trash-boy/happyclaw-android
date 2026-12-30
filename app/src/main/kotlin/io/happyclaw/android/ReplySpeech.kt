@@ -1,6 +1,7 @@
 package io.happyclaw.android
 
 import android.content.Context
+import android.media.AudioAttributes
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
 import android.widget.Toast
@@ -9,6 +10,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.lifecycle.DefaultLifecycleObserver
 import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import io.happyclaw.kit.rethrowIfCancellation
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -21,12 +23,27 @@ internal interface ReplySpeechEngine {
     fun shutdown()
 }
 
-private class AndroidReplySpeechEngine(context: Context) : ReplySpeechEngine {
+internal fun applyReplySpeechAudioAttributes(
+    ready: Boolean,
+    audioAttributes: AudioAttributes?,
+    apply: (AudioAttributes) -> Unit,
+): Boolean {
+    if (ready && audioAttributes != null) apply(audioAttributes)
+    return ready
+}
+
+private class AndroidReplySpeechEngine(
+    context: Context,
+    private val audioAttributes: AudioAttributes? = null,
+) : ReplySpeechEngine {
     private val ready = CompletableDeferred<Boolean>()
     private val tts = TextToSpeech(context) { ready.complete(it == TextToSpeech.SUCCESS) }
     private var sequence = 0L
     override val maxLength get() = TextToSpeech.getMaxSpeechInputLength()
-    override suspend fun awaitReady() = ready.await()
+    override suspend fun awaitReady(): Boolean =
+        applyReplySpeechAudioAttributes(ready.await(), audioAttributes) {
+            check(tts.setAudioAttributes(it) == TextToSpeech.SUCCESS)
+        }
 
     override suspend fun speak(text: String): Boolean {
         // Binder callbacks can arrive on different threads, even after a new listener is installed.
@@ -106,17 +123,18 @@ internal class ReplySpeechController(
                     else check(withTimeoutOrNull(15_000L + chunk.length * 500L) { voice.speak(chunk) } == true)
                     start = end
                 }
-            } catch (cancelled: CancellationException) {
-                throw cancelled
-            } catch (_: Exception) {
+            } catch (error: Exception) {
+                // Cancellation from the parent scope or the engine also needs to stop native TTS.
+                // A superseded job must never stop the replacement engine.
+                if (playback === coroutineContext.job) stopEngine(release = true)
+                error.rethrowIfCancellation()
                 ensureActive()
-                stopEngine(release = true)
                 unavailable(R.string.reply_speech_unavailable)
             } finally {
                 if (playback === coroutineContext.job) {
-                    audioFocus?.abandon()
                     playback = null
                     mutableActiveId.value = null
+                    audioFocus?.abandon()
                 }
             }
         }
@@ -133,16 +151,19 @@ internal class ReplySpeechController(
         playback = null
         mutableActiveId.value = null
         old?.cancel()
-        stopEngine(release)
-        audioFocus?.abandon()
+        try { stopEngine(release) } finally { audioFocus?.abandon() }
     }
 
     private fun stopEngine(release: Boolean) {
         val voice = engine ?: return
-        val stopped = runCatching { voice.stop() }.isSuccess
-        if (release || !stopped) {
-            engine = null
-            runCatching { voice.shutdown() }
+        var stopped = false
+        try {
+            stopped = carPlatformResult { voice.stop() }.isSuccess
+        } finally {
+            if (release || !stopped) {
+                engine = null
+                carPlatformResult { voice.shutdown() }
+            }
         }
     }
 
@@ -170,7 +191,8 @@ internal fun rememberReplySpeech(store: WorkflowStore, target: String?): ReplySp
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     val controller = remember(context, lifecycle, store, store.generation, target) {
         val focus = if (BuildConfig.JITUO) CarAudioFocusManager.android(context) else null
-        ReplySpeechController(scope, { AndroidReplySpeechEngine(context.applicationContext) }, focus) {
+        val attrs = if (BuildConfig.JITUO) CarAudioFocusManager.speechAudioAttributes() else null
+        ReplySpeechController(scope, { AndroidReplySpeechEngine(context.applicationContext, attrs) }, focus) {
             Toast.makeText(context, it, Toast.LENGTH_LONG).show()
         }
     }

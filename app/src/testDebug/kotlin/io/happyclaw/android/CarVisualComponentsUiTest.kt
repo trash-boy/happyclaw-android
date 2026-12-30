@@ -18,6 +18,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.ClipboardManager
 import androidx.compose.ui.platform.ComposeView
 import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.ViewRootForTest
 import androidx.compose.ui.semantics.*
@@ -113,6 +114,47 @@ class CarVisualComponentsUiTest(private val car: Boolean, private val wide: Bool
             }
         }
         assertEquals(2, checked)
+    }
+
+    @Test fun intercomLargeTextAndHostInsetsKeepActionsReachableAcrossCaptureStates() {
+        var phase by mutableStateOf(CarDictationPhase.Idle)
+        var error by mutableStateOf<String?>(null)
+        val view = ComposeView(paparazzi.context).apply { setContent {
+            val density = androidx.compose.ui.unit.Density(LocalDensity.current.density, fontScale = 1.8f)
+            CompositionLocalProvider(LocalDensity provides density) {
+                HappyClawTheme(preferences.copy(textSize = HCTextSizeScale.extraLarge), carMode = car) {
+                    CarIntercomContent(IntercomCaptions(), CarDictationUiState(phase), speaking = false, error = error,
+                        toggle = {}, interrupt = {}, extraInsets = WindowInsets(top = 32, bottom = 64), exit = {})
+                }
+            }
+        } }
+        var checked = 0
+        frames(view) { frame ->
+            if (frame !in listOf(3, 6, 9, 12)) return@frames
+            val all = nodes(view)
+            fun control(tag: String) = all.single { it.config.getOrNull(SemanticsProperties.TestTag) == tag }
+            val mic = control("intercom_mic")
+            val interrupt = control("intercom_interrupt")
+            val exit = control("intercom_exit")
+            assertTrue(mic.boundsInRoot.width >= 96 && mic.boundsInRoot.height >= 96)
+            assertEquals(phase == CarDictationPhase.Transcribing, mic.config.contains(SemanticsProperties.Disabled))
+            assertTrue(interrupt.config.contains(SemanticsProperties.Disabled))
+            assertFalse(exit.config.contains(SemanticsProperties.Disabled))
+            for (node in listOf(mic, interrupt, exit)) {
+                val rect = node.boundsInRoot
+                assertTrue("$rect in ${view.width}x${view.height}", rect.top >= 32 && rect.bottom <= view.height - 64)
+                assertTrue(rect.height >= 64 && rect.left >= 0 && rect.right <= view.width)
+            }
+            val text = all.flatMap { it.config.getOrNull(SemanticsProperties.Text).orEmpty() }.joinToString { it.text }
+            when (frame) {
+                3 -> { assertTrue(text.contains("点击麦克风")); phase = CarDictationPhase.Recording }
+                6 -> { assertTrue(text.contains("正在收音")); phase = CarDictationPhase.Transcribing }
+                9 -> { assertTrue(text.contains("正在转写")); phase = CarDictationPhase.Idle; error = "连接已断开" }
+                12 -> assertTrue(text.contains("连接已断开"))
+            }
+            checked++
+        }
+        assertEquals(4, checked)
     }
 
     @Test fun sizeWarningsAreVisibleInChatAndWorkspaceAcrossLayouts() {
