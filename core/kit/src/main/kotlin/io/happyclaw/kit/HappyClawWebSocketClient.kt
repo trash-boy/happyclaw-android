@@ -18,7 +18,7 @@ class HappyClawWebSocketClient(
     client: OkHttpClient = HappyClawApiClient.defaultClient,
     pingIntervalMillis: Long = 20000,
     private val sleep: suspend (Long) -> Unit = { delay(it) },
-    private val clock: () -> Long = System::currentTimeMillis,
+    private val clock: () -> Long = { System.nanoTime() / 1_000_000L },
 ) : Closeable {
     private val baseUrl = HappyClawApiClient(baseURL).use { it.baseUrl }
     private val client =
@@ -34,7 +34,26 @@ class HappyClawWebSocketClient(
     private var lastForceReconnectAt: Long? = null
     private var lastRedialAt: Long? = null
     private var generation = 0L
-    @Volatile private var lastReceivedSeq = 0
+    private var lastReceivedSeq = 0
+    private var lastStreamId: String? = null
+
+    /** Called under lock. Only a valid ack can replace the server's sequence space. */
+    private fun advanceCursor(json: JsonObject): Boolean {
+        if (json.str("type") == "ws_resume_ack") {
+            val latest = (json["latestSeq"] as? JsonPrimitive)?.takeUnless { it.isString }?.intOrNull
+            if (latest != null && latest >= 0) {
+                val stream = (json["streamId"] as? JsonPrimitive)?.takeIf { it.isString }?.contentOrNull
+                    ?.takeIf { it.isNotEmpty() }
+                val changed = stream != null && lastStreamId != null && stream != lastStreamId
+                val gap = changed || latest < lastReceivedSeq
+                lastReceivedSeq = latest
+                if (stream != null) lastStreamId = stream
+                return gap
+            }
+        }
+        json.int("seq")?.let { lastReceivedSeq = maxOf(lastReceivedSeq, it) }
+        return false
+    }
 
     private sealed interface Frame {
         data object Open : Frame
@@ -79,8 +98,12 @@ class HappyClawWebSocketClient(
                                 .newBuilder()
                                 .encodedPath(baseUrl.encodedPath.trimEnd('/') + "/ws")
                                 .apply {
-                                    if (lastReceivedSeq > 0)
-                                        addQueryParameter("afterSeq", "$lastReceivedSeq")
+                                    synchronized(lock) {
+                                        if (lastReceivedSeq > 0) {
+                                            addQueryParameter("afterSeq", "$lastReceivedSeq")
+                                            lastStreamId?.let { addQueryParameter("streamId", it) }
+                                        }
+                                    }
                                 }
                                 .build()
                         val request =
@@ -162,10 +185,12 @@ class HappyClawWebSocketClient(
                                 }
                                 is Frame.Text -> {
                                     backoff = 1
-                                    extractSequence(frame.text)?.let {
-                                        lastReceivedSeq = maxOf(lastReceivedSeq, it)
+                                    val json = frameObject(frame.text) ?: continue@loop
+                                    val forceGap = synchronized(lock) {
+                                        if (generation != ownGeneration) return@channelFlow
+                                        advanceCursor(json)
                                     }
-                                    parseFrame(frame.text)?.let { send(it) }
+                                    parseFrame(json, forceGap)?.let { send(it) }
                                 }
                                 is Frame.End -> {
                                     if (frame.status == 401) throw HappyClawApiError.Unauthorized()
@@ -288,7 +313,7 @@ class HappyClawWebSocketClient(
             active = if (mode == RetryMode.REDIAL_ONLY) null else activeSocket
             if (active != null) {
                 val now = clock()
-                if (lastForceReconnectAt?.let { now - it < 2000 } == true) return
+                if (lastForceReconnectAt?.let { now - it in 0L until 2000L } == true) return
                 lastForceReconnectAt = now
                 immediate = true
                 if (mode == RetryMode.AUTO) resetBackoffRequested = true
@@ -297,7 +322,7 @@ class HappyClawWebSocketClient(
             } else {
                 if (mode == RetryMode.FORCE_ONLY || runner == null || connected) return
                 val now = clock()
-                if (lastRedialAt?.let { now - it < 500 } == true) return
+                if (lastRedialAt?.let { now - it in 0L until 500L } == true) return
                 lastRedialAt = now
                 redialRequested = true
                 resetBackoffRequested = true
@@ -316,19 +341,27 @@ class HappyClawWebSocketClient(
         private const val HEALTHY_SESSION_MS = 5_000L
         fun nextBackoffSeconds(current: Long, max: Long = 16) = minOf(current * 2, max)
 
-        fun extractSequence(raw: String): Int? =
-            runCatching {
-                    val json = HappyClawJson.parseToJsonElement(raw).jsonObject
-                    json.int("seq")?.takeIf { it > 0 }
-                        ?: if (json.str("type") == "ws_resume_ack")
-                            json.int("latestSeq")?.takeIf { it > 0 }
-                        else null
-                }
-                .getOrNull()
+        private fun frameObject(raw: String): JsonObject? = try {
+            HappyClawJson.parseToJsonElement(raw) as? JsonObject
+        } catch (_: kotlinx.serialization.SerializationException) { null }
+
+        fun extractSequence(raw: String): Int? {
+            val json = frameObject(raw) ?: return null
+            return json.int("seq")?.takeIf { it > 0 }
+                ?: if (json.str("type") == "ws_resume_ack") json.int("latestSeq")?.takeIf { it > 0 }
+                else null
+        }
 
         fun parseFrame(raw: String): HappyClawSocketEvent? =
-            runCatching { parseObject(HappyClawJson.parseToJsonElement(raw).jsonObject) }
-                .getOrNull()
+            frameObject(raw)?.let { parseFrame(it, forceGap = false) }
+
+        private fun parseFrame(json: JsonObject, forceGap: Boolean): HappyClawSocketEvent? = try {
+            val event = parseObject(json)
+            if (forceGap && event is HappyClawSocketEvent.Resumed) event.copy(gap = true) else event
+        } catch (e: Exception) {
+            e.rethrowIfCancellation()
+            null
+        }
 
         private inline fun <reified T> decode(raw: JsonElement): T =
             HappyClawJson.decodeFromJsonElement(raw)

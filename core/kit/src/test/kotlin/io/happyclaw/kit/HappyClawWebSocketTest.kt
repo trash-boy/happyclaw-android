@@ -257,6 +257,69 @@ class HappyClawWebSocketTest {
     }
 
     @Test
+    fun resumeAcksRewindChangeStreamsAndRestartFromZero() = runBlocking {
+        MockWebServer().use { server ->
+            server.start()
+            fun attempt(vararg frames: String) = server.enqueue(upgrade { socket ->
+                frames.forEach { socket.send(it) }
+                socket.close(1000, "next")
+            })
+            attempt("""{"type":"ws_resume_ack","latestSeq":12,"streamId":"a"}""")
+            attempt("""{"type":"ws_resume_ack","latestSeq":3,"seq":99,"replayed":2,"gap":false}""")
+            attempt("""{"type":"ws_resume_ack","latestSeq":3,"streamId":"b","gap":false}""")
+            attempt("""{"type":"ws_resume_ack","latestSeq":0,"streamId":"b"}""")
+            attempt("""{"seq":2}""", """{"seq":1}""", "not-json",
+                """{"type":"ws_resume_ack","latestSeq":-1,"streamId":"bad"}""",
+                """{"type":"ws_resume_ack","latestSeq":null,"streamId":"bad"}""")
+            server.enqueue(upgrade { it.send("""{"type":"ws_resume_ack","latestSeq":4,"streamId":"","gap":true}""") })
+            HappyClawWebSocketClient(server.url("/").toString(), "t", sleep = {}).use { client ->
+                val acks = withTimeout(5000) {
+                    client.events().filterIsInstance<HappyClawSocketEvent.Resumed>().take(7).toList()
+                }
+                assertEquals(listOf(false, true, true, true, false, false, true), acks.map { it.gap })
+                assertEquals(2, acks[1].replayed)
+                val paths = List(6) { server.takeRequest(2, TimeUnit.SECONDS)?.path }
+                assertEquals(listOf("/ws", "/ws?afterSeq=12&streamId=a", "/ws?afterSeq=3&streamId=a",
+                    "/ws?afterSeq=3&streamId=b", "/ws", "/ws?afterSeq=2&streamId=b"), paths)
+            }
+        }
+    }
+
+    @Test
+    fun retryClockResetDoesNotLockOutRedialOrForce() = runBlocking {
+        MockWebServer().use { server ->
+            server.start()
+            repeat(2) { server.enqueue(MockResponse().setResponseCode(503)) }
+            repeat(3) { server.enqueue(upgrade()) }
+            val sleeps = Channel<Long>(Channel.UNLIMITED)
+            val events = Channel<HappyClawSocketEvent>(Channel.UNLIMITED)
+            var now = 10_000L
+            HappyClawWebSocketClient(server.url("/").toString(), "t",
+                sleep = { sleeps.send(it); awaitCancellation() }, clock = { now }).use { client ->
+                val job = launch { client.events().collect { events.send(it) } }
+                try {
+                    withTimeout(5000) {
+                        repeat(2) {
+                            assertTrue(events.receive() is HappyClawSocketEvent.Disconnected)
+                            assertEquals(1000L, sleeps.receive())
+                            client.redialNow()
+                            now -= 1000
+                        }
+                        assertEquals(HappyClawSocketEvent.Connected, events.receive())
+                        repeat(2) {
+                            client.forceReconnect()
+                            assertTrue(events.receive() is HappyClawSocketEvent.Disconnected)
+                            assertEquals(HappyClawSocketEvent.Connected, events.receive())
+                            now -= 1000
+                        }
+                    }
+                    assertEquals(5, server.requestCount)
+                } finally { job.cancelAndJoin() }
+            }
+        }
+    }
+
+    @Test
     fun shortLivedHandshakesKeepBackoff() = runBlocking {
         MockWebServer().use { s ->
             s.start()

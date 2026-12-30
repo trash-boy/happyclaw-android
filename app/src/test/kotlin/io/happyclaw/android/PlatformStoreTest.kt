@@ -4,6 +4,7 @@ import io.happyclaw.domain.*
 import io.happyclaw.kit.*
 import java.io.IOException
 import kotlinx.coroutines.*
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.test.*
 import org.junit.Assert.*
 import org.junit.Test
@@ -34,7 +35,8 @@ class PlatformStoreTest {
         override suspend fun workspaces() = HappyClawApiClient.WorkspacesWithSessions(listOf(WorkspaceGroup("ws", "workspace", "folder")), mapOf("ws" to listOf(SessionInfo("s", "session"))))
         override suspend fun agents() = emptyList<AgentProfile>()
         var automationList = emptyList<AutomationItem>()
-        override suspend fun automations() = automationList
+        override suspend fun automations(): List<AutomationItem> { hit("automations"); return automationList }
+        override suspend fun runAutomation(id: String) = hit("run:$id")
         override fun close() {}
         override suspend fun messages(ws: String, sid: String, before: String?, beforeSequence: Long?): HappyClawApiClient.MessagesPage { hit("messages:$ws"); return HappyClawApiClient.MessagesPage(messageLists[ws].orEmpty(), false) }
         override suspend fun trace(key: String, turn: String): TurnTraceData { hit("trace"); return TurnTraceData(turn, steps = listOf(StreamingStep("question", StepKind.tool, toolName = "AskUserQuestion", questions = listOf(StepQuestion("Choose?", options = listOf("A", "B")))))) }
@@ -283,6 +285,118 @@ class PlatformStoreTest {
         h.store.forget(item, "ws"); h.store.versions(item, "ws"); advanceUntilIdle()
         assertEquals(item, h.value.platform.memories.single()); assertNotNull(h.value.platform.errors["memoryAction"]); assertNotNull(h.value.platform.errors["versions:${item.id}"]); h.scope.cancel()
     }
+    @Test fun automationsWorkReadSupersedesPlatformReadCompletedWhileWaitingForAutomations() = runTest {
+        val api = Fake()
+        val gate = CompletableDeferred<Unit>()
+        api.gate = { if (it == "automations") gate.await() }
+        AppStore(MemoryCredentials(), MemoryAppearance(), { _, _ -> api }, MemorySnapshots(),
+            scope = CoroutineScope(SupervisorJob() + StandardTestDispatcher(testScheduler)),
+            autoRestore = false).use { app ->
+            app.signIn("https://claw.example", "alice", "pw"); advanceUntilIdle()
+            app.refresh(AppTab.automations, userInitiated = true); runCurrent()
+            assertEquals(1, api.calls["automations"])
+            assertNull(api.calls["workItems"])
+
+            app.platforms.load(PlatformDestination.workItems); runCurrent()
+            assertEquals(listOf(api.work), app.state.value.workflow.workItems)
+            assertTrue(AppTab.automations in app.state.value.refreshingTabs)
+
+            val fresh = api.work.copy(status = "ended", stage = "ended")
+            api.workList = listOf(fresh)
+            gate.complete(Unit); advanceUntilIdle()
+            assertEquals(2, api.calls["workItems"])
+            assertEquals(listOf(fresh), app.state.value.workflow.workItems)
+            assertEquals(fresh, app.state.value.platform.workDetails[fresh.id])
+            assertTrue(app.state.value.refreshingTabs.isEmpty())
+            assertTrue(app.state.value.loadingTabs.isEmpty())
+            assertTrue(app.state.value.failedTabs.isEmpty())
+        }
+    }
+
+    @Test fun automationsRefreshKeepsSocketUpdatesAndNewItemsMissingFromRest() = runTest {
+        val api = Fake()
+        val socket = MutableSharedFlow<HappyClawSocketEvent>()
+        val gate = CompletableDeferred<Unit>()
+        api.gate = { if (it == "workItems") gate.await() }
+        val unchanged = api.work.copy(id = "rest")
+        api.workList = listOf(api.work, unchanged)
+        AppStore(MemoryCredentials(), MemoryAppearance(), { _, _ -> api }, MemorySnapshots(),
+            socketFactory = { object : AppSocket {
+                override val events = socket
+                override fun close() {}
+            } }, scope = CoroutineScope(SupervisorJob() + StandardTestDispatcher(testScheduler)),
+            autoRestore = false).use { app ->
+            app.signIn("https://claw.example", "alice", "pw"); advanceUntilIdle()
+            app.refresh(AppTab.automations); runCurrent()
+            assertEquals(1, api.calls["workItems"])
+            val updated = api.work.copy(status = "ended", stage = "ended")
+            val created = api.work.copy(id = "from-socket")
+            socket.emit(HappyClawSocketEvent.WorkItemUpdated(updated))
+            socket.emit(HappyClawSocketEvent.WorkItemUpdated(created)); runCurrent()
+            gate.complete(Unit); advanceUntilIdle()
+            val expected = listOf(updated, unchanged, created)
+            assertEquals(expected, app.state.value.workflow.workItems)
+            assertEquals(expected.associateBy { it.id }, app.state.value.platform.workDetails)
+            api.workList = emptyList()
+            app.refresh(AppTab.automations); advanceUntilIdle()
+            assertTrue(app.state.value.workflow.workItems.isEmpty())
+            assertEquals(updated, app.state.value.platform.workDetails[updated.id])
+            assertNull(api.calls["approve"])
+            assertNull(api.calls["stop"])
+        }
+    }
+
+    @Test fun postRunRefreshPreservesSocketChangesAndNeverReplaysTheRun() = runTest {
+        val api = Fake()
+        val item = HappyClawFixtures.automations.first()
+        api.automationList = listOf(item)
+        val gate = CompletableDeferred<Unit>()
+        api.gate = { if (it == "workItems") gate.await() }
+        AppStore(MemoryCredentials(), MemoryAppearance(), { _, _ -> api }, MemorySnapshots(),
+            scope = CoroutineScope(SupervisorJob() + StandardTestDispatcher(testScheduler)),
+            autoRestore = false).use { app ->
+            app.signIn("https://claw.example", "alice", "pw"); advanceUntilIdle()
+            app.workflows.run(item); runCurrent()
+            assertEquals(1, api.calls["workItems"])
+            assertNull(app.workflows.run(item))
+            val updated = api.work.copy(status = "ended", stage = "ended")
+            val created = api.work.copy(id = "created")
+            app.platforms.handle(HappyClawSocketEvent.WorkItemUpdated(updated))
+            app.platforms.handle(HappyClawSocketEvent.WorkItemUpdated(created))
+            app.onBackground(); app.onForeground()
+            gate.complete(Unit); advanceUntilIdle()
+
+            assertEquals(1, api.calls["run:${item.id}"])
+            assertEquals(1, api.calls["workItems"])
+            assertEquals(listOf(updated, created), app.state.value.workflow.workItems)
+            assertEquals(mapOf(updated.id to updated, created.id to created), app.state.value.platform.workDetails)
+            assertTrue(app.state.value.workflow.busy.isEmpty())
+            assertNull(app.state.value.workflow.error)
+        }
+    }
+
+    @Test fun delayedListCannotOverwriteNewerListOrWriteAfterCancellation() = runTest {
+        val h = Harness(this)
+        try {
+            val gate = CompletableDeferred<Unit>()
+            h.api.gate = { if (it == "workItems" && h.api.calls[it] == 1) gate.await() }
+            h.store.load(PlatformDestination.workItems); runCurrent()
+            val fresh = h.api.work.copy(summary = "fresh")
+            h.api.workList = listOf(fresh)
+            h.store.refreshWorkItems()
+            h.api.workList = emptyList()
+            gate.complete(Unit); advanceUntilIdle()
+            assertEquals(listOf(fresh), h.value.workflow.workItems)
+            val retired = CompletableDeferred<Unit>()
+            h.api.gate = { withContext(NonCancellable) { retired.await() } }
+            val job = launch { h.store.refreshWorkItems() }
+            runCurrent(); job.cancel(); retired.complete(Unit); advanceUntilIdle()
+            assertTrue(job.isCancelled)
+            assertEquals(listOf(fresh), h.value.workflow.workItems)
+            assertTrue(h.value.platform.busy.isEmpty())
+        } finally { h.scope.cancel() }
+    }
+
     @Test fun workItemLoadApproveStopAndFailureRetainAuthoritativeState() = runTest {
         val h = Harness(this); h.store.load(PlatformDestination.workItems); advanceUntilIdle()
         assertTrue(h.value.workflow.workItems.single().needsApproval)

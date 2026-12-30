@@ -330,6 +330,124 @@ class AppStoreTest {
         assertEquals(before + 3, socketReconnects)
     }
 
+    @Test fun networkLossBlocksServerDictationWithoutRetiringTheSessionOrDraft() = runTest {
+        val monitor = WakeMonitor()
+        val store = store(monitor = monitor)
+        runCurrent()
+        store.signIn(saved.serverURL, "alice", "password"); advanceUntilIdle()
+        assertFalse(store.state.value.networkAvailable)
+        assertTrue(store.workflows.isOffline)
+        monitor.available.value = true; advanceUntilIdle()
+        socketEvents.emit(true); advanceUntilIdle()
+        assertFalse(store.workflows.isOffline)
+        val messages = mutableListOf<Int>()
+        var fallbacks = 0
+        val dictation = CarDictationSessionController(
+            store.workflows, object : CarAudioRecorder {
+                override fun start(maxDurationSeconds: Int, onMaxDurationReached: () -> Unit,
+                    onRecordingFailed: (Throwable) -> Unit): AudioRecordingSession = error("Preflight started recording")
+            }, backgroundScope, currentTarget = { store.state.value.composerKey() }, localeLanguage = { null },
+            onFallbackToKeyboard = { fallbacks++ }, onNotifyMessage = { messages += it }, onNotifyDetail = {},
+        )
+        assertTrue(dictation.preflightBuiltInRecording())
+        store.workflows.draft("keep this")
+        val online = store.state.value
+        val reconnects = socketReconnects
+        monitor.available.value = false; runCurrent()
+        assertTrue(store.workflows.isOffline)
+        assertFalse(dictation.preflightBuiltInRecording())
+        assertEquals(listOf(R.string.car_voice_offline), messages)
+        assertEquals(1, fallbacks)
+        assertFalse(store.state.value.offline)
+        assertEquals(online.data, store.state.value.data)
+        assertEquals("keep this", store.state.value.activeChat().draft)
+        assertEquals(reconnects, socketReconnects)
+        monitor.available.value = true; advanceUntilIdle()
+        assertEquals(reconnects + 1, socketReconnects)
+        assertEquals(online.identity, store.state.value.identity)
+        assertFalse(store.workflows.isOffline)
+        assertTrue(dictation.preflightBuiltInRecording())
+        assertEquals(1, fallbacks)
+        assertEquals("keep this", store.state.value.activeChat().draft)
+        monitor.available.value = false; runCurrent()
+        store.enterDemoMode(); advanceUntilIdle()
+        assertFalse(store.workflows.isOffline)
+        assertFalse(store.state.value.showConnectionRecovery)
+    }
+
+    @Test fun networkHandoffQueuesOneLatestPageEvenWithoutASocketCallback() = runTest {
+        val monitor = WakeMonitor()
+        val gate = CompletableDeferred<Unit>()
+        var reads = 0
+        val api = object : AppService by service {
+            override suspend fun hydrate(ws: String, sid: String): SessionHydrationPayload {
+                if (++reads == 1) { gate.await(); throw IOException("old network") }
+                return SessionHydrationPayload(emptyList(), false, null, listOf(QueuedFollowUp("fresh")), null)
+            }
+        }
+        val store = store(factory = { _, _ -> api }, monitor = monitor)
+        store.signIn(saved.serverURL, "alice", "password"); runCurrent()
+        assertTrue(store.state.value.activeChat().loading)
+        monitor.available.value = true; runCurrent()
+        monitor.changes.emit(Unit); runCurrent()
+        assertEquals(1, reads)
+        gate.complete(Unit); advanceUntilIdle()
+        assertEquals(2, reads)
+        val chat = store.state.value.activeChat()
+        assertEquals("fresh", chat.followUps.single().id)
+        assertFalse(chat.loading)
+        assertNull(chat.error)
+    }
+
+    @Test fun successfulTabsCannotMaskOtherFailuresAndRecoveryRetriesOnlyFailedReads() = runTest {
+        val monitor = WakeMonitor()
+        val store = store(monitor = monitor)
+        store.signIn(saved.serverURL, "alice", "password"); advanceUntilIdle()
+        socketEvents.emit(true); advanceUntilIdle()
+        service.workspaceError = IOException("workspace")
+        store.refresh(AppTab.chat); advanceUntilIdle()
+        store.selectTab(AppTab.agents); advanceUntilIdle()
+        store.selectTab(AppTab.automations); advanceUntilIdle()
+        assertEquals(setOf(AppTab.workspaces), store.state.value.failedTabs)
+        assertTrue(store.state.value.showConnectionRecovery)
+        service.agentsError = IOException("agents")
+        store.selectTab(AppTab.agents); advanceUntilIdle()
+        assertEquals(setOf(AppTab.workspaces, AppTab.agents), store.state.value.failedTabs)
+        service.agentsError = null
+        store.selectTab(AppTab.automations); advanceUntilIdle()
+        val successfulReads = service.automationCalls
+        monitor.available.value = true; advanceUntilIdle()
+        assertEquals(3, service.agentCalls)
+        assertEquals(successfulReads, service.automationCalls)
+        assertEquals(setOf(AppTab.workspaces), store.state.value.failedTabs)
+        assertTrue(store.state.value.showConnectionRecovery)
+        service.workspaceError = null
+        monitor.changes.emit(Unit); advanceUntilIdle()
+        assertEquals(3, service.agentCalls)
+        assertEquals(successfulReads, service.automationCalls)
+        assertTrue(store.state.value.failedTabs.isEmpty())
+        assertFalse(store.state.value.showConnectionRecovery)
+    }
+
+    @Test fun cancelledTabRetryRemainsRecoverableFromAnotherTab() = runTest {
+        val store = store()
+        store.signIn(saved.serverURL, "alice", "password"); advanceUntilIdle()
+        socketEvents.emit(true); advanceUntilIdle()
+        service.automationError = IOException("offline")
+        store.selectTab(AppTab.automations); advanceUntilIdle()
+        service.automationError = null
+        service.beforeAutomations = { awaitCancellation() }
+        val retry = store.refresh(userInitiated = true)!!
+        runCurrent(); retry.cancelAndJoin()
+        service.beforeAutomations = {}
+        store.selectTab(AppTab.platform); advanceUntilIdle()
+        assertEquals(setOf(AppTab.automations), store.state.value.failedTabs)
+        assertTrue(store.state.value.refreshingTabs.isEmpty())
+        store.reconnect(); advanceUntilIdle()
+        assertEquals(3, service.automationCalls)
+        assertFalse(store.state.value.showConnectionRecovery)
+    }
+
     @Test fun networkReturnRetriesFailedTabAndHandoffClearsRecoveryOnlyOnSuccess() = runTest {
         val monitor = WakeMonitor()
         val store = store(monitor = monitor)

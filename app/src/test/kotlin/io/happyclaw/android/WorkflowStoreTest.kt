@@ -182,6 +182,76 @@ class WorkflowStoreTest {
         assertEquals(before + 2, api.messageCalls)
     }
 
+    @Test fun connectedDuringFailedHydrationRetriesOnceAndDoesNotLoopOnFailure() = runTest {
+        val s = live()
+        for (recover in listOf(true, false)) {
+            val gate = CompletableDeferred<Unit>()
+            var reads = 0
+            api.beforeHydrate = {
+                if (++reads == 1) { gate.await(); throw IOException("old route") }
+                if (!recover) throw IOException("new route")
+            }
+            api.hydration = SessionHydrationPayload(listOf(msg("latest", 1)), false, null, emptyList(), null)
+            s.workflows.loadSession()
+            repeat(4) { s.event(HappyClawSocketEvent.Connected) }
+            assertEquals(1, reads)
+            gate.complete(Unit); advanceUntilIdle()
+            assertEquals(2, reads)
+            assertEquals("latest", s.chat().messages.single().id)
+            assertEquals(if (recover) null else "new route", s.chat().error)
+            assertFalse(s.chat().loading)
+        }
+    }
+
+    @Test fun recoveryAfterFailedBootstrapLoadsLegacyMetadataExactlyOnce() = runTest {
+        val gate = CompletableDeferred<Unit>()
+        api.beforeMessages = {
+            if (api.messageCalls == 1) { gate.await(); throw IOException("old route") }
+        }
+        var fileReads = 0
+        api.beforeFiles = { fileReads++ }
+        api.page = HappyClawApiClient.MessagesPage(listOf(msg("fresh", 1)), false)
+        val s = live()
+        assertTrue(s.chat().loading)
+        assertEquals(0, fileReads)
+        network.value = true
+        runCurrent()
+        s.event(HappyClawSocketEvent.Connected)
+        s.event(HappyClawSocketEvent.Resumed(0, true))
+        gate.complete(Unit); advanceUntilIdle()
+
+        assertEquals(2, api.messageCalls)
+        assertEquals("fresh", s.chat().messages.single().id)
+        assertEquals(api.queue, s.chat().followUps)
+        assertEquals(ContextUsage(1, 100, 1.0), s.chat().context)
+        assertEquals(1, fileReads)
+        assertEquals(api.fileList, s.state.value.workflow.autocompleteFiles[key])
+        assertFalse(s.chat().loading)
+        assertNull(s.chat().error)
+    }
+
+    @Test fun disconnectInvalidatesInFlightSuccessAndCancellationDiscardsQueuedRetry() = runTest {
+        val s = live()
+        for (cancel in listOf(true, false)) {
+            val gate = CompletableDeferred<Unit>()
+            var reads = 0
+            api.beforeHydrate = {
+                if (++reads == 1) withContext(NonCancellable) { gate.await() }
+                api.hydration = SessionHydrationPayload(listOf(msg("page-$reads", 1)), false, null, emptyList(), null)
+            }
+            val job = s.workflows.loadSession()!!
+            s.event(HappyClawSocketEvent.Disconnected("tunnel"))
+            s.event(HappyClawSocketEvent.Connected)
+            if (cancel) job.cancel()
+            gate.complete(Unit); advanceUntilIdle()
+            assertFalse(s.chat().loading)
+            assertNull(s.chat().error)
+            assertEquals(cancel, job.isCancelled)
+            assertEquals(if (cancel) 1 else 2, reads)
+            assertEquals(if (cancel) emptyList() else listOf("page-2"), s.chat().messages.map { it.id })
+        }
+    }
+
     @Test fun duplicateLoadsAndIdleSnapshotsDoNotEnqueueHistory() = runTest {
         val s = live()
         val before = api.messageCalls
@@ -1351,6 +1421,23 @@ class WorkflowStoreTest {
         s.workflows.run(item); advanceUntilIdle(); assertEquals(item.id, api.ran)
         s.workflows.delete(item); advanceUntilIdle(); assertFalse(s.state.value.data.automations.any { it.id == item.id })
     }
+    @Test fun failedOrCancelledPostRunReadKeepsWorkItemsAndReleasesBusyState() = runTest {
+        val s = live()
+        s.selectTab(AppTab.automations); advanceUntilIdle()
+        val item = s.state.value.data.automations.single()
+        val existing = s.state.value.workflow.workItems.single()
+        for (failure in listOf(IOException("offline"), CancellationException("cancelled"))) {
+            api.workItemsError = failure
+            val job = s.workflows.run(item)!!
+            advanceUntilIdle()
+            assertEquals(failure is CancellationException, job.isCancelled)
+            assertEquals(if (job.isCancelled) null else "offline", s.state.value.workflow.error)
+            assertTrue(s.state.value.workflow.busy.isEmpty())
+            assertEquals(listOf(existing), s.state.value.workflow.workItems)
+            assertEquals(existing, s.state.value.platform.workDetails[existing.id])
+        }
+    }
+
     @Test fun mutationFailureIsVisibleAndDoesNotChangeAutomation() = runTest {
         val s = live(); s.selectTab(AppTab.automations); advanceUntilIdle(); api.mutationError = IOException("offline")
         s.workflows.toggle(s.state.value.data.automations.single()); advanceUntilIdle()
@@ -1784,8 +1871,10 @@ class WorkflowStoreTest {
     private inner class WorkflowFake : AppService {
         var hydration: SessionHydrationPayload? = null
         val hydrationRequests = mutableListOf<String>()
+        var beforeHydrate: suspend () -> Unit = {}
         override suspend fun hydrate(ws: String, sid: String): SessionHydrationPayload? {
             hydrationRequests += sid
+            beforeHydrate()
             return hydration
         }
         var beforeFiles: suspend () -> Unit = {}
