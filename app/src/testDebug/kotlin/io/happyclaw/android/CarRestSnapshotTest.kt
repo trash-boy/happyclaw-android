@@ -51,12 +51,12 @@ class CarRestSnapshotTest(viewport: Viewport) {
     @Test fun wake() {
         capture(finished = true)
         val context = paparazzi.context
-        assertEquals(listOf("小憩结束，期间无紧急事项"), context.restWakeLines(emptyList()))
+        assertEquals(listOf("小憩结束，期间无紧急事项"), context.restWakeLines(RestSummary(0, 1, emptyList())))
         val cards = (1..6).map { CarBriefingItem("任务", "摘要 $it") }
         assertEquals(listOf("小憩结束，慢慢醒来吧。休息期间有 1 条新动态。", "摘要 1"),
-            context.restWakeLines(cards.take(1)))
+            context.restWakeLines(RestSummary(0, 1, cards.take(1))))
         assertEquals(listOf("小憩结束，慢慢醒来吧。休息期间有 6 条新动态。", "摘要 1", "摘要 2", "摘要 3", "摘要 4",
-            "还有 2 条，请在平台中心查看。"), context.restWakeLines(cards))
+            "还有 2 条，请在平台中心查看。"), context.restWakeLines(RestSummary(0, 1, cards)))
     }
 
     private fun capture(finished: Boolean) {
@@ -68,6 +68,10 @@ class CarRestSnapshotTest(viewport: Viewport) {
             else -> start.tick(90_001)
         }
         val actions = mutableListOf<String>()
+        val summary = if (finished) RestSummary(0, timer.deadline, listOf(
+            "待您确认，选择发布方案。", "最新简报，构建已通过。", "最新简报，周报已生成。",
+            "定时任务失败，签到超时。", "第五条不应显示。",
+        ).map { CarBriefingItem("任务", it) }) else null
         val view = ComposeView(paparazzi.context).apply {
             setContent {
                 val density = androidx.compose.ui.unit.Density(LocalDensity.current.density, if (dark) 2f else 1f)
@@ -76,7 +80,8 @@ class CarRestSnapshotTest(viewport: Viewport) {
                         CarRestContent("12:38", timer, !finished, finished && !dark,
                             if (finished && dark) R.string.reply_speech_unavailable else null,
                             { actions += it.toString() }, { actions += "extend" }, { actions += "pause" },
-                            { actions += "brightness" }, { actions += "mute" }, { actions += "exit" })
+                            { actions += "brightness" }, { actions += "mute" }, { actions += "exit" },
+                            summary = summary, replay = { actions += "replay" })
                     }
                 }
             }
@@ -92,6 +97,24 @@ class CarRestSnapshotTest(viewport: Viewport) {
                 val controls = mutableListOf("charge", "nap", "lunch", "exit")
                 if (!finished) controls += listOf("extend", "pause", "brightness")
                 if (finished && !dark) controls += "mute"
+                if (summary != null) {
+                    val replay = tags.getValue("rest.replay")
+                    assertEquals(!dark, replay.config.contains(SemanticsProperties.Disabled))
+                    assertTrue(replay.boundsInRoot.height >= 60)
+                    assertFalse(replay.boundsInRoot.overlaps(tags.getValue("rest.summary").boundsInRoot))
+                    assertEquals(4, tags.keys.count { it.startsWith("rest.summary.") })
+                    summary.highlights.forEachIndexed { index, item ->
+                        assertEquals(item.speech, tags.getValue("rest.summary.$index").config[SemanticsProperties.Text].single().text)
+                    }
+                    val more = nodes.single { it.config.getOrNull(SemanticsProperties.Text)?.firstOrNull()?.text ==
+                        "还有 1 条，请在平台中心查看。" }
+                    if (!dark) assertEquals(more.size.height.toFloat(), more.boundsInRoot.height, 1f)
+                    else assertTrue(nodes.any {
+                        (it.config.getOrNull(SemanticsProperties.VerticalScrollAxisRange)?.maxValue?.invoke() ?: 0f) > 0f
+                    })
+                } else {
+                    assertFalse(tags.containsKey("rest.summary") || tags.containsKey("rest.replay"))
+                }
                 val clock = tags.getValue("rest.clock")
                 assertEquals(width / 2f, clock.boundsInRoot.center.x, 1f)
                 assertTrue(clock.size.height > 90)
@@ -120,6 +143,10 @@ class CarRestSnapshotTest(viewport: Viewport) {
                         else -> listOf("10", "20", "30", "exit", "extend", "pause", "brightness")
                     }
                     assertEquals(expected, actions)
+                    if (finished && dark) {
+                        assertTrue(tags.getValue("rest.replay").config[SemanticsActions.OnClick].action!!.invoke())
+                        assertEquals(expected + "replay", actions)
+                    }
                 }
                 checked = true
             }

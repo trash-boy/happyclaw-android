@@ -60,6 +60,33 @@ class CarRestLayoutUiTest {
         assertTrue("Missing frame with system bars", checked)
     }
 
+    @Test fun emptySummaryCanReplay() = checkSummary(RestSummary(0, 1, emptyList()), false, "小憩结束，期间无紧急事项")
+
+    @Test fun loadingSummaryCannotReplay() = checkSummary(null, true, "正在整理小憩期间的动态…")
+
+    @Test fun failedSummaryDoesNotClaimAnEmptyInbox() = checkSummary(null, false, "暂时无法整理摘要，请在平台中心查看。")
+
+    private fun checkSummary(summary: RestSummary?, loading: Boolean, expected: String) {
+        var checked = false
+        paparazzi.snapshot {
+            SnapshotWindowInsets(onInsets = { _, _ -> }, onLayout = { root ->
+                fun descendants(node: SemanticsNode): List<SemanticsNode> = listOf(node) + node.children.flatMap(::descendants)
+                val nodes = descendants(root)
+                val replay = nodes.single { it.config.getOrNull(SemanticsProperties.TestTag) == "rest.replay" }
+                assertEquals(summary == null, replay.config.contains(SemanticsProperties.Disabled))
+                assertTrue(nodes.any { it.config.getOrNull(SemanticsProperties.Text)?.firstOrNull()?.text == expected })
+                assertTrue(replay.boundsInRoot.height >= 60)
+                checked = true
+            }) {
+                HappyClawTheme(AppearancePreferences(), carMode = true) {
+                    CarRestContent("12:38", RestTimer.start(1, 0, 0).tick(60_000), false, false, null,
+                        {}, {}, {}, {}, {}, {}, summary, loading)
+                }
+            }
+        }
+        assertTrue(checked)
+    }
+
     @Test fun oneSecondTicksKeepStatusSemanticsAndBoundsQuietUntilIntervalOrAction() {
         val initial = RestTimer.start(20, wall = 0, elapsed = 0)
         var timer by mutableStateOf(initial)

@@ -24,6 +24,8 @@ data class BriefingInboxItem(
 object CarCommuteBriefingBuilder {
     private data class Report(val task: String, val title: String, val text: String, val time: Instant)
 
+    private val WorkItem.needsResponse get() = needsApproval || stage == "answer"
+
     private val ChatMessage.resolvedRunId: String?
         get() = automationRunId?.takeIf { it.isNotBlank() } ?: automation?.runId
 
@@ -93,7 +95,7 @@ object CarCommuteBriefingBuilder {
         for (work in workItems.sortedByDescending { time(it.updatedAt) }.distinctBy { it.id }) {
             if (work.id in coveredWork || work.isEnded || work.stage == "ended") continue
             val intro = when {
-                work.needsApproval || work.stage == "answer" -> "待您确认"
+                work.needsResponse -> "待您确认"
                 (work.stage ?: work.status) in setOf("running", "open", "in_progress", "working") -> "进行中的工作"
                 else -> continue
             }
@@ -115,7 +117,7 @@ object CarCommuteBriefingBuilder {
         fun arrived(timestamp: String?) = time(timestamp).let { it > start && it <= end }
         // Resolve the newest state before filtering so a settled approval cannot resurface.
         val pending = workItems.sortedByDescending { time(it.updatedAt) }.distinctBy { it.id }
-            .filter { it.needsApproval && it.stage != "answer" && arrived(it.updatedAt) }
+            .filter { it.needsResponse && arrived(it.updatedAt) }
         val tasks = automations + (runs.keys - automations.map { it.id }.toSet()).map { AutomationItem(it, "定时任务") }
         val outside = mutableSetOf<String>()
         val recent = runs.mapValues { (_, records) ->

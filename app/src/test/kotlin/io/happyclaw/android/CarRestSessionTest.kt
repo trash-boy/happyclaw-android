@@ -3,6 +3,7 @@ package io.happyclaw.android
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.LifecycleRegistry
+import io.happyclaw.domain.CarBriefingItem
 import kotlinx.coroutines.*
 import kotlinx.coroutines.test.*
 import org.junit.Assert.*
@@ -41,7 +42,8 @@ class CarRestSessionTest {
         var acquires = 0
         val releaseLog = mutableListOf<ReleaseSnapshot>()
         val releases get() = releaseLog.size
-        override fun systemBrightness() = 0.6f
+        var system: Float? = 0.6f
+        override fun systemBrightness() = system
         override fun enterFullscreen() {
             fullscreen = true
             acquires++
@@ -58,8 +60,135 @@ class CarRestSessionTest {
     }
 
     private fun TestScope.create(window: Window, wake: suspend (Long, Long) -> Int?) = CarRestSession(
-        this, RestWindowLease(window), { testScheduler.currentTime }, { testScheduler.currentTime + 42 }, wake,
-    )
+        this, RestWindowLease(window), { testScheduler.currentTime }, { testScheduler.currentTime + 42 },
+    ) { wake(it.enteredAt, it.endedAt) }
+
+    @Test fun extendedScalesAndNormalizedSettingsNeverGuessFromRawValues() {
+        assertEquals(0.42f, normalizedRestBrightness(0.42f, 50, 4095))
+        assertEquals(0f, normalizedRestBrightness(0f, -1, null))
+        for (max in listOf(255, 1023, 4095)) {
+            assertEquals(1f, normalizedRestBrightness(Float.NaN, max, max))
+            assertEquals(50f / max, normalizedRestBrightness(-1f, 50, max))
+            assertNull(normalizedRestBrightness(1.1f, max + 1, max))
+            assertNull(normalizedRestBrightness(Float.NaN, -1, max))
+        }
+        assertNull(normalizedRestBrightness(Float.NaN, 50, null))
+        assertNull(normalizedRestBrightness(Float.NaN, 512, 0))
+    }
+
+    @Test fun extendedPanelFadesBothWaysAndCachesTargetIfWakeReadFails() = runTest {
+        val window = Window().apply { system = normalizedRestBrightness(Float.NaN, 50, 4095) }
+        val lease = RestWindowLease(window)
+        lease.acquire()
+        lease.fade(true)
+        assertEquals(-1f, window.brightness)
+        assertEquals(0L, testScheduler.currentTime)
+        window.system = normalizedRestBrightness(Float.NaN, 780, 1023)
+        lease.fade(true)
+        assertEquals(0.025f, window.brightness)
+        assertEquals(560L, testScheduler.currentTime)
+        window.system = null
+        val wake = launch { lease.fade(false) }
+        var previous = window.brightness
+        repeat(15) {
+            advanceTimeBy(35)
+            runCurrent()
+            assertTrue(window.brightness > previous && window.brightness < 780f / 1023)
+            previous = window.brightness
+        }
+        wake.join()
+        assertEquals(-1f, window.brightness)
+        assertEquals(1120L, testScheduler.currentTime)
+        lease.fade(true)
+        assertEquals(-1f, window.brightness)
+        assertTrue(lease.contentAlpha.value < 1f)
+        lease.release()
+    }
+
+    @Test fun unknownScaleFadesOnlyContentAndRestoresOnLossMidFade() = runTest {
+        val window = Window().apply { system = null }
+        val lease = RestWindowLease(window)
+        lease.acquire()
+        lease.fade(true)
+        assertEquals(-1f, window.brightness)
+        val dim = lease.contentAlpha.value
+        assertTrue(dim in 0.1f..0.9f)
+        val wake = launch { lease.fade(false) }
+        advanceTimeBy(280)
+        assertTrue(lease.contentAlpha.value > dim && lease.contentAlpha.value < 1f)
+        assertEquals(-1f, window.brightness)
+        lease.release()
+        wake.join()
+        assertEquals(1f, lease.contentAlpha.value)
+        lease.acquire()
+        lease.fade(true)
+        lease.fade(false)
+        assertEquals(1f, lease.contentAlpha.value)
+        assertEquals(-1f, window.brightness)
+        lease.release()
+    }
+
+    @Test fun focusAndMultiWindowIndependentlyGateLeaseWithoutStoppingTimer() = runTest {
+        val owner = Owner()
+        val window = Window()
+        val rest = create(window) { _, _ -> null }
+        rest.updateWindow(focused = true, multiWindow = true)
+        rest.onStart(owner)
+        advanceTimeBy(1001)
+        assertEquals(0, window.acquires)
+        assertEquals(1_199_000L, rest.timer.remaining)
+        rest.updateWindow(false, false)
+        rest.reacquireWindow()
+        assertFalse(window.fullscreen)
+        rest.updateWindow(true, false)
+        advanceTimeBy(200)
+        assertTrue(window.brightness in 0.03f..0.59f)
+        rest.updateWindow(false, false)
+        assertEquals(-1f, window.brightness)
+        assertFalse(window.fullscreen || window.keepAwake)
+        rest.updateWindow(true, true)
+        rest.releaseWindow()
+        rest.reacquireWindow()
+        advanceTimeBy(1000)
+        assertEquals(1, window.acquires)
+        assertEquals(-1f, window.brightness)
+        window.brightness = 0.52f
+        rest.updateWindow(true, false)
+        rest.updateWindow(true, false)
+        advanceTimeBy(600)
+        assertEquals(0.025f, window.brightness)
+        rest.updateWindow(true, true)
+        assertEquals(0.52f, window.brightness)
+        assertFalse(window.fullscreen || window.keepAwake)
+        rest.onStop(owner)
+        rest.updateWindow(true, false)
+        assertEquals(2, window.acquires)
+        rest.cancel()
+    }
+
+    @Test fun minuteShiftIsBoundedDeterministicAndIndependentOfPauseAndExtensions() = runTest {
+        assertEquals(RestShift.Center, RestShift.at(-1))
+        assertEquals(RestShift.Center, RestShift.at(59_999))
+        assertEquals(RestShift(6, 4), RestShift.at(60_000))
+        for (minute in 1L..120L) {
+            val shift = RestShift.at(minute * 60_000)
+            assertTrue(shift.x in -6..6 && shift.y in -6..6)
+            assertEquals(shift, RestShift.at(minute * 60_000 + 59_999))
+            assertNotEquals(shift, RestShift.at(minute * 60_000 - 1))
+        }
+        val rest = create(Window()) { _, _ -> null }
+        rest.onStart(Owner())
+        rest.toggle()
+        rest.extend()
+        advanceTimeBy(60_001)
+        assertEquals(RestShift.at(60_000), rest.state.value.shift)
+        rest.preset(1)
+        assertEquals(RestShift.Center, rest.state.value.shift)
+        advanceTimeBy(60_001)
+        assertEquals(RestPhase.Finished, rest.timer.phase)
+        assertEquals(RestShift.Center, rest.state.value.shift)
+        rest.cancel()
+    }
 
     @Test fun stopDestroyAndResizeRestoreOriginalFlagsEvenDuringFades() = runTest {
         val window = Window()
@@ -336,6 +465,90 @@ class CarRestSessionTest {
         advanceTimeBy(2000)
         rest.cancel()
         assertFalse(rest.waking)
+    }
+
+    @Test fun muteDoesNotLoseSummaryAndReplayUsesSameHighlightsEvenAfterSpeechFailure() = runTest {
+        val window = Window()
+        var loads = 0
+        val plays = mutableListOf<RestSummary>()
+        val now = { testScheduler.currentTime }
+        val rest = CarRestSession(this, RestWindowLease(window), now, now, summarize = { _, _ ->
+            loads++
+            delay(800)
+            (1..6).map { CarBriefingItem("工作", "动态 $it") }
+        }) { summary ->
+            plays += summary
+            when (plays.size) {
+                1 -> error("TTS unavailable")
+                2 -> try { awaitCancellation() } finally { withContext(NonCancellable) { delay(100) } }
+                else -> { delay(500); null }
+            }
+        }
+        rest.onStart(Owner())
+        rest.preset(1)
+        advanceTimeBy(60_100)
+        assertTrue(rest.state.value.loadingSummary)
+        rest.mute()
+        rest.replay()
+        advanceTimeBy(800)
+        assertTrue(plays.isEmpty())
+        assertFalse(rest.state.value.loadingSummary)
+        val card = requireNotNull(rest.state.value.summary)
+        assertEquals(listOf("动态 1", "动态 2", "动态 3", "动态 4"), card.highlights.map { it.speech })
+        assertEquals(2, card.more)
+        rest.replay()
+        runCurrent()
+        assertEquals(R.string.reply_speech_unavailable, rest.state.value.error)
+        assertFalse(rest.waking || window.keepAwake)
+        rest.replay()
+        rest.replay()
+        runCurrent()
+        assertNull(rest.state.value.error)
+        assertEquals(2, plays.size)
+        rest.mute()
+        rest.replay()
+        advanceTimeBy(200)
+        assertTrue(rest.waking && window.keepAwake)
+        advanceTimeBy(500)
+        assertFalse(rest.waking || window.keepAwake)
+        assertEquals(listOf(card, card, card), plays)
+        assertEquals(1, loads)
+        rest.preset(1)
+        rest.replay()
+        assertNull(rest.state.value.summary)
+        assertEquals(3, plays.size)
+        rest.cancel()
+    }
+
+    @Test fun staleFailedAndCancelledSummaryCannotPublishOrLeavePlaybackActive() = runTest {
+        val window = Window()
+        val now = { testScheduler.currentTime }
+        var loads = 0
+        var plays = 0
+        val rest = CarRestSession(this, RestWindowLease(window), now, now, summarize = { _, _ ->
+            when (++loads) {
+                1 -> withContext(NonCancellable) { delay(1000); listOf(CarBriefingItem("旧", "旧摘要")) }
+                2 -> error("failed")
+                else -> throw CancellationException()
+            }
+        }) { plays++; null }
+        rest.onStart(Owner())
+        rest.preset(1)
+        advanceTimeBy(60_100)
+        rest.preset(1)
+        advanceTimeBy(1100)
+        assertNull(rest.state.value.summary)
+        assertFalse(rest.state.value.loadingSummary || rest.waking)
+        repeat(2) {
+            rest.preset(1)
+            advanceTimeBy(61_000)
+            rest.replay()
+            assertNull(rest.state.value.summary)
+            assertFalse(rest.state.value.loadingSummary || rest.waking || window.keepAwake)
+        }
+        assertEquals(3, loads)
+        assertEquals(0, plays)
+        rest.cancel()
     }
 
     @Test fun statusSemanticsThrottlesSteadyTicksButPublishesActionsAndPhasesImmediately() {
