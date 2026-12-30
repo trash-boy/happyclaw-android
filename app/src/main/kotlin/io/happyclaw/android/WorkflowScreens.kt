@@ -293,10 +293,7 @@ internal fun ColumnScope.ChatConversation(
     }
     if (inspector) InsetBottomSheet(onDismissRequest = { inspector = false }) {
         Column(Modifier.padding(20.dp).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Text(stringResource(R.string.inspector), Modifier.weight(1f), style = MaterialTheme.typography.titleLarge)
-                ActionIcon(Icons.Rounded.Close, stringResource(R.string.dismiss)) { inspector = false }
-            }
+            InspectorHeader { inspector = false }
             if (chat.context != null && ServerCapability.contextUsage !in state.workflow.unsupported) PaperCard(Modifier.fillMaxWidth()) {
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                     ContextRing(chat.context) {}
@@ -589,6 +586,15 @@ internal fun StepsDisclosure(steps: List<StreamingStep>, initiallyExpanded: Bool
             val questions = steps.flatMap { it.questions.orEmpty() }
             if (questions.isNotEmpty()) PaperCard { ApprovalQuestions(questions, answer) }
         }
+    }
+}
+
+@Composable
+internal fun InspectorHeader(onClose: () -> Unit) {
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Text(stringResource(R.string.inspector), Modifier.weight(1f), style = MaterialTheme.typography.titleLarge)
+        ActionIcon(Icons.Rounded.Close, stringResource(R.string.dismiss),
+            modifier = Modifier.testTag("inspector.close"), onClick = onClose)
     }
 }
 

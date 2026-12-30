@@ -159,7 +159,7 @@ class MainActivity : ComponentActivity() {
                     LocalUriHandler provides safeUriHandler,
                 ) {
                     KeyboardAsLeft()
-                    Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
+                    Surface(Modifier.exportTestTags().fillMaxSize(), color = MaterialTheme.colorScheme.background) {
                         // Destinations own system/IME insets; do not consume IME at the app root.
                         Column(Modifier.fillMaxSize().then(if (restOverlay) Modifier.clearAndSetSemantics {} else Modifier)
                             .then(if (state.banner != null)

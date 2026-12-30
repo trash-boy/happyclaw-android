@@ -75,6 +75,7 @@ internal fun MainShell(model: AppViewModel, state: AppState, appearance: Appeara
                 }) {
                     AppTab.entries.forEach { item ->
                         NavigationRailItem(selected = item == tab, onClick = { navigate(item) },
+                            modifier = Modifier.testTag("nav.tab.${item.name}"),
                             icon = { Icon(item.icon(), contentDescription = null) }, label = { Text(stringResource(item.label())) })
                     }
                 }
@@ -88,6 +89,7 @@ internal fun MainShell(model: AppViewModel, state: AppState, appearance: Appeara
                 if (!wide && !imeOpen) NavigationBar(windowInsets = safeInsets.only(WindowInsetsSides.Horizontal + WindowInsetsSides.Bottom)) {
                     AppTab.entries.forEach { item ->
                         NavigationBarItem(selected = item == tab, onClick = { navigate(item) },
+                            modifier = Modifier.testTag("nav.tab.${item.name}"),
                             icon = { Icon(item.icon(), contentDescription = null) }, label = { Text(stringResource(item.label())) })
                     }
                 }
@@ -114,7 +116,7 @@ internal fun MainShell(model: AppViewModel, state: AppState, appearance: Appeara
                                     TabContent(item, state, model, imeOpen, { route ->
                                         when (route) {
                                             REST_ROUTE -> if (BuildConfig.JITUO) openRest()
-                                            "appearance", "settings" -> nav.navigate(route)
+                                            "appearance", "settings" -> nav.navigate("${item.name}/$route")
                                             else -> nav.navigate("platform/detail/$route")
                                         }
                                     }) { ws, sid ->
@@ -132,8 +134,11 @@ internal fun MainShell(model: AppViewModel, state: AppState, appearance: Appeara
                                         model.selectSession(ws, sid); navigate(AppTab.chat)
                                     }
                                 }
-                                composable("appearance") { AppearanceScreen(appearance, model::updateAppearance, { nav.popBackStack() }) }
-                                composable("settings") {
+                            }
+                            // Preserve the invoking tab's selection and saved back stack for shortcuts.
+                            if (item == AppTab.chat || item == AppTab.platform) {
+                                composable("${item.name}/appearance") { AppearanceScreen(appearance, model::updateAppearance, { nav.popBackStack() }) }
+                                composable("${item.name}/settings") {
                                     LaunchedEffect(Unit) { model.platforms.version() }
                                     AccountScreen(state, model::signOut, scan, { nav.popBackStack() }, canScanQr, model::incomingURL, checkUpdates)
                                 }
@@ -170,7 +175,7 @@ private fun TabContent(tab: AppTab, state: AppState, model: AppViewModel, imeOpe
         }
     }
     val carMode = LocalCarMode.current
-    Column(Modifier.fillMaxSize()) {
+    Column(Modifier.fillMaxSize().testTag("nav.page.${tab.name}")) {
         if (carMode && tab == AppTab.chat && !imeOpen) {
             Row(
                 Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp),
@@ -183,10 +188,10 @@ private fun TabContent(tab: AppTab, state: AppState, model: AppViewModel, imeOpe
                     enabled = !state.isDemo && AppTab.workspaces !in state.refreshingTabs,
                     modifier = Modifier.heightIn(min = 48.dp),
                 ) { Text(stringResource(R.string.platform_refresh)) }
-                TextButton(onClick = { open("appearance") }, modifier = Modifier.heightIn(min = 48.dp)) {
+                TextButton(onClick = { open("appearance") }, modifier = Modifier.testTag("chat.appearance").heightIn(min = 48.dp)) {
                     Text(stringResource(R.string.car_appearance))
                 }
-                TextButton(onClick = { open("settings") }, modifier = Modifier.heightIn(min = 48.dp)) {
+                TextButton(onClick = { open("settings") }, modifier = Modifier.testTag("chat.settings").heightIn(min = 48.dp)) {
                     Text(stringResource(R.string.car_settings))
                 }
             }

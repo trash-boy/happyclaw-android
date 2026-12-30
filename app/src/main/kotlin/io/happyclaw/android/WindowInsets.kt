@@ -18,6 +18,7 @@ import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.testTagsAsResourceId
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
@@ -25,6 +26,10 @@ import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.window.DialogWindowProvider
 import androidx.core.view.WindowCompat
 import io.happyclaw.design.LocalHappyClawTokens
+
+// Android accessibility traverses each Compose window independently.
+@OptIn(androidx.compose.ui.ExperimentalComposeUiApi::class)
+internal fun Modifier.exportTestTags(): Modifier = semantics { testTagsAsResourceId = true }
 
 /** Keep IME separate: it changes the viewport, but must not reserve space in the rail/bottom bar. */
 internal val appSystemInsets: WindowInsets
@@ -35,7 +40,7 @@ internal val appSystemInsets: WindowInsets
 internal fun InsetDialog(onDismissRequest: () -> Unit, content: @Composable () -> Unit) {
     Dialog(onDismissRequest = onDismissRequest, properties = DialogProperties(decorFitsSystemWindows = false)) {
         DialogSystemBars()
-        Box(Modifier.windowInsetsPadding(appSystemInsets).imePadding()) { content() }
+        Box(Modifier.exportTestTags().windowInsetsPadding(appSystemInsets).imePadding()) { content() }
     }
 }
 
@@ -65,6 +70,7 @@ internal fun InsetBottomSheet(onDismissRequest: () -> Unit, content: @Composable
     } else {
         // Material 3 applies IME padding to the whole sheet window.
         ModalBottomSheet(
+            modifier = Modifier.exportTestTags(),
             onDismissRequest = onDismissRequest,
             sheetState = rememberInsetBottomSheetState(),
             contentWindowInsets = { appSystemInsets },
@@ -78,7 +84,7 @@ internal fun InsetBottomSheet(onDismissRequest: () -> Unit, content: @Composable
 @Composable
 internal fun WideSheetDialogContent(onDismissRequest: () -> Unit, content: @Composable ColumnScope.() -> Unit) {
     BoxWithConstraints(
-        modifier = Modifier.fillMaxSize().windowInsetsPadding(appSystemInsets).imePadding(),
+        modifier = Modifier.exportTestTags().fillMaxSize().windowInsetsPadding(appSystemInsets).imePadding(),
         contentAlignment = Alignment.Center,
     ) {
         // The full-window dialog catches outside taps. Keep the dismiss target behind the surface.
@@ -108,7 +114,7 @@ internal fun AppAlertDialog(
 ) {
     // Small alerts retain the platform-fitted floating window: Android resizes it for the IME
     // and protects system bars/cutouts. Custom, scrollable editors use InsetDialog instead.
-    AlertDialog(onDismissRequest = onDismissRequest, confirmButton = confirmButton,
+    AlertDialog(onDismissRequest = onDismissRequest, modifier = Modifier.exportTestTags(), confirmButton = confirmButton,
         title = { DialogSystemBars(); title() }, text = text, dismissButton = dismissButton,
         properties = DialogProperties(securePolicy = if (secure) androidx.compose.ui.window.SecureFlagPolicy.SecureOn else androidx.compose.ui.window.SecureFlagPolicy.Inherit))
 }

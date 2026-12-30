@@ -156,7 +156,7 @@ private fun AppearancePreviewCard(preferences: AppearancePreferences, modifier: 
     val activeScheme = preferences.resolvedScheme(tokens.isDark)
     val borderColor = tokens.border.copy(alpha = activeScheme.borderOpacity.toFloat())
     Surface(
-        modifier = modifier.fillMaxWidth(),
+        modifier = modifier.fillMaxWidth().testTag(if (tokens.isDark) "appearance.preview.dark" else "appearance.preview.light"),
         shape = RoundedCornerShape(activeScheme.cardCornerRadius.dp),
         color = tokens.elevated,
         border = BorderStroke(1.dp, borderColor),
@@ -218,6 +218,7 @@ private fun AppearanceModePicker(selected: HappyClawAppearanceMode, select: (Hap
             HappyClawAppearanceMode.entries.forEachIndexed { index, mode ->
                 SegmentedButton(
                     selected = selected == mode,
+                    modifier = Modifier.testTag("appearance.mode.${mode.name}"),
                     onClick = { select(mode) },
                     shape = SegmentedButtonDefaults.itemShape(index, HappyClawAppearanceMode.entries.size),
                 ) {
@@ -234,7 +235,7 @@ private fun AppearanceControls(preferences: AppearancePreferences, update: (Appe
     val isDark = LocalHappyClawTokens.current.isDark
     AppearanceModePicker(p.appearanceMode) { update(p.copy(appearanceMode = it)) }
     if (LocalCarMode.current) {
-        SettingSwitch(stringResource(R.string.car_auto_night), p.carAutoNight) { update(p.copy(carAutoNight = it)) }
+        SettingSwitch(stringResource(R.string.car_auto_night), p.carAutoNight, Modifier.testTag("appearance.autoNight")) { update(p.copy(carAutoNight = it)) }
     }
     SettingSwitch(stringResource(R.string.separate_themes), p.separateLightDarkThemes) { enabled ->
         update(p.copy(
@@ -362,9 +363,10 @@ private fun PaletteSwatch(fill: Color, stroke: Color) {
 }
 
 @Composable
-private fun SettingSwitch(title: String, selected: Boolean, change: (Boolean) -> Unit) {
+private fun SettingSwitch(title: String, selected: Boolean, modifier: Modifier = Modifier, change: (Boolean) -> Unit) {
     Row(Modifier.fillMaxWidth(), verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
-        Text(title, Modifier.weight(1f)); HappyClawSwitch(selected, change)
+        Text(title, Modifier.weight(1f))
+        HappyClawSwitch(selected, change, modifier)
     }
 }
 
@@ -472,7 +474,8 @@ internal fun AccountContent(
                     }
                 }
                 if (carPreferBuiltIn != null) {
-                    SettingSwitch(stringResource(R.string.car_voice_prefer_builtin), carPreferBuiltIn, onPreferBuiltInChange)
+                    SettingSwitch(stringResource(R.string.car_voice_prefer_builtin), carPreferBuiltIn,
+                        Modifier.testTag("settings.preferBuiltIn"), onPreferBuiltInChange)
                 }
                 Button(
                     onClick = requestLogout,
@@ -501,14 +504,16 @@ private fun AccountSection(title: Int, icon: ImageVector, content: @Composable C
 private fun AccountRow(label: Int, value: String, indicator: Color? = null) {
     val tokens = LocalHappyClawTokens.current
     Row(
-        Modifier.fillMaxWidth().semantics(mergeDescendants = true) {},
+        // Keep the tagged app version independently readable from the localized row label.
+        Modifier.fillMaxWidth().semantics(mergeDescendants = label != R.string.version) {},
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         Text(stringResource(label), color = tokens.textSecondary, style = MaterialTheme.typography.bodyMedium)
         Box(Modifier.weight(1f), contentAlignment = Alignment.CenterEnd) {
             if (indicator == null) {
-                Text(value, color = tokens.textPrimary, style = MaterialTheme.typography.bodyMedium, textAlign = TextAlign.End)
+                Text(value, modifier = if (label == R.string.version) Modifier.testTag("settings.version") else Modifier,
+                    color = tokens.textPrimary, style = MaterialTheme.typography.bodyMedium, textAlign = TextAlign.End)
             } else {
                 Row(
                     Modifier.background(indicator.copy(alpha = 0.12f), RoundedCornerShape(12.dp)).padding(horizontal = 10.dp, vertical = 4.dp),

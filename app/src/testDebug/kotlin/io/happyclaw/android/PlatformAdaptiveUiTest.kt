@@ -54,7 +54,10 @@ class PlatformAdaptiveUiTest {
                 }
             }
         }) { frame, nodes ->
+            val tags = nodes.mapNotNull { it.config.getOrNull(SemanticsProperties.TestTag) }
+            assertTrue("briefing.back" in tags)
             if (frame == 2) {
+                assertEquals(listOf("briefing.back"), tags)
                 assertTrue(nodes.any { it.hasText("暂无待播内容，祝您一路顺风！") })
                 assertFalse(nodes.any { it.hasText("播放") })
             } else {
@@ -65,6 +68,10 @@ class PlatformAdaptiveUiTest {
                 val rate = nodes.clickable(if (wide) "语速 1.0x" else "语速 1.25x")
                 val previous = nodes.clickable("上一条")
                 val next = nodes.clickable("下一条")
+                assertEquals(listOf("briefing.play", "briefing.rate", "briefing.previous", "briefing.next"),
+                    listOf(play, rate, previous, next).map { it.config[SemanticsProperties.TestTag] })
+                assertTrue(nodes.single { it.config.getOrNull(SemanticsProperties.TestTag) == "briefing.body" }
+                    .hasText(cards[frame].speech))
                 assertEquals(wide, previous.config.contains(SemanticsProperties.Disabled))
                 assertEquals(!wide, next.config.contains(SemanticsProperties.Disabled))
                 for (item in listOf(play, rate, previous, next)) {
@@ -75,6 +82,26 @@ class PlatformAdaptiveUiTest {
                 else assertTrue(next.boundsInRoot.top > play.boundsInRoot.bottom)
                 assertTrue((if (wide) next else rate).config[SemanticsActions.OnClick].action!!.invoke())
             }
+        }
+    }
+
+    @Test fun chatShortcutsKeepChatSelectedAndReturnToTheConversation() {
+        render(5, { DesignPreview(PreviewScreen.ShellChat, carMode = true) }) { step, nodes ->
+            fun tag(value: String) = nodes.single { it.config.getOrNull(SemanticsProperties.TestTag) == value }
+            assertTrue(tag("nav.tab.chat").config[SemanticsProperties.Selected])
+            assertFalse(tag("nav.tab.platform").config[SemanticsProperties.Selected])
+            assertFalse(nodes.any { it.config.getOrNull(SemanticsProperties.TestTag) == "shell.reconnect" })
+            val button = when (step) {
+                0 -> tag("chat.appearance")
+                2 -> tag("chat.settings")
+                4 -> { tag("composer.input"); return@render }
+                else -> {
+                    assertTrue(nodes.any { it.hasText(if (step == 1) "外观与主题" else "账号与服务器设置") })
+                    val back = nodes.single { it.config.getOrNull(SemanticsProperties.ContentDescription)?.contains("返回") == true }
+                    generateSequence(back) { it.parent }.first { it.config.contains(SemanticsActions.OnClick) }
+                }
+            }
+            assertTrue(button.config[SemanticsActions.OnClick].action!!.invoke())
         }
     }
 

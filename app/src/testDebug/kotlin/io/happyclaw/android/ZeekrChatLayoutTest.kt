@@ -60,7 +60,11 @@ class ZeekrChatLayoutTest(private val width: Int, private val height: Int, priva
     }
 
     private fun checkLayout(nodes: List<SemanticsNode>, ime: Int) {
-        val tabs = nodes.filter { it.config.getOrNull(SemanticsProperties.Role) == Role.Tab }.map { it.boundsInRoot }
+        val tabNodes = nodes.filter { it.config.getOrNull(SemanticsProperties.Role) == Role.Tab }
+        val expectedTabs = if (width == 427 && ime > 0) emptySet() else
+            setOf("nav.tab.chat", "nav.tab.workspaces", "nav.tab.agents", "nav.tab.automations", "nav.tab.platform")
+        assertEquals(expectedTabs, tabNodes.map { it.config[SemanticsProperties.TestTag] }.toSet())
+        val tabs = tabNodes.map { it.boundsInRoot }
         val lists = nodes.filter { it.config.contains(SemanticsActions.ScrollToIndex) }.sortedBy { it.boundsInRoot.left }
         val sidebar = width != 427 && ime == 0
         assertEquals(if (sidebar) 2 else 1, lists.size)
@@ -68,6 +72,9 @@ class ZeekrChatLayoutTest(private val width: Int, private val height: Int, priva
         assertEquals(width != 427 && ime > 0, nodes.any { it.describes("展开会话列表") })
         val timeline = lists.last().boundsInRoot
         val editorNode = nodes.filter { it.config.contains(SemanticsProperties.EditableText) }.maxBy { it.boundsInRoot.right }
+        assertEquals("composer.input", editorNode.config[SemanticsProperties.TestTag])
+        assertEquals(nodes.single { it.hasText("语音输入") }.buttonBounds(),
+            nodes.single { it.config.getOrNull(SemanticsProperties.TestTag) == "composer.voice" }.boundsInRoot)
         val editor = editorNode.boundsInRoot
         val composer = requireNotNull(editorNode.parent).boundsInRoot
         val attach = nodes.single { it.describes("图片") }.buttonBounds()

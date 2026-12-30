@@ -11,6 +11,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -74,7 +75,7 @@ internal fun CarBriefingContent(
         Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(16.dp), horizontalAlignment = Alignment.CenterHorizontally) {
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                TextButton(back, Modifier.heightIn(min = 56.dp)) {
+                TextButton(back, Modifier.testTag("briefing.back").heightIn(min = 56.dp)) {
                     Text(stringResource(R.string.back), style = MaterialTheme.typography.titleLarge)
                 }
                 Text(stringResource(R.string.briefing_title), style = MaterialTheme.typography.headlineSmall)
@@ -87,7 +88,7 @@ internal fun CarBriefingContent(
             }
             Card(Modifier.fillMaxWidth()) {
                 Column(Modifier.fillMaxWidth().padding(16.dp), horizontalAlignment = Alignment.CenterHorizontally) {
-                    Text(stringResource(R.string.briefing_progress, state.index + 1, queue.size),
+                    Text(stringResource(R.string.briefing_progress, state.index + 1, queue.size), Modifier.testTag("briefing.progress"),
                         style = MaterialTheme.typography.titleLarge, color = MaterialTheme.colorScheme.primary)
                     Text(current.title, style = MaterialTheme.typography.headlineMedium, maxLines = 2,
                         overflow = TextOverflow.Ellipsis, textAlign = TextAlign.Center)
@@ -98,8 +99,8 @@ internal fun CarBriefingContent(
                 state.completed -> R.string.briefing_replay
                 else -> R.string.briefing_play
             }
-            @Composable fun RowScope.control(label: String, click: () -> Unit, enabled: Boolean = true, primary: Boolean = false) {
-                Button(click, Modifier.weight(1f).heightIn(min = 80.dp), enabled = enabled,
+            @Composable fun RowScope.control(tag: String, label: String, click: () -> Unit, enabled: Boolean = true, primary: Boolean = false) {
+                Button(click, Modifier.testTag(tag).weight(1f).heightIn(min = 80.dp), enabled = enabled,
                     colors = if (primary) ButtonDefaults.buttonColors() else ButtonDefaults.filledTonalButtonColors(),
                     contentPadding = PaddingValues(4.dp)) {
                     Text(label, style = MaterialTheme.typography.titleLarge, textAlign = TextAlign.Center)
@@ -108,12 +109,13 @@ internal fun CarBriefingContent(
             val spacing = Arrangement.spacedBy(12.dp)
             FlowRow(Modifier.fillMaxWidth(), maxItemsInEachRow = if (wide) 4 else 2,
                 horizontalArrangement = spacing, verticalArrangement = spacing) {
-                control(stringResource(playLabel), toggle, primary = true)
-                control(stringResource(R.string.briefing_rate, state.rate.toString()), speed)
-                control(stringResource(R.string.briefing_previous), previous, state.index > 0)
-                control(stringResource(R.string.briefing_next), next, state.index < queue.lastIndex)
+                control("briefing.play", stringResource(playLabel), toggle, primary = true)
+                control("briefing.rate", stringResource(R.string.briefing_rate, state.rate.toString()), speed)
+                control("briefing.previous", stringResource(R.string.briefing_previous), previous, state.index > 0)
+                control("briefing.next", stringResource(R.string.briefing_next), next, state.index < queue.lastIndex)
             }
             state.error?.let { Text(stringResource(it), color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.titleMedium) }
+            Text(current.speech, Modifier.fillMaxWidth().testTag("briefing.body"), style = MaterialTheme.typography.bodyLarge)
         }
     }
 }
