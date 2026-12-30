@@ -90,7 +90,8 @@ class AppStore(
 
     val workflows = WorkflowStore({ service }, { sessionScope }, { state.value }, { block -> mutableState.update(block) },
         unauthorized = { expire(R.string.login_expired) }, onMutation = { persistSnapshot() }, clockMs = streamClock,
-        pendingDictations = pendingDictations, text = text)
+        pendingDictations = pendingDictations, text = text,
+        onSessionRetired = { platforms.retireSession(it) })
 
     val platforms = PlatformStore({ service }, { sessionScope }, { state.value }, { block -> mutableState.update(block) },
         unauthorized = { expire(R.string.login_expired) }, clock = streamClock, refreshWorkspaces = { refresh(AppTab.workspaces) })
@@ -472,17 +473,32 @@ class AppStore(
                         try { overview?.join() } finally { if (!isActive) overview?.cancel() }
                     }
                     AppTab.workspaces -> {
+                        val revision = state.value.workflow.deletionRevision
+                        val beforeWorkspaces = state.value.data.sessionsByWorkspace
                         val result = client.workspaces()
                         ensureActive()
                         var sessionError: Exception? = null
-                        val sessions = result.sessionsByWorkspace ?: result.workspaces.associate { ws ->
-                            val list = try { client.sessions(ws.jid) }
-                            catch (e: CancellationException) { throw e }
-                            catch (e: HappyClawApiError.Unauthorized) { throw e }
-                            catch (e: Exception) { e.rethrowIfCancellation(); sessionError = e; state.value.data.sessionsByWorkspace[ws.jid].orEmpty() }
+                        val atRequest = mutableMapOf<String, List<SessionInfo>>()
+                        val fetched = result.workspaces.associate { ws ->
+                            val baseline = if (result.sessionsByWorkspace != null) beforeWorkspaces else state.value.data.sessionsByWorkspace
+                            atRequest[ws.jid] = baseline[ws.jid].orEmpty()
+                            val list = result.sessionsByWorkspace?.let { it[ws.jid].orEmpty() } ?: try {
+                                client.sessions(ws.jid)
+                            } catch (e: HappyClawApiError.Unauthorized) { throw e }
+                            catch (e: Exception) {
+                                e.rethrowIfCancellation()
+                                ensureActive()
+                                sessionError = e
+                                // Keep cached sessions on transient failures, never on explicit loss of access.
+                                if (e is HappyClawApiError.ServerError && e.status in setOf(403, 404)) {
+                                    atRequest.remove(ws.jid)
+                                    emptyList()
+                                } else state.value.data.sessionsByWorkspace[ws.jid].orEmpty()
+                            }
                             ws.jid to list
                         }
                         ensureActive()
+                        val sessions = workflows.reconcileSessions(fetched, revision, atRequest)
                         mutableState.update { old ->
                             val ws = result.workspaces.firstOrNull { it.jid == old.data.selectedWorkspaceJid } ?: result.workspaces.firstOrNull()
                             val sid = sessions[ws?.jid]?.firstOrNull { it.id == old.data.selectedSessionId } ?: sessions[ws?.jid]?.firstOrNull()

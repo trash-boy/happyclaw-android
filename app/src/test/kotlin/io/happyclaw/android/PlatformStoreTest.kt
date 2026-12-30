@@ -67,7 +67,123 @@ class PlatformStoreTest {
         var expired = false
         val scope = CoroutineScope(SupervisorJob() + StandardTestDispatcher(test.testScheduler))
         val store = PlatformStore({ api }, { scope }, { value }, { value = it(value) }, { expired = true }, { test.testScheduler.currentTime })
+        val workflows = WorkflowStore({ api }, { scope }, { value }, { value = it(value) }, { expired = true },
+            onSessionRetired = store::retireSession)
     }
+
+    private fun report(ws: String, content: String, id: String = "report") = ChatMessage(id, "$ws#agent:s", "bot", "Bot",
+        content, "2026-12-06T00:01:00Z", true, sourceKind = "scheduled_task_result")
+
+    @Test fun offlineBriefingAndInboxExcludeOrphanQuestionsReportsAndRunningSessions() = runTest {
+        val h = Harness(this)
+        val visible = report("other", "公开摘要")
+        val orphan = report("ws", "已失权摘要")
+        val question = StreamingStep("q", StepKind.tool, toolName = "AskUserQuestion", status = StepStatus.running,
+            questions = listOf(StepQuestion("已失权问题", options = listOf("A", "B"))))
+        h.value = h.value.copy(offline = true,
+            data = StateSnapshot(sessionsByWorkspace = mapOf("other" to listOf(SessionInfo("s", "Live")))),
+            workflow = WorkflowState(chats = mapOf(
+                visible.chatJid to ChatSessionState(messages = listOf(visible)),
+                orphan.chatJid to ChatSessionState(messages = listOf(orphan), streaming = true, steps = listOf(question))),
+                runnerStates = mapOf("ws#agent:gone" to "running")))
+        assertTrue(h.value.inboxItems().isEmpty())
+        assertTrue("公开摘要" in h.store.commuteBriefing().single().speech)
+        h.value = h.value.copy(data = StateSnapshot())
+        assertTrue(h.store.commuteBriefing().isEmpty())
+        assertTrue(h.api.calls.isEmpty())
+        h.scope.cancel()
+    }
+
+    @Test fun retiredInboxReadCannotPublishOrCancelSiblingEvenAfterTheKeyReturns() = runTest {
+        for (blocked in listOf("messages:ws", "trace")) {
+            val h = Harness(this)
+            val gate = CompletableDeferred<Unit>()
+            val old = report("ws", "已删除摘要").copy(turnId = "t", hasTrace = true)
+            val live = report("other", "保留摘要")
+            h.api.workList = emptyList()
+            h.api.messageLists = mapOf("ws" to listOf(old), "other" to listOf(live))
+            h.value = h.value.copy(data = StateSnapshot(sessionsByWorkspace = listOf("ws", "other").associateWith {
+                listOf(SessionInfo("s", it))
+            }), workflow = WorkflowState(chats = mapOf(old.chatJid to ChatSessionState(messages = listOf(old)))))
+            h.api.gate = { if (it == blocked) withContext(NonCancellable) { gate.await() } }
+            val inbox = h.store.inbox()!!
+            val queue = async { h.store.commuteBriefing() }
+            runCurrent()
+            assertEquals(1, h.api.calls[blocked])
+            assertFalse(queue.isCompleted)
+            h.workflows.handle(HappyClawSocketEvent.SessionUpdated("ws", "s", "Old", "idle", "conversation", true))
+            assertFalse(old.chatJid in h.value.workflow.chats)
+            h.workflows.handle(HappyClawSocketEvent.SessionUpdated("ws", "s", "New", "idle", "conversation", false))
+            gate.complete(Unit); inbox.join()
+            assertFalse(inbox.isCancelled)
+            assertTrue("保留摘要" in queue.await().single().speech)
+            assertEquals(setOf(live.chatJid), h.value.workflow.chats.keys)
+            assertTrue(h.value.workflow.traces.isEmpty())
+            assertTrue(h.value.inboxItems().isEmpty())
+            assertTrue(h.value.platform.busy.isEmpty() && h.value.platform.errors.isEmpty())
+            h.scope.cancel()
+        }
+    }
+
+    @Test fun deletionDuringInboxPageOrTraceSkipsOnlyDeletedMessageAndItsQuestion() = runTest {
+        for (blocked in listOf("messages:ws", "trace")) {
+            val h = Harness(this)
+            val gate = CompletableDeferred<Unit>()
+            val old = report("ws", "不能朗读").copy(turnId = "t", hasTrace = true)
+            val keep = report("ws", "有效摘要", "keep")
+            h.api.workList = emptyList()
+            h.api.messageLists = mapOf("ws" to listOf(keep, old))
+            h.value = h.value.copy(data = StateSnapshot(sessionsByWorkspace = mapOf("ws" to listOf(SessionInfo("s", "Main")))))
+            h.api.gate = { if (it == blocked) gate.await() }
+            val inbox = h.store.inbox()!!
+            runCurrent()
+            assertEquals(1, h.api.calls[blocked])
+            h.workflows.handle(HappyClawSocketEvent.MessageDeleted(old.chatJid, old.id))
+            gate.complete(Unit); inbox.join()
+            assertEquals(listOf(keep), h.value.workflow.chats.getValue(old.chatJid).messages)
+            assertTrue(h.value.workflow.traces.isEmpty())
+            assertTrue(h.value.inboxItems().isEmpty())
+            assertTrue("有效摘要" in h.store.commuteBriefing().single().speech)
+            assertEquals(if (blocked == "trace") 1 else 0, h.api.calls["trace"] ?: 0)
+            h.store.inbox(force = true)!!.join()
+            assertEquals("Choose?", h.value.inboxItems().single().title)
+            h.scope.cancel()
+        }
+    }
+    @Test fun chatAndInboxReadsShareDeletionUntilBothOldPagesFinishInEitherOrder() = runTest {
+        for (chatFirst in listOf(true, false)) {
+            val h = Harness(this)
+            val chatGate = CompletableDeferred<Unit>()
+            val inboxGate = CompletableDeferred<Unit>()
+            val removed = report("ws", "已删除摘要").copy(turnId = "old", hasTrace = true)
+            val kept = report("ws", "保留摘要", "keep")
+            h.value = h.value.copy(data = StateSnapshot(sessionsByWorkspace = mapOf("ws" to listOf(SessionInfo("s", "Live")))))
+            h.api.workList = emptyList()
+            h.api.messageLists = mapOf("ws" to listOf(removed, kept))
+            h.api.gate = { request ->
+                if (request == "messages:ws") {
+                    if (h.api.calls[request] == 1) chatGate.await() else inboxGate.await()
+                }
+            }
+            val chat = h.workflows.loadSession(removed.chatJid)!!
+            val inbox = h.store.inbox()!!
+            runCurrent()
+            assertEquals(2, h.api.calls["messages:ws"])
+            h.workflows.handle(HappyClawSocketEvent.MessageDeleted(removed.chatJid, removed.id))
+            val reads = listOf(chatGate to chat, inboxGate to inbox)
+            for ((gate, job) in if (chatFirst) reads else reads.reversed()) {
+                gate.complete(Unit); job.join()
+                assertEquals(listOf(kept), h.value.workflow.chats.getValue(removed.chatJid).messages)
+            }
+            assertNull(h.api.calls["trace"])
+            assertTrue(h.value.inboxItems().isEmpty())
+            assertTrue("保留摘要" in h.store.commuteBriefing().single().speech)
+            assertFalse(h.value.workflow.chats.getValue(removed.chatJid).loading)
+            assertTrue(h.value.platform.busy.isEmpty())
+            h.scope.cancel()
+        }
+    }
+
     @Test fun commuteBriefingUsesDemoFixturesWithoutNetworkAndDoesNotReadFailuresAloudTwice() = runTest {
         val h = Harness(this, demo = true)
         h.value = h.value.copy(data = StateSnapshot(automations = HappyClawFixtures.automations))
