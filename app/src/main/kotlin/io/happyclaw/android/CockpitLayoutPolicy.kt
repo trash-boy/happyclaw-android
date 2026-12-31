@@ -34,12 +34,17 @@ internal data class CockpitLayoutPlan(
 }
 
 internal object CockpitLayoutPolicy {
+    private val splitMinimum = 520.dp
     private val wideRail = 80.dp
     private val wideSessions = 328.dp
     private val standardSessions = 300.dp
     private val deck = 348.dp
     private val minimumThreePaneMain = 756.dp
     private val wideMargins = 48.dp
+
+    /** Reapply the same reading gutters after the shell consumes lateral display insets. */
+    fun splitReadingWidth(container: Dp): Dp =
+        (container - 40.dp).coerceAtLeast(splitMinimum).coerceAtMost(container.coerceAtLeast(0.dp))
 
     /**
      * [widthDp] is the usable window before the rail. [heightDp] is the remaining height
@@ -88,7 +93,7 @@ internal object CockpitLayoutPolicy {
         val main = when {
             threePane -> (container - wideMargins).coerceAtLeast(minimumThreePaneMain)
             width >= 1160.dp -> (container - wideMargins).coerceAtMost(1130.dp)
-            width >= 840.dp -> (container - 40.dp).coerceAtLeast(520.dp)
+            width >= 840.dp -> splitReadingWidth(container)
             width >= 600.dp -> (container - 32.dp).coerceIn(500.dp, 735.dp)
             else -> container
         }

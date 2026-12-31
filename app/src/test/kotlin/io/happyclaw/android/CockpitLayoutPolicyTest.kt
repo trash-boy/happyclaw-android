@@ -38,6 +38,36 @@ class CockpitLayoutPolicyTest {
         assertEquals(520.dp, resolve(840.dp, 720.dp).mainContainerWidth)
     }
 
+    @Test fun splitReadingGuttersYieldToTheEditorAndRespectCutouts() {
+        val split = resolve(1100.dp, 800.dp)
+        assertEquals(708.dp, CockpitLayoutPolicy.splitReadingWidth(split.mainContainerWidth - 32.dp))
+        assertEquals(520.dp, CockpitLayoutPolicy.splitReadingWidth(533.dp))
+        assertEquals(501.dp, CockpitLayoutPolicy.splitReadingWidth(501.dp))
+        assertEquals(0.dp, CockpitLayoutPolicy.splitReadingWidth((-1).dp))
+    }
+
+    @Test fun splitReclaimsActualSessionWidthOnToggleAndTemporaryImeCollapse() {
+        val hidden = CockpitLayoutPrefs(sessionsExpanded = false)
+        for (width in listOf(840.dp, 853.dp, 1100.dp, 1159.dp)) {
+            val open = resolve(width, 700.dp)
+            val closed = resolve(width, 700.dp, userPrefs = hidden)
+            assertTrue(closed.sessionsInSheet)
+            assertFalse(closed.compactSessionRows)
+            assertEquals(open.mainContainerWidth + open.sessionsWidth, closed.mainContainerWidth)
+            assertEquals(width - 72.dp - 40.dp, closed.mainWidth)
+            assertTrue(closed.mainWidth > open.mainWidth)
+
+            val typing = resolve(width, 196.dp, imeOpen = true)
+            assertEquals(closed.mainWidth, typing.mainWidth)
+            val searching = resolve(width, 196.dp, imeOpen = true, sessionSearchFocused = true)
+            assertEquals(open.mainWidth, searching.mainWidth)
+            assertTrue(searching.compactSessionRows)
+            assertEquals(open, resolve(width, 700.dp))
+        }
+        assertEquals(740.dp, resolve(1100.dp, 700.dp).mainWidth)
+        assertEquals(988.dp, resolve(1100.dp, 700.dp, userPrefs = hidden).mainWidth)
+    }
+
     @Test fun standardLandscapeUsesTheReadingBudgetWithoutA1400DpCliff() {
         for (width in listOf(1160, 1280, 1399, 1400, 1500, 1559)) {
             val plan = resolve(width.dp, 720.dp)
