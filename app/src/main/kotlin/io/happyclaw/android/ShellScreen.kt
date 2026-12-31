@@ -19,9 +19,11 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
-import androidx.navigation.NavDestination.Companion.hierarchy
+import androidx.navigation.NavController
 import androidx.navigation.NavDestination
+import androidx.navigation.NavDestination.Companion.hierarchy
 import androidx.navigation.NavGraph.Companion.findStartDestination
+import androidx.navigation.NavGraphBuilder
 import androidx.navigation.compose.*
 import androidx.navigation.navigation
 import io.happyclaw.design.LocalCarMode
@@ -43,7 +45,56 @@ private fun AppTab.icon(): ImageVector = when (this) {
     AppTab.platform -> Icons.Rounded.Apps
 }
 
-private fun NavDestination.isPlatform() = hierarchy.any { it.route == AppTab.platform.name }
+private fun NavDestination.ownerTab() = hierarchy.firstNotNullOfOrNull { destination ->
+    AppTab.entries.firstOrNull { it.name == destination.route }
+}
+
+private fun NavDestination.isPlatform() = ownerTab() == AppTab.platform
+
+private val sharedPages = setOf(PlatformDestination.appearance.name, PlatformDestination.settings.name)
+
+internal fun NavController.shellTabChange(destination: NavDestination?, selected: AppTab): AppTab? {
+    if (destination == null) return null
+    // Shared pages inherit their caller, even if the shell started on a different tab.
+    val owner = if (destination.route in sharedPages) previousBackStackEntry?.destination else destination
+    return owner?.ownerTab()?.takeIf { it != selected }
+}
+
+internal fun NavController.openShellPage(page: String) {
+    if (page in sharedPages) navigate(page) { launchSingleTop = true }
+    else navigate("platform/detail/$page")
+}
+
+internal fun NavController.navigateToTab(tab: AppTab) {
+    // Don't save a shared page as part of a tab's stack and reopen it on the next switch.
+    if (currentDestination?.route in sharedPages) {
+        popBackStack()
+        if (currentDestination?.ownerTab() == tab) return
+    }
+    navigate(tab.name) {
+        popUpTo(graph.findStartDestination().id) { saveState = true }
+        launchSingleTop = true
+        restoreState = true
+    }
+}
+
+internal fun NavGraphBuilder.shellDestinations(
+    home: @Composable (AppTab) -> Unit,
+    platformDetail: @Composable (String?) -> Unit,
+    appearance: @Composable () -> Unit,
+    settings: @Composable () -> Unit,
+) {
+    AppTab.entries.forEach { item ->
+        navigation(startDestination = "${item.name}/home", route = item.name) {
+            composable("${item.name}/home") { home(item) }
+            if (item == AppTab.platform) {
+                composable("platform/detail/{destination}") { platformDetail(it.arguments?.getString("destination")) }
+            }
+        }
+    }
+    composable(PlatformDestination.appearance.name) { appearance() }
+    composable(PlatformDestination.settings.name) { settings() }
+}
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -53,15 +104,9 @@ internal fun MainShell(model: AppViewModel, state: AppState, appearance: Appeara
     val animatePlatform = !LocalReduceMotion.current
     val entry by nav.currentBackStackEntryAsState()
     val initialTab = remember { state.selectedTab }
-    val tab = AppTab.entries.firstOrNull { tab -> entry?.destination?.hierarchy?.any { it.route == tab.name } == true } ?: initialTab
-    LaunchedEffect(tab) { if (state.selectedTab != tab) model.selectTab(tab) }
-    fun navigate(tab: AppTab) {
-        nav.navigate(tab.name) {
-            popUpTo(nav.graph.findStartDestination().id) { saveState = true }
-            launchSingleTop = true
-            restoreState = true
-        }
-    }
+    val tabChange = nav.shellTabChange(entry?.destination, state.selectedTab)
+    val tab = tabChange ?: state.selectedTab
+    LaunchedEffect(tab) { tabChange?.let(model::selectTab) }
     BoxWithConstraints(Modifier.fillMaxSize()) {
         val shellWidth = ShellWidth.from(maxWidth)
         val wide = shellWidth.showRail
@@ -74,7 +119,7 @@ internal fun MainShell(model: AppViewModel, state: AppState, appearance: Appeara
                     BrandMark(Modifier.padding(top = 12.dp, bottom = 24.dp).size(40.dp))
                 }) {
                     AppTab.entries.forEach { item ->
-                        NavigationRailItem(selected = item == tab, onClick = { navigate(item) },
+                        NavigationRailItem(selected = item == tab, onClick = { nav.navigateToTab(item) },
                             modifier = Modifier.testTag("nav.tab.${item.name}"),
                             icon = { Icon(item.icon(), contentDescription = null) }, label = { Text(stringResource(item.label())) })
                     }
@@ -88,7 +133,7 @@ internal fun MainShell(model: AppViewModel, state: AppState, appearance: Appeara
                 bottomBar = {
                 if (!wide && !imeOpen) NavigationBar(windowInsets = safeInsets.only(WindowInsetsSides.Horizontal + WindowInsetsSides.Bottom)) {
                     AppTab.entries.forEach { item ->
-                        NavigationBarItem(selected = item == tab, onClick = { navigate(item) },
+                        NavigationBarItem(selected = item == tab, onClick = { nav.navigateToTab(item) },
                             modifier = Modifier.testTag("nav.tab.${item.name}"),
                             icon = { Icon(item.icon(), contentDescription = null) }, label = { Text(stringResource(item.label())) })
                     }
@@ -109,42 +154,35 @@ internal fun MainShell(model: AppViewModel, state: AppState, appearance: Appeara
                             fadeOut(tween(120)) else ExitTransition.None
                     },
                 ) {
-                    AppTab.entries.forEach { item ->
-                        navigation(startDestination = "${item.name}/home", route = item.name) {
-                            composable("${item.name}/home") {
-                                CompositionLocalProvider(LocalShellWidth provides shellWidth) {
-                                    TabContent(item, state, model, imeOpen, { route ->
-                                        when (route) {
-                                            REST_ROUTE -> if (BuildConfig.JITUO) openRest()
-                                            "appearance", "settings" -> nav.navigate("${item.name}/$route")
-                                            else -> nav.navigate("platform/detail/$route")
-                                        }
-                                    }) { ws, sid ->
-                                        model.selectSession(ws, sid); navigate(AppTab.chat)
+                    shellDestinations(
+                        home = { item ->
+                            CompositionLocalProvider(LocalShellWidth provides shellWidth) {
+                                TabContent(item, state, model, imeOpen, { route ->
+                                    when (route) {
+                                        REST_ROUTE -> if (BuildConfig.JITUO) openRest()
+                                        else -> nav.openShellPage(route)
                                     }
+                                }) { ws, sid ->
+                                    model.selectSession(ws, sid)
+                                    nav.navigateToTab(AppTab.chat)
                                 }
                             }
-                            if (item == AppTab.platform) {
-                                composable("platform/detail/{destination}") { target ->
-                                    val route = target.arguments?.getString("destination")
-                                    if (BuildConfig.JITUO && route == BRIEFING_ROUTE) {
-                                        CarBriefingScreen(model.platforms, state.identity) { nav.popBackStack() }
-                                    } else if (route == PlatformDestination.credentials.name) VaultScreen(model, state.identity) { nav.popBackStack() }
-                                    else PlatformPage(PlatformDestination.entries.firstOrNull { it.name == route }, route == "inbox", state, model.platforms, { nav.popBackStack() }) { ws, sid ->
-                                        model.selectSession(ws, sid); navigate(AppTab.chat)
-                                    }
-                                }
+                        },
+                        platformDetail = { route ->
+                            if (BuildConfig.JITUO && route == BRIEFING_ROUTE) {
+                                CarBriefingScreen(model.platforms, state.identity) { nav.popBackStack() }
+                            } else if (route == PlatformDestination.credentials.name) VaultScreen(model, state.identity) { nav.popBackStack() }
+                            else PlatformPage(PlatformDestination.entries.firstOrNull { it.name == route }, route == "inbox", state, model.platforms, { nav.popBackStack() }) { ws, sid ->
+                                model.selectSession(ws, sid)
+                                nav.navigateToTab(AppTab.chat)
                             }
-                            // Preserve the invoking tab's selection and saved back stack for shortcuts.
-                            if (item == AppTab.chat || item == AppTab.platform) {
-                                composable("${item.name}/appearance") { AppearanceScreen(appearance, model::updateAppearance, { nav.popBackStack() }) }
-                                composable("${item.name}/settings") {
-                                    LaunchedEffect(Unit) { model.platforms.version() }
-                                    AccountScreen(state, model::signOut, scan, { nav.popBackStack() }, canScanQr, model::incomingURL, checkUpdates)
-                                }
-                            }
-                        }
-                    }
+                        },
+                        appearance = { AppearanceScreen(appearance, model::updateAppearance, { nav.popBackStack() }) },
+                        settings = {
+                            LaunchedEffect(Unit) { model.platforms.version() }
+                            AccountScreen(state, model::signOut, scan, { nav.popBackStack() }, canScanQr, model::incomingURL, checkUpdates)
+                        },
+                    )
                 }
             }
         }
@@ -188,10 +226,10 @@ private fun TabContent(tab: AppTab, state: AppState, model: AppViewModel, imeOpe
                     enabled = !state.isDemo && AppTab.workspaces !in state.refreshingTabs,
                     modifier = Modifier.heightIn(min = 48.dp),
                 ) { Text(stringResource(R.string.platform_refresh)) }
-                TextButton(onClick = { open("appearance") }, modifier = Modifier.testTag("chat.appearance").heightIn(min = 48.dp)) {
+                TextButton(onClick = { open(PlatformDestination.appearance.name) }, modifier = Modifier.testTag("chat.appearance").heightIn(min = 48.dp)) {
                     Text(stringResource(R.string.car_appearance))
                 }
-                TextButton(onClick = { open("settings") }, modifier = Modifier.testTag("chat.settings").heightIn(min = 48.dp)) {
+                TextButton(onClick = { open(PlatformDestination.settings.name) }, modifier = Modifier.testTag("chat.settings").heightIn(min = 48.dp)) {
                     Text(stringResource(R.string.car_settings))
                 }
             }
