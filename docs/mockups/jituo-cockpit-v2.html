@@ -1,0 +1,917 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>小氪助手 · 2026款极氪001 座舱 V2 原型（Rev 2 · Astra 评审收敛版）</title>
+<style>
+  :root {
+    --canvas: #080B10;
+    --surface: #101620;
+    --elevated: #161E2C;
+    --selected: #132A34;
+    --border: #263346;
+    --border-subtle: rgba(38, 51, 70, 0.55);
+    --text-1: #F3F6FA;
+    --text-2: #B8C4D6;
+    --text-3: #8A9AB2;
+    --accent: #18D2C4;
+    --accent-fg: #041514;
+    --accent-soft: rgba(24, 210, 196, 0.14);
+    --amber-bg: #2B1912;
+    --amber-fg: #FFB088;
+    --amber-border: #8C4623;
+    --success-bg: rgba(52, 211, 153, 0.15);
+    --success-fg: #4ADE80;
+    --radius-lg: 18px;
+    --radius-md: 14px;
+  }
+  [data-theme="light"] {
+    --canvas: #F3F6F9;
+    --surface: #E8EEF4;
+    --elevated: #FFFFFF;
+    --selected: #E0F5F2;
+    --border: #CFD9E5;
+    --border-subtle: rgba(207, 217, 229, 0.75);
+    --text-1: #0F172A;
+    --text-2: #334155;
+    --text-3: #55657D;
+    --accent: #0B8A80;
+    --accent-fg: #FFFFFF;
+    --accent-soft: rgba(11, 138, 128, 0.12);
+    --amber-bg: #FFF1E8;
+    --amber-fg: #9A3412;
+    --amber-border: #FDBA74;
+    --success-bg: #DCFCE7;
+    --success-fg: #166534;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    background: #040608;
+    color: var(--text-1);
+    font-family: -apple-system, "PingFang SC", "Noto Sans CJK SC", sans-serif;
+    font-variant-numeric: tabular-nums;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    min-height: 100vh;
+    padding: 14px;
+    gap: 12px;
+    overflow-x: hidden;
+  }
+  .proto-bar {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 10px;
+    align-items: center;
+    justify-content: center;
+    background: #11161F;
+    border: 1px solid #273449;
+    padding: 10px 16px;
+    border-radius: 14px;
+    color: #CBD5E1;
+    font-size: 13px;
+    z-index: 10;
+  }
+  .proto-group { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
+  .proto-label { color: #8A9AB2; font-weight: 600; }
+  .proto-btn {
+    background: #1A2230;
+    color: #CBD5E1;
+    border: 1px solid #2C3B52;
+    border-radius: 8px;
+    padding: 6px 11px;
+    cursor: pointer;
+    font-size: 13px;
+    font-weight: 500;
+  }
+  .proto-btn.active {
+    background: rgba(24, 210, 196, 0.2);
+    color: #18D2C4;
+    border-color: #18D2C4;
+  }
+
+  /* Viewport stage scales cleanly on smaller laptop screens while keeping exact CSS px geometry */
+  .stage-scaler {
+    transform-origin: top center;
+  }
+
+  /* Outer hardware bezel wraps AROUND exact app viewport (never subtracts from app-shell px!) */
+  .car-bezel {
+    background: #05070A;
+    padding: 10px;
+    border-radius: 26px;
+    border: 2px solid #1C2432;
+    display: inline-flex;
+    flex-direction: column;
+  }
+  .zeekr-os-top {
+    height: 42px;
+    background: #05070A;
+    color: #D8E1EE;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 0 18px;
+    font-size: 13px;
+    border-bottom: 1px solid rgba(255,255,255,0.06);
+  }
+  .zeekr-battery-pill {
+    background: rgba(52, 211, 153, 0.16);
+    border: 1px solid rgba(52, 211, 153, 0.4);
+    color: #E2F8EE;
+    padding: 3px 12px;
+    border-radius: 999px;
+    font-weight: 600;
+  }
+  .zeekr-os-dock {
+    height: 52px;
+    background: #05070A;
+    color: #D8E1EE;
+    display: flex;
+    align-items: center;
+    justify-content: space-around;
+    border-top: 1px solid rgba(255,255,255,0.07);
+    font-size: 15px;
+    font-weight: 600;
+  }
+
+  /* EXACT Application Viewport Container */
+  .app-viewport {
+    width: 1640px;
+    height: 960px;
+    background: var(--canvas);
+    color: var(--text-1);
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+    position: relative;
+  }
+  .app-viewport[data-vp="1280x720"] { width: 1280px; height: 720px; }
+  .app-viewport[data-vp="1080x960"] { width: 1080px; height: 960px; }
+  .app-viewport[data-vp="540x960"]  { width: 540px;  height: 960px; }
+
+  .app-body {
+    flex: 1;
+    min-height: 0;
+    display: flex;
+    flex-direction: row;
+  }
+  /* Physical slot mirroring ONLY (text direction stays LTR!) */
+  .app-viewport.mirrored .app-body,
+  .app-viewport.mirrored .chat-tri-pane,
+  .app-viewport.mirrored .cockpit-topbar,
+  .app-viewport.mirrored .composer-bar {
+    flex-direction: row-reverse;
+  }
+
+  /* Canonical 5-Tab Navigation Rail (80dp on >=1160, 72dp on Split, hidden on <600) */
+  .nav-rail {
+    width: 80px;
+    background: var(--surface);
+    border-right: 1px solid var(--border);
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    padding: 12px 6px;
+    gap: 8px;
+    flex-shrink: 0;
+  }
+  .app-viewport.mirrored .nav-rail { border-right: none; border-left: 1px solid var(--border); }
+  .app-viewport[data-vp="1080x960"] .nav-rail { width: 72px; }
+  .app-viewport[data-vp="540x960"] .nav-rail { display: none; }
+
+  .brand-badge {
+    width: 44px; height: 44px;
+    border-radius: 12px;
+    background: #D95F2B;
+    color: #FFF;
+    font-weight: 800; font-size: 19px;
+    display: flex; align-items: center; justify-content: center;
+    margin-bottom: 8px;
+  }
+  .rail-item {
+    width: 64px; min-height: 58px;
+    border-radius: 14px;
+    border: 1px solid transparent;
+    background: transparent;
+    color: var(--text-2);
+    display: flex; flex-direction: column;
+    align-items: center; justify-content: center;
+    gap: 3px;
+    cursor: pointer;
+    font-size: 12px; font-weight: 600;
+  }
+  .rail-item.active {
+    background: var(--accent-soft);
+    color: var(--accent);
+    border-color: rgba(24, 210, 196, 0.35);
+  }
+
+  /* Compact <600dp Bottom Navigation Bar (5 canonical AppTabs, hidden when IME open) */
+  .bottom-nav {
+    display: none;
+    height: 64px;
+    background: var(--surface);
+    border-top: 1px solid var(--border);
+    grid-template-columns: repeat(5, 1fr);
+    flex-shrink: 0;
+  }
+  .app-viewport[data-vp="540x960"]:not(.ime-open) .bottom-nav { display: grid; }
+  .bnav-item {
+    background: transparent; border: none; color: var(--text-2);
+    font-size: 12px; font-weight: 600;
+    display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 3px;
+  }
+  .bnav-item.active { color: var(--accent); }
+
+  /* Simulated Jituo Software Keyboard (IME 340dp) */
+  .ime-simulator {
+    display: none;
+    height: 340px;
+    background: #141A24;
+    border-top: 2px solid #2C3B52;
+    color: #94A3B8;
+    align-items: center;
+    justify-content: space-between;
+    flex-direction: column;
+    padding: 12px 24px 18px;
+    flex-shrink: 0;
+  }
+  .app-viewport.ime-open .ime-simulator { display: flex; }
+  .ime-keys {
+    width: 100%; flex: 1;
+    display: grid; grid-template-columns: repeat(10, 1fr); gap: 8px;
+    margin-top: 10px;
+  }
+  .ime-key {
+    background: #1F2937; border: 1px solid #334155; border-radius: 8px;
+    color: #E2E8F0; font-size: 16px; font-weight: 600;
+    display: flex; align-items: center; justify-content: center;
+  }
+
+  /* Route Container */
+  .route-host {
+    flex: 1; min-width: 0; min-height: 0;
+    display: flex;
+  }
+
+  /* ROUTE 1: Chat Tri-Pane (CockpitLayoutPolicy budget-driven!) */
+  .chat-tri-pane {
+    flex: 1; min-width: 0; min-height: 0;
+    display: flex; flex-direction: row;
+  }
+  .session-pane {
+    width: 328px;
+    background: var(--surface);
+    border-right: 1px solid var(--border);
+    padding: 14px;
+    display: flex; flex-direction: column; gap: 10px;
+    flex-shrink: 0;
+  }
+  .app-viewport.mirrored .session-pane { border-right: none; border-left: 1px solid var(--border); }
+  .app-viewport[data-vp="1280x720"] .session-pane { width: 300px; }
+  .app-viewport[data-vp="1080x960"] .session-pane { width: 248px; }
+  .app-viewport[data-vp="540x960"] .session-pane { display: none; }
+  /* Compact IME height defense: auto-collapse sidebars when remaining height < 420dp */
+  .app-viewport[data-vp="1280x720"].ime-open .session-pane { display: none; }
+
+  /* Context Deck ONLY auto-expands when W >= 1560dp (never crushes 1280/1080 main stage!) */
+  .deck-pane {
+    width: 348px;
+    background: var(--surface);
+    border-left: 1px solid var(--border);
+    padding: 14px;
+    display: flex; flex-direction: column; gap: 12px;
+    overflow-y: auto;
+    flex-shrink: 0;
+  }
+  .app-viewport.mirrored .deck-pane { border-left: none; border-right: 1px solid var(--border); }
+  .app-viewport[data-vp="1280x720"] .deck-pane,
+  .app-viewport[data-vp="1080x960"] .deck-pane,
+  .app-viewport[data-vp="540x960"] .deck-pane,
+  .app-viewport.ime-open .deck-pane { display: none; }
+
+  .search-box {
+    height: 48px;
+    background: var(--elevated);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-md);
+    display: flex; align-items: center;
+    padding: 0 12px;
+    color: var(--text-3); font-size: 15px; gap: 8px;
+  }
+  .session-list { flex: 1; overflow-y: auto; display: flex; flex-direction: column; gap: 6px; }
+  .session-card {
+    border: 1px solid transparent;
+    border-radius: var(--radius-md);
+    padding: 10px 12px;
+    min-height: 64px;
+    display: flex; flex-direction: column; justify-content: center; gap: 4px;
+    cursor: pointer;
+  }
+  .session-card.active { background: var(--selected); border-color: var(--accent); }
+  /* Title owns full row 1 -> 10-16 CJK chars visible even in 248dp 2/3 split! */
+  .session-title {
+    font-size: 16px; font-weight: 600; color: var(--text-1);
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  }
+  .session-sub {
+    display: flex; justify-content: space-between; gap: 8px;
+    font-size: 13px; color: var(--text-3);
+  }
+  .session-sub span:first-child { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+  /* Center Chat Main Stage */
+  .chat-main {
+    flex: 1; min-width: 0; min-height: 0;
+    display: flex; flex-direction: column;
+    background: var(--canvas);
+  }
+
+  /* 3-Tier Responsive Single-Row Cockpit Topbar (58dp, zero overflow on 1080/540!) */
+  .cockpit-topbar {
+    height: 60px;
+    padding: 0 16px;
+    background: var(--surface);
+    border-bottom: 1px solid var(--border);
+    display: flex; align-items: center; justify-content: space-between; gap: 10px;
+    flex-shrink: 0;
+  }
+  .topbar-near, .topbar-far { display: flex; align-items: center; gap: 8px; min-width: 0; }
+  .topbar-near { flex: 1; }
+  .session-pill {
+    min-height: 48px; padding: 4px 14px;
+    border-radius: 12px; background: var(--elevated); border: 1px solid var(--border);
+    display: flex; flex-direction: column; justify-content: center;
+    min-width: 0; max-width: 380px;
+  }
+  .session-pill-title {
+    font-size: 17px; font-weight: 700; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  }
+  .session-pill-sub {
+    font-size: 12px; color: var(--text-3); white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  }
+
+  .cbtn {
+    min-height: 48px; min-width: 48px;
+    padding: 0 14px;
+    border-radius: 12px;
+    background: var(--elevated);
+    border: 1px solid var(--border);
+    color: var(--text-1);
+    font-size: 14px; font-weight: 600;
+    display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+    cursor: pointer; flex-shrink: 0;
+  }
+  .cbtn.primary {
+    background: var(--accent);
+    border-color: var(--accent);
+    color: var(--accent-fg);
+    font-weight: 700;
+  }
+  /* Tier 2 & Tier 3 label compaction so 2/3 & 1/3 split never wrap or clip */
+  .app-viewport[data-vp="1080x960"] .hide-on-split,
+  .app-viewport[data-vp="540x960"] .hide-on-split,
+  .app-viewport[data-vp="540x960"] .hide-on-compact { display: none; }
+
+  .chat-timeline {
+    flex: 1; min-height: 0; overflow-y: auto;
+    padding: 16px 20px;
+    display: flex; flex-direction: column; gap: 16px;
+  }
+  .user-bubble {
+    align-self: flex-end;
+    max-width: 76%;
+    background: var(--selected);
+    border: 1px solid rgba(24, 210, 196, 0.35);
+    padding: 12px 16px;
+    border-radius: 18px 18px 4px 18px;
+    font-size: 18px; line-height: 1.52;
+  }
+  .assistant-card {
+    background: var(--elevated);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-lg);
+    padding: 18px 20px;
+    display: flex; flex-direction: column; gap: 14px;
+  }
+  .tldr-box {
+    background: var(--accent-soft);
+    border-left: 4px solid var(--accent);
+    padding: 11px 14px;
+    border-radius: 8px;
+    font-size: 18px; font-weight: 600; line-height: 1.5;
+  }
+  /* Content-aware compact table wrapper (scrolls horizontally on 540px 1/3 split, never overflows!) */
+  .table-wrap { width: 100%; overflow-x: auto; }
+  .data-table {
+    width: auto; max-width: 100%;
+    border-collapse: collapse; font-size: 16px;
+  }
+  .data-table th {
+    text-align: left; color: var(--text-3); font-size: 13px; font-weight: 600;
+    padding: 8px 22px 8px 4px; border-bottom: 1px solid var(--border);
+    white-space: nowrap;
+  }
+  .data-table td {
+    padding: 10px 22px 10px 4px; border-bottom: 1px solid var(--border-subtle);
+  }
+  .data-table .num { text-align: right; padding-right: 4px; white-space: nowrap; }
+
+  .badge {
+    display: inline-flex; align-items: center; gap: 5px;
+    padding: 3px 10px; border-radius: 999px; font-size: 13px; font-weight: 600;
+    white-space: nowrap;
+  }
+  .badge-ok { background: var(--success-bg); color: var(--success-fg); }
+  .badge-amber { background: var(--amber-bg); color: var(--amber-fg); border: 1px solid var(--amber-border); }
+
+  .nav-assist-card {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-md);
+    padding: 14px 16px;
+    display: flex; align-items: center; justify-content: space-between;
+    gap: 12px; flex-wrap: wrap;
+  }
+
+  /* Driver-Near Left Push-to-Talk Composer */
+  .composer-wrap { padding: 8px 20px 14px; flex-shrink: 0; }
+  .composer-bar {
+    min-height: 64px;
+    background: var(--elevated);
+    border: 1px solid var(--border);
+    border-radius: 18px;
+    padding: 6px 10px;
+    display: flex; align-items: center; gap: 10px;
+  }
+  .ptt-left-btn {
+    height: 52px; padding: 0 18px;
+    border-radius: 13px;
+    background: var(--accent);
+    color: var(--accent-fg);
+    border: none;
+    font-size: 16px; font-weight: 800;
+    cursor: pointer; flex-shrink: 0;
+  }
+  .composer-input {
+    flex: 1; min-width: 0; background: transparent; border: none; outline: none;
+    color: var(--text-1); font-size: 17px;
+  }
+
+  /* Right Context Deck Cards (Max 2 calm cards, strictly honest freshness & read-only reminders) */
+  .deck-card {
+    background: var(--elevated);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-lg);
+    padding: 16px;
+    display: flex; flex-direction: column; gap: 12px;
+  }
+  .deck-head {
+    display: flex; justify-content: space-between; align-items: center;
+    font-size: 13px; font-weight: 600; color: var(--text-3);
+  }
+  .kpi-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+  .kpi-val { font-size: 28px; font-weight: 800; line-height: 1.15; }
+  .kpi-unit { font-size: 13px; color: var(--text-3); margin-left: 2px; }
+  .kpi-sub { font-size: 12px; color: var(--text-3); margin-top: 3px; }
+
+  /* ROUTE 2: Standalone Full-Width Commute Briefing Workspace (80px tall buttons + static key points!) */
+  .briefing-workspace {
+    display: none;
+    flex: 1; min-width: 0; min-height: 0;
+    flex-direction: column;
+    padding: 20px 24px;
+    gap: 16px;
+    background: var(--canvas);
+  }
+  .briefing-grid {
+    flex: 1; min-height: 0;
+    display: grid;
+    grid-template-columns: 1.3fr 1fr;
+    gap: 20px;
+  }
+  .app-viewport[data-vp="540x960"] .briefing-grid {
+    grid-template-columns: 1fr;
+    overflow-y: auto;
+  }
+  .player-card {
+    background: var(--elevated);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-lg);
+    padding: 24px;
+    display: flex; flex-direction: column; gap: 18px;
+  }
+  .briefing-controls {
+    display: grid;
+    grid-template-columns: repeat(4, 1fr);
+    gap: 12px;
+  }
+  .app-viewport[data-vp="540x960"] .briefing-controls {
+    grid-template-columns: repeat(2, 1fr);
+  }
+  /* Preserves 80dp minimum touch target height from PlatformAdaptiveUiTest! */
+  .bctrl-btn {
+    min-height: 80px;
+    border-radius: 16px;
+    border: 1px solid var(--border);
+    background: var(--surface);
+    color: var(--text-1);
+    font-size: 18px; font-weight: 700;
+    cursor: pointer;
+  }
+  .bctrl-btn.primary {
+    background: var(--accent);
+    border-color: var(--accent);
+    color: var(--accent-fg);
+    font-weight: 800;
+  }
+  .static-summary {
+    display: flex; flex-direction: column; gap: 12px;
+    padding-top: 14px; border-top: 1px solid var(--border);
+  }
+  .summary-bullet {
+    font-size: 20px; line-height: 1.55; color: var(--text-2);
+    padding-left: 14px; border-left: 3px solid var(--border);
+  }
+  .summary-bullet.active {
+    color: var(--text-1); font-weight: 600; border-left-color: var(--accent);
+  }
+  .queue-card {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-lg);
+    padding: 18px;
+    display: flex; flex-direction: column; gap: 10px;
+    overflow-y: auto;
+  }
+  .q-row {
+    padding: 14px 16px;
+    border-radius: var(--radius-md);
+    background: var(--elevated);
+    border: 1px solid var(--border);
+    display: flex; justify-content: space-between; align-items: center; gap: 10px;
+    cursor: pointer;
+  }
+  .q-row.active { background: var(--selected); border-color: var(--accent); }
+</style>
+</head>
+<body>
+
+<div class="proto-bar">
+  <div class="proto-group">
+    <span class="proto-label">精确应用视口：</span>
+    <button class="proto-btn active" onclick="setVp('1640x960', this)">16" 3.5K 全屏 (1640×960)</button>
+    <button class="proto-btn" onclick="setVp('1280x720', this)">标准车机横屏 (1280×720)</button>
+    <button class="proto-btn" onclick="setVp('1080x960', this)">2/3 智慧分屏 (1080×960)</button>
+    <button class="proto-btn" onclick="setVp('540x960', this)">1/3 智慧分屏 (540×960)</button>
+  </div>
+  <div class="proto-group">
+    <span class="proto-label">页面：</span>
+    <button class="proto-btn active" id="btn-chat" onclick="showRoute('chat')">① 自适应座舱对话台</button>
+    <button class="proto-btn" id="btn-briefing" onclick="showRoute('briefing')">② 独立双栏通勤播报 (80dp大键)</button>
+  </div>
+  <div class="proto-group">
+    <button class="proto-btn" onclick="toggleIme(this)">⌨️ 模拟极拓软键盘弹起</button>
+    <button class="proto-btn" onclick="toggleMirror(this)">🌻 主/副驾槽位镜像 (V2.1)</button>
+    <button class="proto-btn" onclick="toggleTheme(this)">🌙 曜石黑 / 日间高对比</button>
+  </div>
+</div>
+
+<div class="stage-scaler" id="scaler">
+  <div class="car-bezel">
+    <div class="zeekr-os-top">
+      <div class="zeekr-battery-pill">⚡ 460 km &nbsp;|&nbsp; 89%</div>
+      <div style="color:#8A9AB2;">ZEEKR AI OS 7 · 极拓容器 (内部精确视口 <span id="vp-readout">1640 × 960</span>)</div>
+      <div>5G+ &nbsp; 蓝牙 &nbsp; 19:20</div>
+    </div>
+
+    <!-- EXACT Application Viewport -->
+    <div class="app-viewport" id="viewport" data-vp="1640x960">
+      <div class="app-body">
+        <!-- Canonical 5-Tab NavigationRail (Preserves TC09 & nav.tab.* 100%) -->
+        <nav class="nav-rail">
+          <div class="brand-badge">氪</div>
+          <button class="rail-item active" onclick="showRoute('chat')"><span>💬</span><span>对话</span></button>
+          <button class="rail-item"><span>🗂️</span><span>工作区</span></button>
+          <button class="rail-item"><span>🤖</span><span>智能体</span></button>
+          <button class="rail-item"><span>⏱️</span><span>自动化</span></button>
+          <button class="rail-item" onclick="showRoute('briefing')"><span>🧭</span><span>平台</span></button>
+        </nav>
+
+        <div class="route-host">
+          <!-- ROUTE 1: Budget-Driven Adaptive Chat -->
+          <div class="chat-tri-pane" id="route-chat">
+            <aside class="session-pane" id="session-pane">
+              <div class="search-box">🔍 搜索工作区或会话</div>
+              <div style="display:flex; justify-content:space-between; font-size:13px; color:var(--text-3); font-weight:600; padding:0 4px;">
+                <span>✦ 主工作区 · 78 个会话</span>
+                <span style="color:var(--accent); cursor:pointer;">＋ 新建</span>
+              </div>
+              <div class="session-list">
+                <div class="session-card active">
+                  <div class="session-title">极氪行程能耗与顺路补能查询</div>
+                  <div class="session-sub"><span>只读快照已同步 · 零唤醒</span><span>刚刚</span></div>
+                </div>
+                <div class="session-card">
+                  <div class="session-title">极氪每日签到 · 定时执行简报</div>
+                  <div class="session-sub"><span>连续签到 7 天</span><span>10:00</span></div>
+                </div>
+                <div class="session-card">
+                  <div class="session-title">车机音频协调器重构任务</div>
+                  <div class="session-sub"><span>1 项只读工作项待确认写权限</span><span>3小时前</span></div>
+                </div>
+                <div class="session-card">
+                  <div class="session-title">海外 AI 实用玩法晨间精选</div>
+                  <div class="session-sub"><span>已提炼 3 条一句话结论</span><span>昨天</span></div>
+                </div>
+              </div>
+            </aside>
+
+            <section class="chat-main">
+              <!-- 3-Tier Adaptive Single-Row Topbar -->
+              <header class="cockpit-topbar">
+                <div class="topbar-near">
+                  <button class="cbtn hide-on-compact" onclick="toggleSessions()" title="收起/展开会话栏">☰</button>
+                  <div class="session-pill">
+                    <div class="session-pill-title">极氪行程能耗与顺路补能查询 ▾</div>
+                    <div class="session-pill-sub">主工作区 · GPT-6.3 Astra</div>
+                  </div>
+                  <button class="cbtn primary" onclick="showRoute('briefing')">📻 <span class="hide-on-compact">通勤播报 (13)</span></button>
+                </div>
+                <div class="topbar-far">
+                  <button class="cbtn hide-on-split">↻ 刷新</button>
+                  <button class="cbtn hide-on-split">外观</button>
+                  <button class="cbtn hide-on-split">设置</button>
+                  <button class="cbtn" title="检查器与更多操作">⋯</button>
+                </div>
+              </header>
+
+              <div class="chat-timeline">
+                <div class="user-bubble">帮我汇总一下刚才这段通勤行程电耗，并找一个顺路空闲多的 800V 超充站。</div>
+
+                <article class="assistant-card">
+                  <div style="display:flex; justify-content:space-between; font-size:14px; color:var(--text-3);">
+                    <span><strong style="color:var(--text-1);">小氪助手</strong> · 刚刚</span>
+                    <span class="badge badge-ok">🔊 分句加密语音就绪</span>
+                  </div>
+
+                  <div class="tldr-box">
+                    本次通勤行驶 38.6 km，平均电耗 16.2 kWh/100km；顺路 2.4 km 处虹桥天地极充站当前空闲 6 枪。
+                  </div>
+
+                  <div class="table-wrap">
+                    <table class="data-table">
+                      <thead>
+                        <tr>
+                          <th>统计项</th>
+                          <th class="num">数值</th>
+                          <th>数据来源与新鲜度</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        <tr>
+                          <td><strong>本次行驶里程</strong></td>
+                          <td class="num">38.6 km</td>
+                          <td><span class="badge badge-ok">车辆行程快照 · 2 分钟前</span></td>
+                        </tr>
+                        <tr>
+                          <td><strong>本次消耗电量 / 均耗</strong></td>
+                          <td class="num">6.25 kWh · 16.2 kWh/100km</td>
+                          <td><span class="badge badge-ok">只读同步（休眠零唤醒）</span></td>
+                        </tr>
+                        <tr>
+                          <td><strong>表显续航达成率（估算）</strong></td>
+                          <td class="num">约 91%</td>
+                          <td style="color:var(--text-3); font-size:14px;">完整单程无补电 · 仅供参考</td>
+                        </tr>
+                      </tbody>
+                    </table>
+                  </div>
+
+                  <div class="nav-assist-card">
+                    <div>
+                      <div style="font-size:17px; font-weight:700;">⚡ 虹桥天地购物中心地下 B2 超充站</div>
+                      <div style="font-size:14px; color:var(--text-2); margin-top:3px;">距当前约 2.4 km · 实时空闲 6 / 8 枪（采样于 1 分钟前）</div>
+                    </div>
+                    <div style="display:flex; gap:8px; flex-wrap:wrap;">
+                      <button class="cbtn primary" onclick="alert('EVA 语音导航口令（已同时复制地点名）：\n\n“Hi EVA，导航去 虹桥天地超充站”\n\n提示：请通过车机原生 EVA 语音发起以使用 HUD 与领航辅助。')">🗣️ EVA 语音口令 + 复制</button>
+                      <button class="cbtn">🗺️ 极拓内地图</button>
+                    </div>
+                  </div>
+
+                  <div style="display:flex; gap:10px;">
+                    <button class="cbtn primary">🔊 朗读回复</button>
+                    <button class="cbtn">📋 复制</button>
+                  </div>
+                </article>
+              </div>
+
+              <!-- Driver-Near Left Push-to-Talk Composer -->
+              <div class="composer-wrap">
+                <div class="composer-bar">
+                  <button class="ptt-left-btn">🎙️ 语音输入</button>
+                  <input class="composer-input" placeholder="点左侧直接说话（离线自动加密暂存），或输入消息…" />
+                  <button class="cbtn">📎</button>
+                  <button class="cbtn primary">发送</button>
+                </div>
+              </div>
+            </section>
+
+            <!-- Right Context Deck (Only shown when W >= 1560dp so main stage >= 836dp!) -->
+            <aside class="deck-pane">
+              <div class="deck-card">
+                <div class="deck-head">
+                  <span>📻 今日通勤播报</span>
+                  <span>最近 24h · 13 条</span>
+                </div>
+                <div style="font-size:16px; font-weight:700;">01 · 极氪每日签到与晨检摘要</div>
+                <div style="font-size:13px; color:var(--text-3);">上次进度已按条目 ID 保存 · 倍速 1.25×</div>
+                <button class="cbtn primary" style="width:100%;" onclick="showRoute('briefing')">▶ 继续播报</button>
+              </div>
+
+              <div class="deck-card">
+                <div class="deck-head">
+                  <span>🚘 车辆只读快照</span>
+                  <span class="badge badge-ok">2 分钟前同步</span>
+                </div>
+                <div class="kpi-grid">
+                  <div>
+                    <div class="kpi-val">460<span class="kpi-unit">km</span></div>
+                    <div class="kpi-sub">表显续航 · SOC 89%</div>
+                  </div>
+                  <div>
+                    <div class="kpi-val">16.2</div>
+                    <div class="kpi-sub">本程均耗 kWh/100km</div>
+                  </div>
+                </div>
+                <button class="cbtn" style="width:100%;">🅿️ 本地加密记车位（B2-C08）</button>
+              </div>
+
+              <div class="deck-card">
+                <div class="deck-head">
+                  <span>📥 待处理提醒（驻车查看）</span>
+                  <span class="badge badge-amber">1 项待确认</span>
+                </div>
+                <div style="font-size:14px; color:var(--text-2); line-height:1.45;">
+                  工作项「音频协调器重构」请求写文件权限（需进详情查看完整上下文确认）。
+                </div>
+                <button class="cbtn" style="width:100%;">驻车查看工作项详情 →</button>
+              </div>
+            </aside>
+          </div>
+
+          <!-- ROUTE 2: Standalone Full-Width Dual-Pane Commute Briefing -->
+          <div class="briefing-workspace" id="route-briefing">
+            <div style="display:flex; justify-content:space-between; align-items:center;">
+              <div style="display:flex; align-items:center; gap:12px;">
+                <button class="cbtn" onclick="showRoute('chat')">← 返回</button>
+                <h2 style="font-size:22px;">今日通勤播报</h2>
+              </div>
+              <span class="badge badge-ok">🔊 分句神经语音 · 播放中保持常亮</span>
+            </div>
+
+            <div class="briefing-grid">
+              <div class="player-card">
+                <div>
+                  <div style="color:var(--accent); font-weight:700; font-size:16px;">01 / 13 · 定时任务（今日 10:00）</div>
+                  <h3 style="font-size:26px; margin-top:6px;">极氪每日签到执行成功</h3>
+                </div>
+
+                <!-- 80dp minimum touch targets preserved! -->
+                <div class="briefing-controls">
+                  <button class="bctrl-btn primary">暂停</button>
+                  <button class="bctrl-btn">语速 1.25x</button>
+                  <button class="bctrl-btn" disabled style="opacity:0.45;">上一条</button>
+                  <button class="bctrl-btn">下一条</button>
+                </div>
+
+                <!-- Static glanceable summary bullets (no auto-scrolling distraction while driving!) -->
+                <div class="static-summary">
+                  <div class="summary-bullet active">今日 10:00 自动签到已完成，当前连续签到 7 天。</div>
+                  <div class="summary-bullet">未触发额外抽奖或车辆远程控制指令，明日计划保持不变。</div>
+                </div>
+              </div>
+
+              <div class="queue-card">
+                <div style="display:flex; justify-content:space-between; font-size:14px; font-weight:700; color:var(--text-2); padding:2px 4px 6px;">
+                  <span>最近 24 小时待播队列（按稳定条目 ID 记忆进度）</span>
+                  <span>共 13 条</span>
+                </div>
+                <div class="q-row active">
+                  <div>
+                    <div style="font-size:16px; font-weight:700;">01 · 极氪每日签到执行成功</div>
+                    <div style="font-size:13px; color:var(--text-3); margin-top:2px;">今日 10:00 · 连续签到 7 天</div>
+                  </div>
+                  <span class="badge badge-ok">播报中</span>
+                </div>
+                <div class="q-row">
+                  <div>
+                    <div style="font-size:16px; font-weight:600;">02 · 编排器夜间自动化汇总</div>
+                    <div style="font-size:13px; color:var(--text-3); margin-top:2px;">今日 08:30 · 12 项任务已完成</div>
+                  </div>
+                  <span style="font-size:13px; color:var(--text-3);">未播</span>
+                </div>
+                <div class="q-row">
+                  <div>
+                    <div style="font-size:16px; font-weight:600;">03 · 策略风控巡检晨报</div>
+                    <div style="font-size:13px; color:var(--text-3); margin-top:2px;">今日 08:00 · 各项指标正常</div>
+                  </div>
+                  <span style="font-size:13px; color:var(--text-3);">未播</span>
+                </div>
+                <div class="q-row">
+                  <div>
+                    <div style="font-size:16px; font-weight:600;">04 · 1 项待处理工作项提醒</div>
+                    <div style="font-size:13px; color:var(--text-3); margin-top:2px;">仅语音提醒 · 需驻车确认</div>
+                  </div>
+                  <span class="badge badge-amber">待驻车查看</span>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Compact 1/3 Split Bottom Navigation Bar (5 Canonical Tabs) -->
+      <nav class="bottom-nav">
+        <button class="bnav-item active" onclick="showRoute('chat')"><span>💬</span><span>对话</span></button>
+        <button class="bnav-item"><span>🗂️</span><span>工作区</span></button>
+        <button class="bnav-item"><span>🤖</span><span>智能体</span></button>
+        <button class="bnav-item"><span>⏱️</span><span>自动化</span></button>
+        <button class="bnav-item" onclick="showRoute('briefing')"><span>🧭</span><span>平台</span></button>
+      </nav>
+
+      <!-- Simulated Jituo Software IME -->
+      <div class="ime-simulator">
+        <div style="width:100%; display:flex; justify-content:space-between; font-size:14px;">
+          <span>拼音候选：1. 极氪 &nbsp; 2. 极充站 &nbsp; 3. 行程能耗 &nbsp; 4. 通勤播报</span>
+          <span style="cursor:pointer; color:#18D2C4;" onclick="document.getElementById('viewport').classList.remove('ime-open')">▼ 收起键盘</span>
+        </div>
+        <div class="ime-keys">
+          <div class="ime-key">Q</div><div class="ime-key">W</div><div class="ime-key">E</div><div class="ime-key">R</div><div class="ime-key">T</div>
+          <div class="ime-key">Y</div><div class="ime-key">U</div><div class="ime-key">I</div><div class="ime-key">O</div><div class="ime-key">P</div>
+          <div class="ime-key">A</div><div class="ime-key">S</div><div class="ime-key">D</div><div class="ime-key">F</div><div class="ime-key">G</div>
+          <div class="ime-key">H</div><div class="ime-key">J</div><div class="ime-key">K</div><div class="ime-key">L</div><div class="ime-key">发送</div>
+        </div>
+      </div>
+    </div>
+
+    <div class="zeekr-os-dock">
+      <span>🚗 车辆</span>
+      <span>‹ 23.0° ›</span>
+      <span>🧭 导航 &nbsp; 🐱 极拓 &nbsp; 📷 360° &nbsp; ⊞ 应用</span>
+      <span>‹ 23.0° ›</span>
+      <span>💺 &nbsp; 🔊</span>
+    </div>
+  </div>
+</div>
+
+<script>
+  function fitStage() {
+    const scaler = document.getElementById('scaler');
+    const bezelWidth = scaler.firstElementChild.offsetWidth;
+    const avail = window.innerWidth - 28;
+    const s = avail < bezelWidth ? avail / bezelWidth : 1;
+    scaler.style.transform = s < 1 ? `scale(${s})` : 'none';
+  }
+  window.addEventListener('resize', fitStage);
+  window.addEventListener('load', fitStage);
+
+  function setVp(vp, btn) {
+    const el = document.getElementById('viewport');
+    el.setAttribute('data-vp', vp);
+    document.getElementById('vp-readout').textContent = vp.replace('x', ' × ');
+    btn.parentElement.querySelectorAll('.proto-btn').forEach(b => b.classList.remove('active'));
+    btn.classList.add('active');
+    requestAnimationFrame(fitStage);
+  }
+  function showRoute(route) {
+    document.getElementById('route-chat').style.display = route === 'chat' ? 'flex' : 'none';
+    document.getElementById('route-briefing').style.display = route === 'briefing' ? 'flex' : 'none';
+    document.getElementById('btn-chat').classList.toggle('active', route === 'chat');
+    document.getElementById('btn-briefing').classList.toggle('active', route === 'briefing');
+  }
+  function toggleIme(btn) {
+    const el = document.getElementById('viewport');
+    el.classList.toggle('ime-open');
+    btn.classList.toggle('active', el.classList.contains('ime-open'));
+  }
+  function toggleMirror(btn) {
+    const el = document.getElementById('viewport');
+    el.classList.toggle('mirrored');
+    btn.classList.toggle('active', el.classList.contains('mirrored'));
+  }
+  function toggleTheme(btn) {
+    const cur = document.documentElement.getAttribute('data-theme');
+    const next = cur === 'light' ? 'dark' : 'light';
+    document.documentElement.setAttribute('data-theme', next);
+    btn.classList.toggle('active', next === 'light');
+  }
+  function toggleSessions() {
+    const el = document.getElementById('session-pane');
+    el.style.display = el.style.display === 'none' ? '' : 'none';
+  }
+</script>
+</body>
+</html>
