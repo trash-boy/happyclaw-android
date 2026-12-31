@@ -11,7 +11,7 @@ import org.junit.Test
 /** Ports Apple's initial-load/count/failure isolation and demo memory AppStore cases. */
 @OptIn(ExperimentalCoroutinesApi::class)
 class PlatformStoreTest {
-    private class Fake : AppService {
+    internal class Fake : AppService {
         val calls = mutableMapOf<String, Int>()
         val failures = mutableMapOf<String, Exception>()
         var gate: suspend (String) -> Unit = {}
