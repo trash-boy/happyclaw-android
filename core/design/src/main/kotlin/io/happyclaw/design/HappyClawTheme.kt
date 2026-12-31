@@ -286,9 +286,14 @@ data class HappyClawColorTokens(
             }
     }
 
+    val onAccent: Color
+        get() = when {
+            isDark && accent == CockpitTokens.accent -> CockpitTokens.onAccent
+            isDark && accent == Color(0xFFF4F4F5) -> Color(0xFF0C0C0E)
+            else -> Color.White
+        }
+
     fun colorScheme(): ColorScheme {
-        // Match HappyClawPalette.onAccent, including the dark monochrome exception.
-        val onAccent = if (isDark && accent == Color(0xFFF4F4F5)) Color(0xFF0C0C0E) else Color.White
         val base = if (isDark) darkColorScheme() else lightColorScheme()
         return base.copy(
             primary = accent,
@@ -346,21 +351,23 @@ fun HappyClawTheme(
     val accent =
         preferences.brandAccentPreset.hex?.let { Color(android.graphics.Color.parseColor(it)) }
             ?: tokens.accent
+    val colors = tokens.copy(accent = accent, accentSoft = accent.copy(alpha = if (dark) .18f else .13f))
+    val font = when (preferences.fontFamily) {
+        HCFontFamily.system -> FontFamily.Default
+        HCFontFamily.rounded -> FontFamily(android.graphics.Typeface.create("sans-serif-rounded", android.graphics.Typeface.NORMAL))
+        HCFontFamily.serif -> FontFamily.Serif
+        HCFontFamily.mono -> FontFamily.Monospace
+    }
+    val scale = preferences.textSize.multiplier.toFloat()
+    val typography = remember(font, scale, carMode) { happyClawTypography(font, scale, carMode) }
     CompositionLocalProvider(
         LocalCarMode provides carMode,
-        LocalHappyClawTokens provides tokens.copy(accent = accent, accentSoft = accent.copy(alpha = if (dark) .18f else .13f)),
+        LocalHappyClawTokens provides colors,
         LocalHappyClawBrandAccent provides accent,
+        LocalCockpitColors provides CockpitTokens.resolve(colors, carMode),
+        LocalCockpitTypography provides remember(font, scale) { CockpitTypography(font, scale) },
     ) {
-        val font = when (preferences.fontFamily) {
-            HCFontFamily.system -> FontFamily.Default
-            HCFontFamily.rounded -> FontFamily(android.graphics.Typeface.create("sans-serif-rounded", android.graphics.Typeface.NORMAL))
-            HCFontFamily.serif -> FontFamily.Serif
-            HCFontFamily.mono -> FontFamily.Monospace
-        }
-        val typography = remember(font, preferences.textSize, carMode) {
-            happyClawTypography(font, preferences.textSize.multiplier.toFloat(), carMode)
-        }
-        MaterialTheme(colorScheme = tokens.copy(accent = accent, accentSoft = accent.copy(alpha = if (dark) .18f else .13f)).colorScheme(), typography = typography,
+        MaterialTheme(colorScheme = colors.colorScheme(), typography = typography,
             shapes = Shapes(extraSmall = RoundedCornerShape(8.dp), small = RoundedCornerShape(12.dp),
                 medium = RoundedCornerShape(12.dp), large = RoundedCornerShape(24.dp), extraLarge = RoundedCornerShape(28.dp)), content = content)
     }
