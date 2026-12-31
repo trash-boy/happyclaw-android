@@ -6,10 +6,10 @@ import android.media.AudioManager
 import androidx.lifecycle.DefaultLifecycleObserver
 import androidx.lifecycle.LifecycleOwner
 import io.happyclaw.domain.CarBriefingItem
-import kotlinx.coroutines.CoroutineScope
+import io.happyclaw.kit.rethrowIfCancellation
+import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.isActive
 
 internal interface BriefingAudioFocus {
     fun request(onLoss: () -> Unit): Boolean
@@ -55,6 +55,7 @@ internal class CarBriefingPlayer(
     private val items: List<CarBriefingItem>,
     private val scope: CoroutineScope,
     private val focus: BriefingAudioFocus,
+    private val media: BriefingMediaSession? = null,
     createEngine: () -> ReplySpeechEngine,
 ) : DefaultLifecycleObserver {
     private val playback = MutableStateFlow(BriefingPlayback())
@@ -63,15 +64,57 @@ internal class CarBriefingPlayer(
     private var disposed = false
     private var background = false
 
-    fun toggle() {
+    private var generation = 0L
+    private var session: AutoCloseable? = null
+    private var lifetime: Job? = null
+
+    fun toggle() = if (state.value.playing) pause() else start()
+
+    private fun start() {
         val current = state.value
-        if (current.playing) return pause()
-        if (items.isEmpty() || disposed || background || !scope.isActive) return
-        if (!runCatching { focus.request { pause() } }.getOrDefault(false)) {
+        if (current.playing || items.isEmpty() || disposed || background || !scope.isActive) return
+        val token = ++generation
+        val granted = try {
+            focus.request { if (token == generation) pause() }
+        } catch (e: Exception) {
+            e.rethrowIfCancellation()
+            false
+        }
+        if (!granted) {
             playback.value = current.copy(error = R.string.briefing_focus_unavailable)
             return
         }
+        lifetime = scope.launch(start = CoroutineStart.UNDISPATCHED) {
+            try { awaitCancellation() }
+            finally { if (token == generation) pause() }
+        }
         play(if (current.completed) 0 else current.index)
+        if (token != generation) return // TTS may fail synchronously.
+        try {
+            val opened = media?.activate { command ->
+                if (token == generation && !disposed && scope.isActive) dispatch(command)
+            }
+            if (token == generation) session = opened else opened?.close()
+        } catch (cancelled: CancellationException) {
+            if (token == generation) pause()
+            throw cancelled
+        } catch (_: RuntimeException) {
+            // Some hosts deny media sessions. Keep the on-screen controls usable.
+        }
+    }
+
+    private fun dispatch(command: BriefingCommand) {
+        when (command) {
+            BriefingCommand.Play -> start()
+            BriefingCommand.Pause -> pause()
+            BriefingCommand.PlayPause -> toggle()
+            BriefingCommand.Next -> next()
+            BriefingCommand.Previous -> previous()
+            BriefingCommand.Stop -> {
+                pause()
+                playback.value = BriefingPlayback(rate = state.value.rate)
+            }
+        }
     }
 
     fun previous() = select(state.value.index - 1)
@@ -94,7 +137,9 @@ internal class CarBriefingPlayer(
     private fun play(index: Int) {
         val rate = state.value.rate
         playback.value = BriefingPlayback(index, playing = true, rate = rate)
-        speech.play(index.toString(), items[index].speech, rate) {
+        val text = items[index].speech
+        if (text.isBlank()) return pause(R.string.reply_speech_unavailable)
+        speech.play(index.toString(), text, rate, onCancelled = { pause() }) {
             if (index < items.lastIndex) play(index + 1)
             else pause(completed = true)
         }
@@ -102,9 +147,19 @@ internal class CarBriefingPlayer(
 
     private fun pause(error: Int? = null, completed: Boolean = false) {
         if (!state.value.playing) return
+        generation++
         playback.value = state.value.copy(playing = false, completed = completed, error = error)
-        speech.stop()
-        runCatching { focus.abandon() }
+        lifetime?.cancel()
+        lifetime = null
+        val retired = session
+        session = null
+        try {
+            retired.use { speech.stop() }
+        } catch (e: Exception) {
+            e.rethrowIfCancellation()
+        } finally {
+            try { focus.abandon() } catch (e: Exception) { e.rethrowIfCancellation() }
+        }
     }
 
     override fun onResume(owner: LifecycleOwner) { background = false }

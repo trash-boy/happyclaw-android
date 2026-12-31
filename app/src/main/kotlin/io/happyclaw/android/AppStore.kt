@@ -4,12 +4,15 @@ import io.happyclaw.domain.*
 import io.happyclaw.kit.*
 import java.io.Closeable
 import java.io.IOException
+import java.time.Instant
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import kotlinx.coroutines.*
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.sync.withPermit
 
 /** Resource-backed errors keep state tests independent of Context and all UI copy localizable. */
 data class AppMessage(val resource: Int, val detail: String? = null)
@@ -78,6 +81,8 @@ class AppStore(
     private var networkRevision = 0L
     private var wasSuspended = false
     private val refreshJobs = mutableMapOf<AppTab, Job>()
+    private var workspaceRefreshNeedsSession = false
+    private var workspaceDirectoryLimited = false
 
     private var vault: VaultStore? = null
     fun vaultStore(): VaultStore = vault ?: VaultStore(checkNotNull(if (state.value.isDemo) object : VaultService {} else service), sessionScope, state.value.isDemo,
@@ -91,7 +96,13 @@ class AppStore(
         unauthorized = { expire(R.string.login_expired) }, onMutation = { persistSnapshot() }, clockMs = streamClock, text = text)
 
     val platforms = PlatformStore({ service }, { sessionScope }, { state.value }, { block -> mutableState.update(block) },
-        unauthorized = { expire(R.string.login_expired) }, clock = streamClock, refreshWorkspaces = { refresh(AppTab.workspaces) })
+        unauthorized = { expire(R.string.login_expired) }, clock = streamClock,
+        refreshWorkspaces = { refresh(AppTab.workspaces, userInitiated = false, inboxOnly = true) },
+        pendingWorkspaceRefresh = { refreshJobs[AppTab.workspaces] },
+        cancelWorkspaceRefresh = { job ->
+            if (refreshJobs[AppTab.workspaces] == job && !workspaceRefreshNeedsSession) job.cancel()
+        },
+        workspaceDirectoryLimited = { workspaceDirectoryLimited })
 
     init {
         networkMonitor?.let { monitor ->
@@ -134,6 +145,8 @@ class AppStore(
         refreshJobs.clear()
         retryJob = null
         wasSuspended = false
+        workspaceRefreshNeedsSession = false
+        workspaceDirectoryLimited = false
         platforms.reset()
         workflows.reset()
         val old = service
@@ -233,10 +246,15 @@ class AppStore(
     }
 
     /** Revalidate the current identity without retiring its shell, drafts, or paginated history. */
-    private fun retrySavedSession(): Job? {
-        if (retryJob?.isActive == true) return retryJob
+    private fun retrySavedSession(inboxOnly: Boolean = false): Job? {
+        if (retryJob?.isActive == true) {
+            if (!inboxOnly) workspaceRefreshNeedsSession = true
+            return retryJob
+        }
         val saved = activeCredentials ?: return null
         val client = service ?: return null
+        // Offline validation precedes the workspace refresh. A chat request can join either phase.
+        workspaceRefreshNeedsSession = !inboxOnly
         return sessionScope.launch {
             try {
                 val user = validateSavedSession(client)
@@ -252,7 +270,7 @@ class AppStore(
                 ensureActive()
                 activeCredentials = verified
                 mutableState.update { it.copy(currentUser = user, connection = ConnectionState.connected, offline = false, banner = null) }
-                bootstrap(verified)
+                bootstrap(verified, inboxOnly = !workspaceRefreshNeedsSession)
             } catch (e: CancellationException) { throw e }
             catch (e: Exception) { e.rethrowIfCancellation();
                 ensureActive()
@@ -385,7 +403,7 @@ class AppStore(
         bootstrap(saved)
     }
 
-    private fun bootstrap(saved: ServerCredentials) {
+    private fun bootstrap(saved: ServerCredentials, inboxOnly: Boolean = false) {
         socketFactory?.let { factory ->
             sessionScope.launch {
                 try {
@@ -399,7 +417,7 @@ class AppStore(
                 }
             }
         }
-        refresh(AppTab.workspaces)
+        refresh(AppTab.workspaces, userInitiated = false, inboxOnly = inboxOnly)
     }
 
     fun selectTab(tab: AppTab) {
@@ -431,12 +449,16 @@ class AppStore(
         recoverConnection(networkChanged = false)
     }
 
-    fun refresh(tab: AppTab = state.value.selectedTab, userInitiated: Boolean = false): Job? {
-        if (state.value.offline) return retrySavedSession()
+    fun refresh(tab: AppTab = state.value.selectedTab, userInitiated: Boolean = false): Job? =
+        refresh(tab, userInitiated, inboxOnly = false)
+
+    private fun refresh(tab: AppTab, userInitiated: Boolean, inboxOnly: Boolean): Job? {
+        if (state.value.offline) return retrySavedSession(inboxOnly)
         if (state.value.isDemo || state.value.connection != ConnectionState.connected) return null
         val client = service ?: return null
         val key = if (tab == AppTab.chat) AppTab.workspaces else tab
         refreshJobs[key]?.takeIf { it.isActive }?.let { job ->
+            if (key == AppTab.workspaces && !inboxOnly) workspaceRefreshNeedsSession = true
             if (userInitiated) mutableState.update { it.copy(refreshingTabs = it.refreshingTabs + key) }
             // Workspace sync may have failed after the overview started. Its own job coalesces retries.
             if (key == AppTab.platform && state.value.refreshFailed) refresh(AppTab.workspaces)
@@ -464,15 +486,57 @@ class AppStore(
                         val result = client.workspaces()
                         ensureActive()
                         var sessionError: Exception? = null
-                        val sessions = result.sessionsByWorkspace ?: result.workspaces.associate { ws ->
-                            val list = try { client.sessions(ws.jid) }
-                            catch (e: CancellationException) { throw e }
-                            catch (e: HappyClawApiError.Unauthorized) { throw e }
-                            catch (e: Exception) { e.rethrowIfCancellation(); sessionError = e; state.value.data.sessionsByWorkspace[ws.jid].orEmpty() }
-                            ws.jid to list
+                        var limitedDirectory = false
+                        val fetchedSessions: Map<String, List<SessionInfo>>?
+                        if (result.sessionsByWorkspace != null) {
+                            fetchedSessions = null
+                        } else if (!workspaceRefreshNeedsSession) {
+                            val cached = state.value.data.sessionsByWorkspace
+                            val targets = result.workspaces.sortedByDescending { ws -> workspaceActivity(ws, cached[ws.jid]) }
+                                .take(INBOX_SESSIONS)
+                            val permits = Semaphore(4)
+                            val initial = coroutineScope {
+                                targets.map { ws -> async {
+                                    permits.withPermit { fetchWorkspaceSessions(client, ws.jid) }
+                                } }.awaitAll()
+                            }
+                            val collected = mutableMapOf<String, List<SessionInfo>>()
+                            for ((jid, list, error) in initial) {
+                                if (error != null) sessionError = error
+                                if (list != null) collected[jid] = list
+                            }
+                            ensureActive()
+                            if (workspaceRefreshNeedsSession) {
+                                // A regular refresh joined while the bounded inbox fallback was in flight.
+                                val attempted = targets.mapTo(mutableSetOf()) { it.jid }
+                                for (ws in result.workspaces) {
+                                    if (ws.jid in attempted) continue
+                                    val (jid, list, error) = fetchWorkspaceSessions(client, ws.jid)
+                                    if (error != null) sessionError = error
+                                    if (list != null) collected[jid] = list
+                                }
+                            } else if (result.workspaces.size > targets.size) {
+                                limitedDirectory = true
+                            }
+                            fetchedSessions = collected
+                        } else {
+                            val collected = mutableMapOf<String, List<SessionInfo>>()
+                            for (ws in result.workspaces) {
+                                val (jid, list, error) = fetchWorkspaceSessions(client, ws.jid)
+                                if (error != null) sessionError = error
+                                collected[jid] = list ?: state.value.data.sessionsByWorkspace[ws.jid].orEmpty()
+                            }
+                            fetchedSessions = collected
                         }
                         ensureActive()
+                        workspaceDirectoryLimited = limitedDirectory
                         mutableState.update { old ->
+                            val sessions = result.sessionsByWorkspace ?: buildMap {
+                                for (w in result.workspaces) {
+                                    val list = fetchedSessions?.get(w.jid) ?: old.data.sessionsByWorkspace[w.jid]
+                                    if (list != null) put(w.jid, list)
+                                }
+                            }
                             val ws = result.workspaces.firstOrNull { it.jid == old.data.selectedWorkspaceJid } ?: result.workspaces.firstOrNull()
                             val sid = sessions[ws?.jid]?.firstOrNull { it.id == old.data.selectedSessionId } ?: sessions[ws?.jid]?.firstOrNull()
                             old.copy(refreshFailed = sessionError != null, banner = sessionError?.let { errorMessage(it) }, data = old.data.copy(workspaces = result.workspaces, sessionsByWorkspace = sessions,
@@ -498,7 +562,7 @@ class AppStore(
                     else -> Unit
                 }
                 persistSnapshot()
-                if (key == AppTab.workspaces) workflows.loadSession()
+                if (key == AppTab.workspaces && workspaceRefreshNeedsSession) workflows.loadSession()
             } catch (e: CancellationException) { throw e }
             catch (e: HappyClawApiError.UnsupportedEndpoint) {
                 ensureActive()
@@ -514,12 +578,28 @@ class AppStore(
                 cleanup(currentCoroutineContext()[Job])
             }
         }.also { job ->
+            // Inbox reads pages under its own budget. Only a regular refresh needs full chat hydration.
+            if (key == AppTab.workspaces) workspaceRefreshNeedsSession = !inboxOnly
             refreshJobs[key] = job
             // A coroutine cancelled before its first dispatch never enters its finally block.
             job.invokeOnCompletion { cleanup(job) }
             job.start()
         }
     }
+
+    private fun workspaceActivity(ws: WorkspaceGroup, cached: List<SessionInfo>?): Instant {
+        val fromWorkspace = activityTime(ws.lastMessageTime ?: ws.addedAt)
+        val fromSessions = cached?.maxOfOrNull {
+            activityTime(it.lastActiveAt ?: it.latestMessage?.timestamp ?: it.createdAt)
+        } ?: Instant.MIN
+        return maxOf(fromWorkspace, fromSessions)
+    }
+
+    private suspend fun fetchWorkspaceSessions(client: AppService, jid: String): Triple<String, List<SessionInfo>?, Exception?> = try {
+        Triple(jid, client.sessions(jid), null)
+    } catch (e: CancellationException) { throw e }
+    catch (e: HappyClawApiError.Unauthorized) { throw e }
+    catch (e: Exception) { e.rethrowIfCancellation(); Triple(jid, null, e) }
 
     private fun persistSnapshot() {
         val saved = activeCredentials ?: return

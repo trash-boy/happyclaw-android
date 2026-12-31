@@ -2,8 +2,30 @@ package io.happyclaw.android
 
 import io.happyclaw.domain.*
 import io.happyclaw.kit.*
+import java.time.Instant
+import java.time.OffsetDateTime
+import java.time.format.DateTimeParseException
 import java.util.UUID
 import kotlinx.coroutines.*
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
+
+private const val INBOX_AUTOMATIONS = 8
+internal const val INBOX_SESSIONS = 12
+private const val INBOX_TRACES_PER_SESSION = 2
+private const val INBOX_BUDGET_MS = 8_000L
+
+internal fun activityTime(value: String?): Instant = try {
+    if (value == null) Instant.MIN else OffsetDateTime.parse(value).toInstant()
+} catch (_: DateTimeParseException) {
+    Instant.MIN
+}
+
+internal data class BriefingResult(
+    val items: List<CarBriefingItem>,
+    val partial: Boolean = false,
+    val error: AppMessage? = null,
+)
 
 data class PlatformState(
     val memories: List<WorkspaceMemoryItem> = emptyList(),
@@ -11,6 +33,7 @@ data class PlatformState(
     val versions: Map<String, MemoryVersionPage> = emptyMap(),
     val workDetails: Map<String, WorkItem> = emptyMap(),
     val runs: Map<String, List<AutomationRunRecord>> = emptyMap(),
+    val inboxLimited: Boolean = false,
     val readyMemories: Set<String> = emptySet(),
     val mcp: List<McpServerItem> = emptyList(),
     val plugins: List<PluginItem> = emptyList(),
@@ -46,6 +69,9 @@ class PlatformStore(
     private val unauthorized: suspend () -> Unit,
     private val clock: () -> Long = System::currentTimeMillis,
     private val refreshWorkspaces: () -> Job? = { null },
+    private val pendingWorkspaceRefresh: () -> Job? = { null },
+    private val cancelWorkspaceRefresh: (Job) -> Unit = { it.cancel() },
+    private val workspaceDirectoryLimited: () -> Boolean = { false },
 ) {
     private val jobs = mutableMapOf<String, Job>()
     private val freshness = mutableMapOf<String, Long>()
@@ -212,57 +238,153 @@ class PlatformStore(
             edit { it.copy(runs = it.runs + (id to it.runs[id].orEmpty().map { r -> if (r.id in unread) r.copy(readAt = java.time.Instant.now().toString()) else r })) }
         }
     }
-    /** Join the hub's in-flight refresh, then freeze one playlist even if socket events arrive. */
-    internal suspend fun commuteBriefing(): List<CarBriefingItem> {
+    /** Join the hub's refresh and freeze one playlist for the trip. */
+    internal suspend fun commuteBriefing(force: Boolean = false): BriefingResult {
         val identity = state().identity
-        if (!state().offline) {
-            val pending = jobs["inbox"] ?: if ("inbox" !in state().platform.completed) inbox() else null
-            pending?.join()
-        }
+        val fresh = freshness["inbox"]?.let { clock() - it in 0L until 30_000L } == true
+        val shared = jobs["inbox"]?.takeIf { it.isActive }
+        val pending = shared ?: if (force || (!state().offline && !fresh)) inbox(force) else null
+        pending?.awaitRead(owned = shared == null)
         val snapshot = state()
-        if (identity != snapshot.identity) return emptyList()
-        val queue = withContext(Dispatchers.Default) { snapshot.briefingItems() }
-        return if (identity == state().identity) queue else emptyList()
+        if (snapshot.identity != identity) throw CancellationException("Briefing identity changed")
+        val items = withContext(Dispatchers.Default) { snapshot.briefingItems() }
+        if (state().identity != identity) throw CancellationException("Briefing identity changed")
+        val failed = snapshot.offline || "inbox" in snapshot.platform.errors
+        return BriefingResult(items, partial = snapshot.platform.inboxLimited || (failed && items.isNotEmpty()),
+            error = if (failed && items.isEmpty()) AppMessage(R.string.briefing_failed) else null)
+    }
+
+    // Command jobs live in the session scope. Retire only reads started by this scan on timeout.
+    private suspend fun Job.awaitRead(owned: Boolean, cancelOwned: (Job) -> Unit = { it.cancel() }) {
+        try {
+            join()
+            if (isCancelled) throw CancellationException("Inbox read cancelled")
+        } finally {
+            if (owned && !currentCoroutineContext().isActive) cancelOwned(this)
+        }
+    }
+
+    private fun inboxFailed() = edit { it.copy(errors = it.errors + ("inbox" to AppMessage(R.string.request_failed))) }
+
+    private suspend fun inboxRead(block: suspend () -> Unit) {
+        try {
+            block()
+        } catch (e: HappyClawApiError.UnsupportedEndpoint) {
+            currentCoroutineContext().ensureActive()
+            update { it.copy(workflow = it.workflow.copy(unsupported = it.workflow.unsupported + e.capability)) }
+        } catch (e: HappyClawApiError.Unauthorized) {
+            throw e
+        } catch (e: Exception) {
+            e.rethrowIfCancellation()
+            currentCoroutineContext().ensureActive()
+            inboxFailed()
+        }
     }
 
     fun inbox(force: Boolean = false) = command("inbox") {
-        if (!state().isDemo) refreshWorkspaces()?.join()
-        load(PlatformDestination.workItems, force)?.join()
-        if (!state().isDemo) {
-            try {
-                val values = fetch { it.automations() }
+        freshness.remove("inbox")
+        edit { it.copy(inboxLimited = false) }
+        val complete = withTimeoutOrNull(INBOX_BUDGET_MS) {
+            val recovering = state().offline
+            if (recovering) {
+                refreshWorkspaces()?.awaitRead(owned = false) // Revalidate the saved identity first.
+                if (state().offline) return@withTimeoutOrNull false
+            }
+            val permits = Semaphore(4)
+            listOf(
+                async {
+                    val key = ServerCapability.workItems.name
+                    val shared = jobs[key]?.isActive == true
+                    load(PlatformDestination.workItems, force)?.awaitRead(owned = !shared)
+                    if (key in state().platform.errors) inboxFailed()
+                },
+                async { scanAutomations(permits) },
+                async { if (!state().isDemo) scanSessions(permits, recovering) },
+            ).awaitAll()
+            true
+        }
+        if (complete != true) inboxFailed()
+        else if ("inbox" !in state().platform.errors) freshness["inbox"] = clock()
+    }
+
+    private suspend fun scanAutomations(permits: Semaphore) = coroutineScope {
+        if (!state().isDemo) inboxRead {
+            val before = state().data.automations
+            val revisions = runRevisions.toMap()
+            val values = fetch { it.automations() }
+            // Concurrent edits and deletions own the newer directory.
+            if (state().data.automations === before && revisions == runRevisions) {
                 update { it.copy(data = it.data.copy(automations = values)) }
-            } catch (e: HappyClawApiError.UnsupportedEndpoint) {
-                currentCoroutineContext().ensureActive()
-                update { it.copy(workflow = it.workflow.copy(unsupported = it.workflow.unsupported + e.capability)) }
             }
         }
-        for (automation in state().data.automations) runs(automation.id)?.join()
-        // Bound parallel session/trace reads while preserving existing paginated messages.
-        val addresses = state().data.sessionsByWorkspace.flatMap { (ws, sessions) -> sessions.map { ws to it.id } }
-        for (batch in addresses.chunked(4)) coroutineScope {
-            val results = batch.map { (ws, sid) -> async {
-                if (state().isDemo) return@async true
-                try {
-                    val key = SessionAddress.runtimeJid(ws, sid)
-                    val page = fetch { it.messages(ws, sid, null) }
-                    val traces = mutableMapOf<String, TurnTraceData>()
-                    for (message in page.messages.asReversed()) {
-                        if (message.isHiddenFollowUpInTimeline) continue
-                        if (!message.isFromMe) break
-                        val turn = message.turnId
-                        if (message.hasTrace == true && turn != null && ServerCapability.turnTraces !in state().workflow.unsupported) {
-                            try { traces["$key:$turn"] = fetch { it.trace(key, turn) } }
-                            catch (e: HappyClawApiError.UnsupportedEndpoint) { currentCoroutineContext().ensureActive(); update { it.copy(workflow = it.workflow.copy(unsupported = it.workflow.unsupported + e.capability)) } }
-                        }
-                    }
-                    update { current -> val chat = current.workflow.chats[key] ?: ChatSessionState(); current.copy(workflow = current.workflow.copy(chats = current.workflow.chats + (key to chat.copy(messages = mergeMessageLists(page.messages, chat.messages), hasMore = page.hasMore || chat.hasMore)), traces = current.workflow.traces + traces)) }
-                    true
-                } catch (e: CancellationException) { throw e }
-                catch (e: HappyClawApiError.Unauthorized) { throw e }
-                catch (_: Exception) { currentCoroutineContext().ensureActive(); false }
-            } }.awaitAll()
-            if (results.any { !it }) edit { it.copy(errors = it.errors + ("inbox" to AppMessage(R.string.request_failed))) }
+        val recent = state().data.automations.sortedByDescending { activityTime(it.lastRunAt) }.distinctBy { it.id }
+        if (recent.size > INBOX_AUTOMATIONS) edit { it.copy(inboxLimited = true) }
+        recent.take(INBOX_AUTOMATIONS).map { task -> async {
+            permits.withPermit {
+                if (ServerCapability.automationRuns in state().workflow.unsupported ||
+                    state().data.automations.none { it.id == task.id }) return@withPermit
+                val key = "runs:${task.id}"
+                val shared = jobs[key]?.isActive == true
+                runs(task.id)?.awaitRead(owned = !shared)
+                if (key in state().platform.errors) inboxFailed()
+            }
+        } }.awaitAll()
+    }
+
+    private suspend fun scanSessions(permits: Semaphore, recovering: Boolean) = coroutineScope {
+        // Successful revalidation starts a separate workspace sync. It may already have finished.
+        val shared = pendingWorkspaceRefresh()?.takeIf { it.isActive }
+        if (shared != null) shared.awaitRead(owned = false)
+        else if (!recovering) refreshWorkspaces()?.awaitRead(owned = true, cancelOwned = cancelWorkspaceRefresh)
+        if (state().refreshFailed) inboxFailed()
+        if (workspaceDirectoryLimited()) edit { it.copy(inboxLimited = true) }
+        val recent = state().data.sessionsByWorkspace.flatMap { (ws, sessions) -> sessions.map { ws to it } }
+            .sortedByDescending { (_, session) ->
+                activityTime(session.lastActiveAt ?: session.latestMessage?.timestamp ?: session.createdAt)
+            }.distinctBy { (ws, session) -> ws to session.id }
+        if (recent.size > INBOX_SESSIONS) edit { it.copy(inboxLimited = true) }
+        recent.take(INBOX_SESSIONS).map { (ws, session) -> async {
+            permits.withPermit { inboxRead { readInboxSession(ws, session.id) } }
+        } }.awaitAll()
+    }
+
+    private suspend fun readInboxSession(ws: String, sid: String) {
+        val key = SessionAddress.runtimeJid(ws, sid)
+        val before = state().workflow.chats[key]?.messages
+        fun current() = state().data.sessionsByWorkspace[ws]?.any { it.id == sid } == true &&
+            state().workflow.chats[key]?.messages === before
+        if (!current()) return
+        val page = fetch { it.messages(ws, sid, null) }
+        if (!current()) return
+        update { app ->
+            val chat = app.workflow.chats[key] ?: ChatSessionState()
+            val merged = chat.copy(messages = mergeMessageLists(page.messages, chat.messages), hasMore = page.hasMore || chat.hasMore)
+            app.copy(workflow = app.workflow.copy(chats = app.workflow.chats + (key to merged)))
+        }
+        // Bound trace fan-out even for a page full of consecutive assistant messages.
+        if (ServerCapability.turnTraces in state().workflow.unsupported) return
+        val messages = state().workflow.chats[key]?.messages ?: page.messages
+        val missing = messages.asReversed().asSequence()
+            .filterNot { it.isHiddenFollowUpInTimeline }
+            .takeWhile { it.isFromMe }
+            .filter { it.hasTrace == true }
+            .mapNotNull { it.turnId }
+            .distinct()
+            .filter { "$key:$it" !in state().workflow.traces }
+            .toList()
+        for (turn in missing.take(INBOX_TRACES_PER_SESSION)) {
+            val traceKey = "$key:$turn"
+            if (ServerCapability.turnTraces in state().workflow.unsupported || traceKey in state().workflow.traces) continue
+            val trace = fetch { it.trace(key, turn) }
+            update { app ->
+                if (app.data.sessionsByWorkspace[ws]?.any { it.id == sid } != true ||
+                    app.workflow.chats[key]?.messages?.any { it.turnId == turn } != true || traceKey in app.workflow.traces) app
+                else app.copy(workflow = app.workflow.copy(traces = app.workflow.traces + (traceKey to trace)))
+            }
+        }
+        if (ServerCapability.turnTraces !in state().workflow.unsupported &&
+            missing.drop(INBOX_TRACES_PER_SESSION).any { "$key:$it" !in state().workflow.traces }) {
+            edit { it.copy(inboxLimited = true) }
         }
     }
     fun toggle(item: SkillItem) = command("skill:${item.id}") {

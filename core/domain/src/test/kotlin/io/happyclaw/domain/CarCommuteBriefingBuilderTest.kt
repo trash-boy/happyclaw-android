@@ -2,11 +2,16 @@ package io.happyclaw.domain
 
 import io.happyclaw.domain.BriefingInboxItem.Kind
 import io.happyclaw.kit.*
+import java.time.Clock
+import java.time.Instant
+import java.time.ZoneId
+import java.time.ZoneOffset
 import org.junit.Assert.*
 import org.junit.Test
 
 class CarCommuteBriefingBuilderTest {
-    private val builder = CarCommuteBriefingBuilder
+    private val clock = Clock.fixed(Instant.parse("2026-01-02T02:00:00Z"), ZoneOffset.UTC)
+    private val builder = CarCommuteBriefingBuilder(clock, ZoneId.of("Asia/Shanghai"))
     private val early = "2026-01-02T08:00:00+08:00"
     private val late = "2026-01-02T01:00:00Z"
     private val morning = AutomationItem("morning", "**研发晨报**", prompt = "不要朗读提示词")
@@ -78,7 +83,7 @@ class CarCommuteBriefingBuilderTest {
                 WorkItem("2", "发布", "open", updatedAt = early), WorkItem("3", "测试", "running", updatedAt = late),
                 WorkItem("4", "**发布**", "running", updatedAt = "昨天"), WorkItem("5", "核对", "waiting_human")),
         )
-        assertEquals(listOf("研发晨报", "签到", "继续吗？", "审批", "测试", "发布", "核对"), queue.map { it.title })
+        assertEquals(listOf("研发晨报", "签到", "继续吗？", "审批", "测试", "发布", "发布", "核对"), queue.map { it.title })
         assertEquals("最新简报，研发晨报。已通过。", queue.first().speech)
         assertTrue(queue.last().speech.startsWith("待您确认"))
     }
@@ -90,6 +95,72 @@ class CarCommuteBriefingBuilderTest {
             AutomationRunRecord("hidden", "success", silenced = true, summary = "保密"),
             AutomationRunRecord("fail", "error", summary = "失败"))), messages)
         assertEquals("最新简报，研发晨报。${"好".repeat(140)}…", queue.single().speech)
+    }
+
+    @Test fun localMidnightAndYesterdayFallbackUseTheInjectedZoneForRunsAndTimeline() {
+        val utc = CarCommuteBriefingBuilder(clock)
+        val midnight = "2026-01-01T16:00:00Z"
+        val before = "2026-01-01T23:59:59+08:00"
+        val message = result("r", "跨日").copy(timestamp = midnight)
+        assertEquals("最新简报，晨报。跨日。", builder.build(messages = listOf(message)).single().speech)
+        assertEquals("2026年1月1日简报，晨报。跨日。", utc.build(messages = listOf(message)).single().speech)
+        val run = AutomationRunRecord("a", "success", startedAt = before, summary = "昨日")
+        fun speech(record: AutomationRunRecord) = builder.build(listOf(morning), mapOf(morning.id to listOf(record))).single().speech
+        assertEquals("2026年1月1日简报，研发晨报。昨日。", speech(run))
+        assertEquals("最新简报，研发晨报。今日。", speech(run.copy(finishedAt = midnight, summary = "今日")))
+    }
+
+    @Test fun onlyMissingOrBlankFinishTimesFallBackToTheStartTime() {
+        val run = AutomationRunRecord("r", "success", startedAt = early, summary = "构建通过")
+        fun queue(record: AutomationRunRecord) = builder.build(listOf(morning), mapOf(morning.id to listOf(record)))
+
+        for (finish in listOf(null, "", " \t ")) {
+            val record = run.copy(finishedAt = finish)
+            assertEquals("最新简报，研发晨报。构建通过。", queue(record).single().speech)
+            val yesterday = record.copy(startedAt = "2026-01-01T23:59:59+08:00")
+            assertEquals("2026年1月1日简报，研发晨报。构建通过。", queue(yesterday).single().speech)
+            assertTrue(queue(record.copy(startedAt = "2025-12-27T02:00:00Z")).isEmpty())
+            assertTrue(queue(record.copy(startedAt = "bad")).isEmpty())
+        }
+        assertTrue(queue(run.copy(finishedAt = "bad")).isEmpty())
+        assertTrue(queue(run.copy(finishedAt = "2026-01-02T02:00:01Z")).isEmpty())
+    }
+
+    @Test fun malformedFutureStaleAndRedeliveredReportsNeverBecomeTodaysDigest() {
+        for (timestamp in listOf(null, "", "bad", "2026-02-30T01:00:00Z", "2026-01-02T02:00:01Z",
+            "2025-12-27T02:00:00Z", "2025-12-31T15:59:59Z")) {
+            val run = AutomationRunRecord("r", "success", finishedAt = timestamp, summary = "过时")
+            assertTrue(builder.build(listOf(morning), mapOf(morning.id to listOf(run)), listOf(result("r", "重复"))).isEmpty())
+            val delayed = result("msg", "旧简报").copy(timestamp = timestamp.orEmpty(), deliveryStatus = "released", deliveryUpdatedAt = late)
+            assertTrue(builder.build(messages = listOf(delayed)).isEmpty())
+        }
+        val evening = CarCommuteBriefingBuilder(Clock.fixed(Instant.parse("2026-01-02T22:00:00Z"), ZoneOffset.UTC))
+        val oldest = result("a", "简报").copy(timestamp = "2026-01-01T10:00:00Z")
+        assertTrue(evening.build(messages = listOf(oldest)).single().speech.startsWith("2026年1月1日"))
+        assertTrue(evening.build(messages = listOf(oldest.copy(timestamp = "2026-01-01T09:59:59Z"))).isEmpty())
+    }
+
+    @Test fun businessIdentitySurvivesIdenticalTruncationAndOnlyMissingIdsFallBackToText() {
+        val prefix = "相".repeat(140)
+        val work = WorkItem("one", "同名", "open", summary = prefix + "甲")
+        val second = work.copy(id = "two", summary = prefix + "乙")
+        val cards = builder.build(workItems = listOf(work, second, work.copy(title = "重复")))
+        assertEquals(listOf("同名", "同名"), cards.map { it.title })
+        assertEquals(cards.first().speech, cards.last().speech)
+        val question = BriefingInboxItem(Kind.Question, "确认", "内容", businessId = "a")
+        val anonymous = question.copy(businessId = null)
+        val inbox = builder.build(inbox = listOf(question, question.copy(title = "重复"), question.copy(businessId = "b"),
+            question.copy(kind = Kind.Failure), anonymous, anonymous.copy(businessId = " ")))
+        assertEquals(List(4) { "确认" }, inbox.map { it.title })
+        assertTrue(inbox.last().speech.startsWith("定时任务失败"))
+        val run = AutomationRunRecord("r", "success", late, summary = "相同")
+        assertEquals(2, builder.build(listOf(morning, morning.copy(id = "other")),
+            mapOf(morning.id to listOf(run), "other" to listOf(run))).size)
+        val sameRunId = result("r", "相同").copy(automation = AutomationOrigin("other", morning.name, "r"))
+        assertEquals(2, builder.build(listOf(morning), mapOf(morning.id to listOf(run)), listOf(sameRunId)).size)
+        val approval = BriefingInboxItem(Kind.Approval, work.title, "同名", workId = work.id)
+        assertEquals(2, builder.build(inbox = listOf(approval, approval.copy(workId = second.id)),
+            workItems = listOf(work, second)).size)
     }
 
     @Test fun emptyAndNonActionableDataDoNotProduceCards() {

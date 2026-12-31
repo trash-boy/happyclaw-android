@@ -310,8 +310,16 @@
     <string name="platform_parity_android">Android：%1$s</string>
     <string name="platform_voice_skipped">Apple 专属，Android 隐藏</string>
     <string name="platform_inbox">待处理收件箱</string>
+    <string name="platform_inbox_recent_scope">仅检查最近的任务和会话</string>
+    <string name="platform_inbox_recent_count">近期 %1$d</string>
+    <string name="platform_inbox_recent_empty">最近的任务和会话中暂无待处理项</string>
     <string name="briefing_title">今日通勤播报</string>
     <string name="briefing_loading">正在整理通勤播报…</string>
+    <string name="briefing_media_title">小氪通勤播报</string>
+    <string name="briefing_failed">通勤播报加载失败，请检查网络后重试。</string>
+    <string name="briefing_retry">重试</string>
+    <string name="briefing_partial">仅播报已获取的部分内容</string>
+    <string name="briefing_recent_empty">最近的任务和会话中暂无待播内容</string>
     <string name="briefing_empty">暂无待播内容，祝您一路顺风！</string>
     <string name="briefing_progress">%1$d / %2$d</string>
     <string name="briefing_previous">上一条</string>

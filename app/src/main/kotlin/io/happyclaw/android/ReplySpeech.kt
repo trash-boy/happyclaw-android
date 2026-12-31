@@ -80,7 +80,7 @@ internal class ReplySpeechController(
 
     fun stop() = stopPlayback(release = true)
 
-    fun play(id: String, text: String, rate: Float? = null, onDone: () -> Unit = {}) {
+    fun play(id: String, text: String, rate: Float? = null, onCancelled: () -> Unit = {}, onDone: () -> Unit = {}) {
         if (disposed || paused || !scope.isActive || text.isBlank()) return
         if (playback != null) stopPlayback()
         mutableActiveId.value = id
@@ -106,6 +106,9 @@ internal class ReplySpeechController(
                     start = end
                 }
             } catch (cancelled: CancellationException) {
+                // Explicit stop/skip has already retired this job. Only an independent cancellation
+                // of the current utterance should pause the briefing and release its audio focus.
+                if (playback === coroutineContext.job) onCancelled()
                 throw cancelled
             } catch (_: Exception) {
                 ensureActive()

@@ -11,6 +11,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.ComposeView
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.ViewRootForTest
 import androidx.compose.ui.semantics.*
 import androidx.compose.ui.unit.dp
@@ -48,9 +49,9 @@ class PlatformAdaptiveUiTest {
             val mode = if (wide) HappyClawAppearanceMode.dark else HappyClawAppearanceMode.light
             HappyClawTheme(AppearancePreferences(appearanceMode = mode), carMode = true) {
                 Box(Modifier.width(if (wide) 1100.dp else 393.dp)) {
-                    CarBriefingContent(if (step == 2) emptyList() else cards,
+                    CarBriefingContent(BriefingResult(if (step == 2) emptyList() else cards),
                         BriefingPlayback(index = step.coerceAtMost(1), playing = wide, rate = if (wide) 1f else 1.25f),
-                        {}, {}, {}, { step++ }, { step++ })
+                        {}, {}, {}, { step++ }, { step++ }, {})
                 }
             }
         }) { frame, nodes ->
@@ -65,6 +66,11 @@ class PlatformAdaptiveUiTest {
                 val rate = nodes.clickable(if (wide) "语速 1.0x" else "语速 1.25x")
                 val previous = nodes.clickable("上一条")
                 val next = nodes.clickable("下一条")
+                assertEquals("briefing_back", nodes.clickable("返回").config[SemanticsProperties.TestTag])
+                assertEquals("briefing_toggle", play.config[SemanticsProperties.TestTag])
+                assertEquals("briefing_rate", rate.config[SemanticsProperties.TestTag])
+                assertEquals("briefing_previous", previous.config[SemanticsProperties.TestTag])
+                assertEquals("briefing_next", next.config[SemanticsProperties.TestTag])
                 assertEquals(wide, previous.config.contains(SemanticsProperties.Disabled))
                 assertEquals(!wide, next.config.contains(SemanticsProperties.Disabled))
                 for (item in listOf(play, rate, previous, next)) {
@@ -74,6 +80,69 @@ class PlatformAdaptiveUiTest {
                 if (wide) assertEquals(play.boundsInRoot.top, next.boundsInRoot.top, 1f)
                 else assertTrue(next.boundsInRoot.top > play.boundsInRoot.bottom)
                 assertTrue((if (wide) next else rate).config[SemanticsActions.OnClick].action!!.invoke())
+            }
+        }
+    }
+
+    @Test fun briefingErrorOffersLargeRetryOnDarkLandscapeAndNarrowScreensAndKeepsPartialContentPlayable() {
+        var step by mutableIntStateOf(0)
+        render(4, {
+            val mode = if (step == 0) HappyClawAppearanceMode.dark else HappyClawAppearanceMode.light
+            HappyClawTheme(AppearancePreferences(appearanceMode = mode), carMode = true) {
+                Box(Modifier.width(if (step == 0) 1100.dp else 393.dp)) {
+                    val result = when (step) {
+                        0, 1 -> BriefingResult(emptyList(), error = AppMessage(R.string.briefing_failed))
+                        2 -> null
+                        else -> BriefingResult(listOf(CarBriefingItem("晨报", "早安")), partial = true)
+                    }
+                    CarBriefingContent(result, BriefingPlayback(), {}, {}, {}, {}, {}, retry = { step++ })
+                }
+            }
+        }) { frame, nodes ->
+            assertEquals(frame, step)
+            assertFalse(nodes.any { it.hasText("暂无待播内容，祝您一路顺风！") })
+            if (frame < 2) {
+                assertTrue(nodes.any { it.hasText("通勤播报加载失败，请检查网络后重试。") })
+                assertFalse(nodes.any { it.hasText("播放") })
+                val retry = nodes.clickable("重试")
+                assertEquals("briefing_retry", retry.config[SemanticsProperties.TestTag])
+                assertTrue(retry.boundsInRoot.height >= 80f)
+                assertTrue(retry.boundsInRoot.right <= if (frame == 0) 1100f else 393f)
+                assertTrue(retry.config[SemanticsActions.OnClick].action!!.invoke())
+            } else {
+                assertFalse(nodes.any { it.hasText("重试") })
+                if (frame == 2) {
+                    assertTrue(nodes.any { it.hasText("正在整理通勤播报…") })
+                    step++
+                } else {
+                    assertTrue(nodes.any { it.hasText("仅播报已获取的部分内容") })
+                    assertFalse(nodes.clickable("播放").config.contains(SemanticsProperties.Disabled))
+                }
+            }
+        }
+    }
+
+    @Test fun briefingRetryAtDoubleFontScaleClearsErrorForLimitedEmptyResult() {
+        var failed by mutableStateOf(true)
+        render(2, {
+            HappyClawTheme(AppearancePreferences(appearanceMode = HappyClawAppearanceMode.dark), carMode = true) {
+                CompositionLocalProvider(LocalDensity provides androidx.compose.ui.unit.Density(1f, fontScale = 2f)) {
+                    Box(Modifier.width(393.dp)) {
+                        val result = if (failed) BriefingResult(emptyList(), error = AppMessage(R.string.briefing_failed))
+                            else BriefingResult(emptyList(), partial = true)
+                        CarBriefingContent(result, BriefingPlayback(), {}, {}, {}, {}, {}, retry = { failed = false })
+                    }
+                }
+            }
+        }) { frame, nodes ->
+            val retry = nodes.singleOrNull { it.config.getOrNull(SemanticsProperties.TestTag) == "briefing_retry" }
+            if (frame == 0) {
+                assertTrue(checkNotNull(retry).boundsInRoot.height >= 80f)
+                assertTrue(retry.config[SemanticsActions.OnClick].action!!.invoke())
+            } else {
+                assertNull(retry)
+                assertTrue(nodes.any { it.hasText("最近的任务和会话中暂无待播内容") })
+                assertFalse(nodes.any { it.hasText("通勤播报加载失败，请检查网络后重试。") })
             }
         }
     }
@@ -151,6 +220,49 @@ class PlatformAdaptiveUiTest {
                     assertTrue(listVisible)
                     assertNull(detail)
                     assertFalse(dispatcher.hasEnabledCallbacks())
+                }
+            }
+        }
+    }
+
+    @Test fun limitedInboxShowsScopeNoticeOnHubAndNormalInbox() {
+        val base = designPreviewState()
+        val emptyLimited = base.copy(
+            data = base.data.copy(automations = emptyList(), sessionsByWorkspace = emptyMap()),
+            workflow = WorkflowState(),
+            platform = base.platform.copy(runs = emptyMap(), inboxLimited = true),
+        )
+        val populatedLimited = base.copy(platform = base.platform.copy(inboxLimited = true))
+        val noopStore = PlatformStore({ null }, { kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.SupervisorJob()) }, { emptyLimited }, {}, {})
+        var step by mutableIntStateOf(0)
+        render(3, {
+            HappyClawTheme(AppearancePreferences()) {
+                Box(Modifier.width(800.dp)) {
+                    when (step) {
+                        0 -> PlatformHubContent(emptyLimited, "", {}, {}, {})
+                        1 -> PlatformPage(null, inbox = true, emptyLimited, noopStore, {}) { _, _ -> }
+                        else -> PlatformPage(null, inbox = true, populatedLimited, noopStore, {}) { _, _ -> }
+                    }
+                }
+            }
+        }) { frame, nodes ->
+            when (frame) {
+                0 -> {
+                    fun subtree(node: SemanticsNode): List<SemanticsNode> = listOf(node) + node.children.flatMap(::subtree)
+                    val inboxNodes = subtree(nodes.clickable("待处理收件箱"))
+                    assertTrue(inboxNodes.any { it.hasText("仅检查最近的任务和会话") })
+                    assertTrue(inboxNodes.any { it.hasText("近期 0") })
+                    assertFalse(inboxNodes.any { it.hasText("0") })
+                    step++
+                }
+                1 -> {
+                    assertTrue(nodes.any { it.hasText("最近的任务和会话中暂无待处理项") })
+                    assertFalse(nodes.any { it.hasText("暂无数据") })
+                    step++
+                }
+                else -> {
+                    assertTrue(nodes.any { it.hasText("仅检查最近的任务和会话") })
+                    assertTrue(nodes.any { it.hasText("待批准") })
                 }
             }
         }

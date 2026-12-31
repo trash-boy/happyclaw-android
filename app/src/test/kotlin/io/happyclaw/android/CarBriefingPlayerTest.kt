@@ -5,6 +5,9 @@ import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.LifecycleRegistry
 import io.happyclaw.domain.CarBriefingItem
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
@@ -44,6 +47,112 @@ class CarBriefingPlayerTest {
         }
         override fun stop() { stops++ }
         override fun shutdown() { releases++ }
+    }
+
+    private class Media : BriefingMediaSession {
+        val callbacks = mutableListOf<(BriefingCommand) -> Unit>()
+        var releases = 0
+        var failClose = false
+        override fun activate(dispatch: (BriefingCommand) -> Unit): AutoCloseable {
+            callbacks += dispatch
+            return AutoCloseable { releases++; check(!failClose) }
+        }
+    }
+
+    @Test fun mediaCommandsControlSpeechAndRetiredCallbacksCannotAffectTheNextSession() = runTest {
+        val focus = Focus()
+        val media = Media()
+        val voice = Voice()
+        val player = CarBriefingPlayer(cards, this, focus, media) { voice }
+        player.toggle(); runCurrent()
+        val first = media.callbacks.single()
+        val lost = focus.lost
+        first(BriefingCommand.Play); first(BriefingCommand.Previous); runCurrent()
+        assertEquals(listOf("晨报"), voice.spoken)
+        first(BriefingCommand.Next); runCurrent()
+        assertEquals("收件", voice.spoken.last())
+        first(BriefingCommand.Previous); runCurrent()
+        assertEquals("晨报", voice.spoken.last())
+        first(BriefingCommand.Pause)
+        assertFalse(player.state.value.playing)
+        assertEquals(1, media.releases)
+        first(BriefingCommand.Play); first(BriefingCommand.PlayPause)
+        assertEquals(1, focus.requests)
+        player.toggle(); runCurrent()
+        lost(); first(BriefingCommand.Stop); first(BriefingCommand.Next)
+        assertEquals(BriefingPlayback(playing = true), player.state.value)
+        media.callbacks.last()(BriefingCommand.PlayPause)
+        assertFalse(player.state.value.playing)
+        assertEquals(2, media.releases)
+        player.toggle(); runCurrent()
+        media.callbacks.last()(BriefingCommand.Next); runCurrent()
+        media.failClose = true
+        media.callbacks.last()(BriefingCommand.Stop)
+        assertEquals(BriefingPlayback(), player.state.value)
+        assertEquals(3, media.releases)
+        assertEquals(3, focus.releases)
+        player.dispose(); media.callbacks.last()(BriefingCommand.Play)
+        assertEquals(3, focus.requests)
+    }
+
+    @Test fun mediaFollowsFocusEngineCompletionDisposalAndScopeCancellation() = runTest {
+        val focus = Focus()
+        val media = Media()
+        val voice = Voice()
+        val scope = CoroutineScope(coroutineContext + Job())
+        val player = CarBriefingPlayer(cards.take(1), scope, focus, media) { voice }
+        focus.allow = false
+        player.toggle(); runCurrent()
+        assertTrue(media.callbacks.isEmpty())
+        focus.allow = true
+        player.toggle(); runCurrent(); focus.lost()
+        assertEquals(1, media.releases)
+        player.toggle(); runCurrent(); voice.pending.last().complete(true); runCurrent()
+        assertTrue(player.state.value.completed)
+        assertEquals(2, media.releases)
+        player.toggle(); runCurrent(); voice.pending.last().complete(false); runCurrent()
+        assertEquals(3, media.releases)
+        player.toggle(); runCurrent(); scope.cancel(); runCurrent()
+        assertFalse(player.state.value.playing)
+        assertEquals(4, media.releases)
+        assertEquals(4, focus.releases)
+        assertEquals(4, voice.releases)
+        val final = CarBriefingPlayer(cards, this, focus, media) { voice }
+        final.toggle(); final.dispose(); final.dispose(); runCurrent()
+        assertEquals(5, media.releases)
+        assertEquals(5, focus.releases)
+    }
+
+    @Test fun independentSpeechCancellationReleasesTheSessionAndAFreshPlayCanRetry() = runTest {
+        val media = Media()
+        val voice = Voice()
+        val focus = Focus()
+        val player = CarBriefingPlayer(cards, this, focus, media) { voice }
+        player.toggle(); runCurrent()
+        voice.pending.single().cancel(); runCurrent()
+        assertEquals(BriefingPlayback(), player.state.value)
+        assertEquals(1, media.releases)
+        assertEquals(1, focus.releases)
+        player.toggle(); runCurrent()
+        assertTrue(player.state.value.playing)
+        player.dispose()
+        val blank = CarBriefingPlayer(listOf(CarBriefingItem("空", "  ")), this, focus, media) { voice }
+        blank.toggle(); runCurrent()
+        assertEquals(R.string.reply_speech_unavailable, blank.state.value.error)
+        assertEquals(2, media.callbacks.size)
+        assertEquals(3, focus.releases)
+        blank.dispose()
+    }
+
+    @Test fun hostRefusingMediaSessionStillAllowsLocalPlaybackAndPause() = runTest {
+        val voice = Voice()
+        val focus = Focus()
+        val player = CarBriefingPlayer(cards, this, focus, BriefingMediaSession { throw SecurityException() }) { voice }
+        player.toggle(); runCurrent()
+        assertEquals(listOf("晨报"), voice.spoken)
+        player.toggle()
+        assertEquals(1, focus.releases)
+        player.dispose()
     }
 
     @Test fun playsEveryChunkInOrderStopsAtEndAndReplaysFromFirst() = runTest {

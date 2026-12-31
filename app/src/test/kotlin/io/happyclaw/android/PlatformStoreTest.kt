@@ -29,15 +29,34 @@ class PlatformStoreTest {
         override suspend fun login(username: String, password: String) = LoginOutcome.Authenticated(UserPublic("u", "alice"), "token")
         override suspend fun verifyTwoFactor(challenge: String, code: String) = LoginOutcome.Authenticated(UserPublic("u", "alice"), "token")
         override suspend fun pair(code: String) = verifyTwoFactor("", "")
-        override suspend fun me() = UserPublic("u", "alice")
+        override suspend fun me(): UserPublic { hit("me"); return UserPublic("u", "alice") }
         override suspend fun logout() {}
-        override suspend fun workspaces() = HappyClawApiClient.WorkspacesWithSessions(listOf(WorkspaceGroup("ws", "workspace", "folder")), mapOf("ws" to listOf(SessionInfo("s", "session"))))
+        var workspaceResponse: (() -> HappyClawApiClient.WorkspacesWithSessions)? = null
+        var sessionLists = emptyMap<String, List<SessionInfo>>()
+        val requestedSessions = mutableListOf<String>()
+        var traceByTurn = emptyMap<String, TurnTraceData>()
+        val requestedTraces = mutableListOf<String>()
+        override suspend fun workspaces(): HappyClawApiClient.WorkspacesWithSessions {
+            hit("workspaces")
+            return workspaceResponse?.invoke()
+                ?: HappyClawApiClient.WorkspacesWithSessions(listOf(WorkspaceGroup("ws", "workspace", "folder")), mapOf("ws" to listOf(SessionInfo("s", "session"))))
+        }
+        override suspend fun sessions(ws: String): List<SessionInfo> {
+            requestedSessions += ws
+            hit("sessions:$ws")
+            return sessionLists[ws].orEmpty()
+        }
         override suspend fun agents() = emptyList<AgentProfile>()
         var automationList = emptyList<AutomationItem>()
-        override suspend fun automations() = automationList
+        override suspend fun automations(): List<AutomationItem> { hit("automations"); return automationList }
+        val requestedRuns = mutableListOf<String>()
         override fun close() {}
         override suspend fun messages(ws: String, sid: String, before: String?, beforeSequence: Long?): HappyClawApiClient.MessagesPage { hit("messages:$ws"); return HappyClawApiClient.MessagesPage(messageLists[ws].orEmpty(), false) }
-        override suspend fun trace(key: String, turn: String): TurnTraceData { hit("trace"); return TurnTraceData(turn, steps = listOf(StreamingStep("question", StepKind.tool, toolName = "AskUserQuestion", questions = listOf(StepQuestion("Choose?", options = listOf("A", "B")))))) }
+        override suspend fun trace(key: String, turn: String): TurnTraceData {
+            requestedTraces += turn
+            hit("trace")
+            return traceByTurn[turn] ?: TurnTraceData(turn, steps = listOf(StreamingStep("question", StepKind.tool, toolName = "AskUserQuestion", questions = listOf(StepQuestion("Choose?", options = listOf("A", "B"))))))
+        }
         override suspend fun memories(ws: String, query: String?): List<WorkspaceMemoryItem> { hit("memory:$ws:${query.orEmpty()}"); return listOf(memoryItem.copy(title = query ?: ws)) }
         override suspend fun memory(ws: String, id: String): WorkspaceMemoryItem { hit("detail"); return memoryItem }
         override suspend fun versions(ws: String, id: String, cursor: String?): MemoryVersionPage { hit("versions"); this.cursor = cursor; return MemoryVersionPage(listOf(memoryItem.copy(revision = if (cursor == null) 4 else 3)), if (cursor == null) "next" else null) }
@@ -54,7 +73,7 @@ class PlatformStoreTest {
         override suspend fun usage(): UsageSummary { hit("usage"); return HappyClawFixtures.usageSummary }
         override suspend fun billing(): BillingBalance { hit("billing"); return HappyClawFixtures.billingBalance }
         override suspend fun monitor(): MonitorSystemStatus { hit("monitor"); return HappyClawFixtures.monitorStatus }
-        override suspend fun runs(id: String): List<AutomationRunRecord> { hit("runs"); return runList }
+        override suspend fun runs(id: String): List<AutomationRunRecord> { requestedRuns += id; hit("runs"); return runList }
         override suspend fun cancelRun(id: String, runId: String) { hit("cancelRun"); runList = runList.map { if (it.id == runId) it.copy(status = "cancelled") else it } }
         override suspend fun readRuns(id: String, runIds: List<String>) { hit("readRuns") }
         override suspend fun toggleSkill(id: String, enabled: Boolean) { hit("toggleSkill"); toggle = id to enabled }
@@ -71,7 +90,10 @@ class PlatformStoreTest {
     @Test fun commuteBriefingUsesDemoFixturesWithoutNetworkAndDoesNotReadFailuresAloudTwice() = runTest {
         val h = Harness(this, demo = true)
         h.value = h.value.copy(data = StateSnapshot(automations = HappyClawFixtures.automations))
-        val queue = h.store.commuteBriefing()
+        val result = h.store.commuteBriefing()
+        assertNull(result.error)
+        assertFalse(result.partial)
+        val queue = result.items
         assertTrue(h.api.calls.isEmpty())
         assertTrue(queue.any { "检查完成" in it.speech })
         assertEquals(1, queue.count { it.title == HappyClawFixtures.workItems.first().title })
@@ -84,19 +106,450 @@ class PlatformStoreTest {
     @Test fun commuteBriefingJoinsHubRefreshDoesNotMarkReadAndIgnoresSettledOrRunningItems() = runTest {
         val h = Harness(this)
         h.api.automationList = listOf(AutomationItem("a", "晨报"))
-        h.api.runList = listOf(AutomationRunRecord("1", "success", summary = "**已签到**"),
+        h.api.runList = listOf(AutomationRunRecord("1", "success", startedAt = java.time.Instant.now().toString(), summary = "**已签到**"),
             AutomationRunRecord("2", "failed", failure = "未读"), AutomationRunRecord("3", "failed", failure = "已读", readAt = "today"))
         h.value = h.value.copy(data = StateSnapshot(sessionsByWorkspace = mapOf("ws" to listOf(SessionInfo("s", "运行中", status = "running")))))
         h.store.inbox()
-        val queue = h.store.commuteBriefing()
+        val result = h.store.commuteBriefing()
+        assertNull(result.error)
+        assertFalse(result.partial)
+        val queue = result.items
         assertEquals(listOf("晨报", "Approval", "晨报"), queue.map { it.title })
         assertTrue("已签到" in queue.first().speech)
         assertTrue("未读" in queue.last().speech)
         assertEquals(1, h.api.calls["runs"])
         assertNull(h.api.calls["readRuns"])
         h.store.handle(HappyClawSocketEvent.WorkItemUpdated(h.api.work.copy(status = "ended")))
-        assertEquals(2, h.store.commuteBriefing().size)
+        assertEquals(2, h.store.commuteBriefing().items.size)
         assertEquals(3, queue.size)
+        h.scope.cancel()
+    }
+
+    @Test fun largeInboxCapsRecentReadsGloballyAndSharesFourPermitsAcrossRunsAndSessions() = runTest {
+        val h = Harness(this)
+        fun time(i: Int) = java.time.Instant.ofEpochSecond(1_700_000_000L + i).toString()
+        h.api.automationList = List(50) { AutomationItem("a$it", "晨报", lastRunAt = time(it)) }
+        h.value = h.value.copy(data = StateSnapshot(sessionsByWorkspace = (0 until 200).associate {
+            "ws$it" to listOf(SessionInfo("s", "会话", lastActiveAt = time(it)))
+        }))
+        h.api.messageLists = mapOf("ws199" to List(30) {
+            ChatMessage("$it", "ws199#agent:s", "bot", "Bot", "Answer", time(it), true, turnId = "t$it", hasTrace = true)
+        })
+        var inFlight = 0
+        var peak = 0
+        var concurrentRuns = 0
+        var peakRuns = 0
+        h.api.gate = { key ->
+            if (key == "runs" || key.startsWith("messages:") || key == "trace") {
+                peak = maxOf(peak, ++inFlight)
+                if (key == "runs") peakRuns = maxOf(peakRuns, ++concurrentRuns)
+                delay(50)
+                if (key == "runs") concurrentRuns--
+                inFlight--
+            }
+        }
+        val result = h.store.commuteBriefing()
+        assertTrue(result.partial)
+        assertNull(result.error)
+        assertEquals(4, peak)
+        assertTrue(peakRuns in 2..4)
+        assertEquals((49 downTo 42).map { "a$it" }, h.api.requestedRuns)
+        assertEquals((188..199).map { "messages:ws$it" }.toSet(), h.api.calls.keys.filter { it.startsWith("messages:") }.toSet())
+        assertEquals(2, h.api.calls["trace"])
+        assertTrue(h.value.platform.busy.isEmpty())
+        h.scope.cancel()
+    }
+
+    @Test fun failedOfflineCachedAndSuccessfulEmptyResultsStayDistinctAndForceRetryRecovers() = runTest {
+        val h = Harness(this)
+        h.value = h.value.copy(offline = true)
+        assertEquals(R.string.briefing_failed, h.store.commuteBriefing().error?.resource)
+        assertTrue(h.api.calls.isEmpty())
+        h.value = h.value.copy(offline = false)
+        h.api.failures["automations"] = IOException()
+        h.api.failures["workItems"] = IOException()
+        val failed = h.store.commuteBriefing()
+        assertEquals(R.string.briefing_failed, failed.error?.resource)
+        assertTrue(failed.items.isEmpty())
+        assertFalse(failed.partial)
+        h.api.failures.clear()
+        h.api.workList = emptyList()
+        assertEquals(BriefingResult(emptyList()), h.store.commuteBriefing(force = true))
+        assertEquals(2, h.api.calls["automations"])
+        assertTrue(h.value.platform.errors.isEmpty())
+        h.api.automationList = listOf(AutomationItem("a", "检查"))
+        h.api.failures["runs"] = IOException()
+        assertEquals(R.string.briefing_failed, h.store.commuteBriefing(force = true).error?.resource)
+        h.store.handle(HappyClawSocketEvent.WorkItemUpdated(h.api.work))
+        h.api.failures["workItems"] = IOException()
+        val cached = h.store.commuteBriefing(force = true)
+        assertEquals("Approval", cached.items.single().title)
+        assertTrue(cached.partial)
+        assertNull(cached.error)
+        assertTrue(h.value.platform.busy.isEmpty())
+        h.scope.cancel()
+    }
+
+    private fun TestScope.offlineApp(api: Fake): AppStore {
+        val credentials = MemoryCredentials().apply { value = ServerCredentials("https://claw.example", "alice", "token") }
+        api.failures["me"] = IOException("offline")
+        val app = AppStore(credentials, MemoryAppearance(), { _, _ -> api }, MemorySnapshots(),
+            scope = CoroutineScope(SupervisorJob() + StandardTestDispatcher(testScheduler)))
+        advanceUntilIdle()
+        assertTrue(app.state.value.offline)
+        api.failures.remove("me")
+        return app
+    }
+
+    @Test fun briefingRetryReusesCompletedWorkspaceSyncAndOnlineRetryStillRefreshes() = runTest {
+        val api = Fake()
+        offlineApp(api).use { app ->
+            val recovered = app.platforms.commuteBriefing(force = true)
+            assertFalse(app.state.value.offline)
+            assertEquals(1, api.calls["workspaces"])
+            assertEquals(1, api.calls["messages:ws"])
+            assertNull(api.calls["skills"])
+            assertEquals("Approval", recovered.items.single().title)
+            assertFalse(recovered.partial)
+            assertNull(recovered.error)
+            app.platforms.commuteBriefing(force = true)
+            assertEquals(2, api.calls["workspaces"])
+        }
+    }
+
+    @Test fun offlineBriefingRetryKeepsTheSelectedPageWithinTheScanBudget() = runTest {
+        val api = Fake().apply { workList = emptyList() }
+        offlineApp(api).use { app ->
+            api.gate = { if (it == "messages:ws") awaitCancellation() }
+            val start = testScheduler.currentTime
+            val result = app.platforms.commuteBriefing(force = true)
+            assertFalse(app.state.value.offline)
+            assertEquals(R.string.briefing_failed, result.error?.resource)
+            assertEquals(8_000L, testScheduler.currentTime - start)
+            assertEquals(1, api.calls["messages:ws"])
+            assertFalse(app.state.value.workflow.chats.values.any { it.loading })
+        }
+    }
+
+    @Test fun chatJoiningOfflineBriefingValidationStillLoadsSessionMetadata() = runTest {
+        val api = Fake()
+        offlineApp(api).use { app ->
+            val gate = CompletableDeferred<Unit>()
+            api.gate = { if (it == "me") gate.await() }
+            val retry = async { app.platforms.commuteBriefing(force = true) }
+            runCurrent()
+            assertEquals(2, api.calls["me"]) // Initial offline restore and one pending retry.
+            app.refresh(AppTab.chat, userInitiated = true)
+            gate.complete(Unit)
+            assertNull(retry.await().error)
+            advanceUntilIdle()
+            assertEquals(2, api.calls["me"])
+            assertEquals(1, api.calls["workspaces"])
+            assertEquals(1, api.calls["skills"])
+        }
+    }
+
+    @Test fun onlineBriefingReadsSelectedSessionOnceAndCancelsItWithinBudget() = runTest {
+        val api = Fake().apply { workList = emptyList() }
+        offlineApp(api).use { app ->
+            app.refresh(AppTab.workspaces)
+            advanceUntilIdle()
+            assertFalse(app.state.value.offline)
+            api.calls.clear()
+            var active = 0
+            api.gate = { key ->
+                if (key == "messages:ws") {
+                    active++
+                    try { awaitCancellation() } finally { active-- }
+                }
+            }
+            val start = testScheduler.currentTime
+            val result = app.platforms.commuteBriefing(force = true)
+            assertEquals(R.string.briefing_failed, result.error?.resource)
+            assertEquals(8_000L, testScheduler.currentTime - start)
+            assertEquals(1, api.calls["messages:ws"])
+            assertEquals(0, active)
+            assertFalse(app.state.value.workflow.chats.values.any { it.loading })
+
+            api.gate = {}
+            assertEquals(BriefingResult(emptyList()), app.platforms.commuteBriefing(force = true))
+            assertEquals(2, api.calls["messages:ws"])
+            assertNull(api.calls["skills"])
+        }
+    }
+
+    @Test fun chatJoiningAnInboxWorkspaceRefreshStillLoadsSessionMetadata() = runTest {
+        val api = Fake()
+        offlineApp(api).use { app ->
+            app.refresh(AppTab.workspaces)
+            advanceUntilIdle()
+            api.calls.clear()
+            val gate = CompletableDeferred<Unit>()
+            api.gate = { if (it == "workspaces") gate.await() }
+            val inbox = app.platforms.inbox(force = true)!!
+            runCurrent()
+            assertEquals(1, api.calls["workspaces"])
+            val chat = app.refresh(AppTab.chat, userInitiated = true)!!
+            gate.complete(Unit)
+            joinAll(chat, inbox)
+            assertEquals(1, api.calls["workspaces"])
+            assertEquals(1, api.calls["skills"])
+            assertTrue(app.state.value.refreshingTabs.isEmpty())
+        }
+    }
+
+    @Test fun inboxTimeoutPreservesSharedWorkspaceRefreshWhenChatJoinsBeforeBudgetExpires() = runTest {
+        val api = Fake()
+        offlineApp(api).use { app ->
+            app.refresh(AppTab.workspaces)
+            advanceUntilIdle()
+            api.calls.clear()
+            val gate = CompletableDeferred<Unit>()
+            api.workspaceResponse = {
+                HappyClawApiClient.WorkspacesWithSessions(
+                    listOf(WorkspaceGroup("ws", "Updated", "folder")),
+                    mapOf("ws" to listOf(SessionInfo("s2", "Updated session"))),
+                )
+            }
+            api.gate = { if (it == "workspaces") gate.await() }
+            val briefing = async { app.platforms.commuteBriefing(force = true) }
+            runCurrent()
+            assertEquals(1, api.calls["workspaces"])
+            val chat = app.refresh(AppTab.chat, userInitiated = true)!!
+            runCurrent()
+            advanceTimeBy(8_001)
+            runCurrent()
+            val partial = briefing.await()
+            assertTrue(partial.partial)
+            assertTrue(chat.isActive)
+            assertTrue(AppTab.workspaces in app.state.value.loadingTabs)
+            assertTrue(AppTab.workspaces in app.state.value.refreshingTabs)
+
+            gate.complete(Unit)
+            chat.join()
+            advanceUntilIdle()
+            assertEquals(1, api.calls["workspaces"])
+            assertEquals(1, api.calls["skills"])
+            assertEquals("Updated", app.state.value.data.workspaces.single().name)
+            assertEquals("s2", app.state.value.data.selectedSessionId)
+            assertTrue(app.state.value.loadingTabs.isEmpty())
+            assertTrue(app.state.value.refreshingTabs.isEmpty())
+        }
+    }
+
+    @Test fun inboxTimeoutStillCancelsUnsharedOnlineWorkspaceRefresh() = runTest {
+        val api = Fake().apply { workList = emptyList() }
+        offlineApp(api).use { app ->
+            app.refresh(AppTab.workspaces)
+            advanceUntilIdle()
+            api.calls.clear()
+            var cancelled = false
+            api.gate = {
+                if (it == "workspaces") try { awaitCancellation() } finally { cancelled = true }
+            }
+            val result = app.platforms.commuteBriefing(force = true)
+            assertEquals(R.string.briefing_failed, result.error?.resource)
+            assertTrue(cancelled)
+            assertTrue(app.state.value.loadingTabs.isEmpty())
+        }
+    }
+
+    @Test fun inboxWorkspaceFallbackCapsSessionDirectoryRequestsPreservesCacheAndMarksPartial() = runTest {
+        fun time(i: Int) = java.time.Instant.ofEpochSecond(1_700_000_000L + i).toString()
+        val workspaces = List(30) { i -> WorkspaceGroup("ws$i", "WS $i", "f$i", lastMessageTime = time(i)) }
+        val api = Fake().apply {
+            workList = emptyList()
+            workspaceResponse = { HappyClawApiClient.WorkspacesWithSessions(workspaces, null) }
+            sessionLists = mapOf(
+                "ws0" to listOf(SessionInfo("s-ws0", "Session ws0")),
+                "ws29" to listOf(SessionInfo("s-ws29", "Session ws29")),
+            )
+        }
+        val snapshots = MemorySnapshots().apply {
+            val saved = ServerCredentials("https://claw.example", "alice", "token")
+            save(saved, StateSnapshot(
+                workspaces = workspaces,
+                sessionsByWorkspace = mapOf("ws0" to listOf(SessionInfo("cached-0", "Cached 0", lastActiveAt = time(0)))),
+                selectedWorkspaceJid = "ws0",
+                selectedSessionId = "cached-0",
+            ))
+        }
+        val credentials = MemoryCredentials().apply { value = ServerCredentials("https://claw.example", "alice", "token") }
+        api.failures["me"] = IOException("offline")
+        AppStore(credentials, MemoryAppearance(), { _, _ -> api }, snapshots,
+            scope = CoroutineScope(SupervisorJob() + StandardTestDispatcher(testScheduler))).use { app ->
+            advanceUntilIdle()
+            assertTrue(app.state.value.offline)
+            api.failures.remove("me")
+
+            val result = app.platforms.commuteBriefing(force = true)
+            assertNull(result.error)
+            assertTrue(result.items.isEmpty())
+            assertTrue(result.partial)
+            assertTrue(app.state.value.platform.inboxLimited)
+            assertEquals(12, api.requestedSessions.size)
+            assertEquals((18..29).map { "ws$it" }.toSet(), api.requestedSessions.toSet())
+            // Cached sessions for skipped workspaces must not be wiped out by the bounded fallback.
+            assertEquals("cached-0", app.state.value.data.sessionsByWorkspace["ws0"]?.single()?.id)
+            assertEquals("cached-0", app.state.value.data.selectedSessionId)
+
+            // A regular workspace refresh fetches the full directory and clears the directory-limited state.
+            api.requestedSessions.clear()
+            app.refresh(AppTab.workspaces)
+            advanceUntilIdle()
+            assertEquals(30, api.requestedSessions.size)
+            assertEquals("s-ws0", app.state.value.data.sessionsByWorkspace["ws0"]?.single()?.id)
+        }
+    }
+
+    @Test fun inboxTraceCapSkipsCachedTracesMarksPartialWhenUncheckedAndFindsOlderQuestionOnRetry() = runTest {
+        val h = Harness(this)
+        h.api.workList = emptyList()
+        h.value = h.value.copy(data = StateSnapshot(sessionsByWorkspace = mapOf("ws" to listOf(SessionInfo("s", "Main")))))
+        val key = "ws#agent:s"
+        val questionStep = StreamingStep("q", StepKind.tool, toolName = "AskUserQuestion", questions = listOf(StepQuestion("Pick one?", options = listOf("A", "B"))))
+        h.api.messageLists = mapOf("ws" to listOf(
+            ChatMessage("m1", key, "bot", "Bot", "First", "2026-12-06T01:00:00Z", true, turnId = "t1", hasTrace = true),
+            ChatMessage("m2", key, "bot", "Bot", "Second", "2026-12-06T01:01:00Z", true, turnId = "t2", hasTrace = true),
+            ChatMessage("m3", key, "bot", "Bot", "Third", "2026-12-06T01:02:00Z", true, turnId = "t3", hasTrace = true),
+        ))
+        h.api.traceByTurn = mapOf(
+            "t1" to TurnTraceData("t1", steps = listOf(questionStep)),
+            "t2" to TurnTraceData("t2", steps = emptyList()),
+            "t3" to TurnTraceData("t3", steps = emptyList()),
+        )
+
+        val first = h.store.commuteBriefing()
+        assertNull(first.error)
+        assertTrue(first.items.isEmpty())
+        assertTrue(first.partial)
+        assertTrue(h.value.platform.inboxLimited)
+        assertEquals(listOf("t3", "t2"), h.api.requestedTraces)
+
+        val second = h.store.commuteBriefing(force = true)
+        assertNull(second.error)
+        assertFalse(second.partial)
+        assertFalse(h.value.platform.inboxLimited)
+        assertEquals(listOf("t3", "t2", "t1"), h.api.requestedTraces)
+        assertEquals("Pick one?", second.items.single().title)
+
+        // When the newest trace is already cached before scanning, it does not consume the 2-trace network cap.
+        h.api.requestedTraces.clear()
+        h.value = h.value.copy(workflow = h.value.workflow.copy(traces = mapOf("$key:t3" to TurnTraceData("t3", steps = emptyList()))))
+        val withCachedNewest = h.store.commuteBriefing(force = true)
+        assertNull(withCachedNewest.error)
+        assertFalse(withCachedNewest.partial)
+        assertFalse(h.value.platform.inboxLimited)
+        assertEquals(listOf("t2", "t1"), h.api.requestedTraces)
+        assertEquals("Pick one?", withCachedNewest.items.single().title)
+        h.scope.cancel()
+    }
+
+    @Test fun briefingRetryAwaitsPendingWorkspaceSyncAndReportsFailureWithoutImplicitRetry() = runTest {
+        val api = Fake().apply { workList = emptyList() }
+        offlineApp(api).use { app ->
+            val gate = CompletableDeferred<Unit>()
+            api.gate = { if (it == "workspaces") gate.await() }
+            api.failures["workspaces"] = IOException("unavailable")
+            val retry = async { app.platforms.commuteBriefing(force = true) }
+            runCurrent()
+            assertTrue(retry.isActive)
+            assertTrue("inbox" in app.state.value.platform.busy)
+            assertEquals(1, api.calls["workItems"])
+            gate.complete(Unit)
+            assertEquals(R.string.briefing_failed, retry.await().error?.resource)
+            assertEquals(1, api.calls["workspaces"])
+            assertTrue(app.state.value.platform.busy.isEmpty())
+            assertTrue(app.state.value.loadingTabs.isEmpty())
+        }
+    }
+
+    @Test fun briefingTimeoutLeavesSharedRecoverySyncRunning() = runTest {
+        val api = Fake()
+        offlineApp(api).use { app ->
+            val gate = CompletableDeferred<Unit>()
+            api.gate = { if (it == "workspaces") gate.await() }
+            val partial = app.platforms.commuteBriefing(force = true)
+            assertTrue(partial.partial)
+            assertEquals("Approval", partial.items.single().title)
+            assertTrue(app.state.value.platform.busy.isEmpty())
+            assertTrue(AppTab.workspaces in app.state.value.loadingTabs)
+            gate.complete(Unit)
+            advanceUntilIdle()
+            assertEquals(1, api.calls["workspaces"])
+            assertEquals("s", app.state.value.data.selectedSessionId)
+            assertTrue(app.state.value.loadingTabs.isEmpty())
+        }
+    }
+
+    @Test fun budgetCancelsStalledChildrenRetainsSuccessAndAllowsImmediateRetry() = runTest {
+        val h = Harness(this)
+        h.api.automationList = List(10) { AutomationItem("a$it", "检查") }
+        var cancelled = 0
+        h.api.gate = { if (it == "runs") try { awaitCancellation() } finally { cancelled++ } }
+        val partial = h.store.commuteBriefing()
+        assertEquals(8_000L, testScheduler.currentTime)
+        assertTrue(partial.partial)
+        assertEquals("Approval", partial.items.single().title)
+        assertEquals(4, cancelled)
+        assertTrue(h.value.platform.runs.isEmpty())
+        assertTrue(h.value.platform.busy.isEmpty())
+        h.api.gate = { if (it == "workItems" || it == "automations") awaitCancellation() }
+        h.value = AppState()
+        val failed = h.store.commuteBriefing(force = true)
+        assertEquals(R.string.briefing_failed, failed.error?.resource)
+        assertEquals(16_000L, testScheduler.currentTime)
+        assertTrue(h.value.platform.busy.isEmpty())
+        h.api.gate = {}
+        h.api.automationList = emptyList()
+        assertNull(h.store.commuteBriefing(force = true).error)
+        assertTrue(h.value.platform.errors.isEmpty())
+        h.scope.cancel()
+    }
+
+    @Test fun cancelledScanCannotWriteLateResultsAndCancellingAJoinerKeepsTheHubAlive() = runTest {
+        val h = Harness(this)
+        val gate = CompletableDeferred<Unit>()
+        h.api.automationList = listOf(AutomationItem("a", "检查"))
+        h.api.gate = { if (it == "runs") withContext(NonCancellable) { gate.await() } }
+        val owner = h.store.inbox()!!
+        val joiner = async { h.store.commuteBriefing() }
+        runCurrent()
+        joiner.cancelAndJoin()
+        assertTrue(owner.isActive)
+        owner.cancelAndJoin()
+        h.api.gate = {}
+        h.api.runList = listOf(AutomationRunRecord("new", "failed", failure = "最新"))
+        h.store.inbox(true)!!.join()
+        h.api.runList = listOf(AutomationRunRecord("stale", "failed", failure = "过时"))
+        gate.complete(Unit)
+        advanceUntilIdle()
+        assertEquals("new", h.value.platform.runs["a"]?.single()?.id)
+        assertTrue(h.value.platform.busy.isEmpty())
+        assertTrue(h.value.platform.errors.isEmpty())
+        h.api.failures["automations"] = IOException("cancelled")
+        val cancelled = async { h.store.commuteBriefing(force = true) }
+        advanceUntilIdle()
+        assertTrue(cancelled.isCancelled)
+        assertTrue(h.value.platform.busy.isEmpty())
+        assertTrue(h.value.platform.errors.isEmpty())
+        h.scope.cancel()
+    }
+
+    @Test fun inboxDoesNotReviveDeletedAutomationOrSessionAfterDirectoryAndPageReads() = runTest {
+        val h = Harness(this)
+        val gate = CompletableDeferred<Unit>()
+        h.api.automationList = listOf(AutomationItem("a", "检查"))
+        h.value = h.value.copy(data = StateSnapshot(automations = h.api.automationList,
+            sessionsByWorkspace = mapOf("ws" to listOf(SessionInfo("s", "session")))))
+        h.api.gate = { if (it == "automations" || it == "messages:ws") gate.await() }
+        h.store.inbox(); runCurrent()
+        h.store.handle(HappyClawSocketEvent.AutomationChanged("a", deleted = true))
+        h.value = h.value.copy(data = h.value.data.copy(sessionsByWorkspace = emptyMap()))
+        gate.complete(Unit); advanceUntilIdle()
+        assertTrue(h.value.data.automations.isEmpty())
+        assertTrue(h.api.requestedRuns.isEmpty())
+        assertTrue(h.value.workflow.chats.isEmpty())
         h.scope.cancel()
     }
 

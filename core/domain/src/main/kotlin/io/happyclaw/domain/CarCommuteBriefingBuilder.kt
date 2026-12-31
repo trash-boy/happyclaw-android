@@ -5,9 +5,12 @@ import io.happyclaw.kit.AutomationRunRecord
 import io.happyclaw.kit.ChatMessage
 import io.happyclaw.kit.WorkItem
 import io.happyclaw.kit.plainTextPreview
+import java.time.Clock
 import java.time.Instant
 import java.time.OffsetDateTime
+import java.time.ZoneId
 import java.time.format.DateTimeParseException
+import java.time.temporal.ChronoUnit
 
 data class CarBriefingItem(val title: String, val speech: String)
 
@@ -16,13 +19,18 @@ data class BriefingInboxItem(
     val title: String?,
     val detail: String,
     val workId: String? = null,
+    val businessId: String? = null,
 ) {
     enum class Kind { Question, Approval, Failure }
 }
 
 /** A stable playlist for one trip. Failures belong to the unread inbox, never the digest. */
-object CarCommuteBriefingBuilder {
+class CarCommuteBriefingBuilder(
+    private val clock: Clock = Clock.systemDefaultZone(),
+    private val zoneId: ZoneId = clock.zone,
+) {
     private data class Report(val task: String, val title: String, val text: String, val time: Instant)
+    private enum class Kind { Report, Question, Approval, Failure, Work }
 
     fun build(
         automations: List<AutomationItem> = emptyList(),
@@ -31,12 +39,19 @@ object CarCommuteBriefingBuilder {
         inbox: List<BriefingInboxItem> = emptyList(),
         workItems: List<WorkItem> = emptyList(),
     ): List<CarBriefingItem> = buildList {
-        val spoken = mutableSetOf<Pair<String, String>>()
-        fun addItem(intro: String, name: String?, summary: String): Boolean {
+        val now = clock.instant()
+        val today = now.atZone(zoneId).toLocalDate()
+        // Only yesterday can serve as a fallback, never more than 36 elapsed hours (including DST).
+        val cutoff = maxOf(today.minusDays(1).atStartOfDay(zoneId).toInstant(), now.minus(36, ChronoUnit.HOURS))
+        val spoken = mutableSetOf<Pair<Kind, String>>()
+        val anonymous = mutableSetOf<Triple<Kind, String, String>>()
+        fun addItem(kind: Kind, id: String?, intro: String, name: String?, summary: String): Boolean {
             val title = clean(name, 40)
             val detail = summary.takeUnless { it == title }.orEmpty()
             if (title.isEmpty() && detail.isEmpty()) return false
-            if (!spoken.add(title to detail)) return false
+            if (id.isNullOrBlank()) {
+                if (!anonymous.add(Triple(kind, title, detail))) return false
+            } else if (!spoken.add(kind to id)) return false
             val body = listOf(title, detail).filter { it.isNotEmpty() }.joinToString("") {
                 if (it.last() in "。！？!?…") it else "$it。"
             }
@@ -45,56 +60,63 @@ object CarCommuteBriefingBuilder {
 
         val names = automations.associate { it.id to it.name }
         val reports = mutableListOf<Report>()
-        val knownRuns = mutableSetOf<String>()
+        val knownRuns = mutableMapOf<String, MutableSet<String>>()
         for ((task, name) in names) {
             for (run in runs[task].orEmpty()) {
-                if (run.silenced || run.isFailure || run.status in setOf("running", "queued", "cancelled", "canceled")) {
-                    knownRuns += run.id
-                    continue
-                }
-                val summary = run.summary?.takeIf { it.isNotBlank() } ?: continue
-                knownRuns += run.id
-                reports += Report(task, name, summary, time(run.finishedAt ?: run.startedAt))
+                val timestamp = time(run.finishedAt?.takeIf { it.isNotBlank() } ?: run.startedAt)
+                val excluded = run.silenced || run.isFailure || run.status in setOf("running", "queued", "cancelled", "canceled") ||
+                    timestamp !in cutoff..now
+                if (!excluded && run.summary.isNullOrBlank()) continue // Allow the timeline to supply the text.
+                if (run.id.isNotBlank()) knownRuns.getOrPut(run.id) { mutableSetOf() }.add(task)
+                if (!excluded) reports += Report(task, name, run.summary.orEmpty(), timestamp)
             }
         }
         // Older servers expose scheduled results only in the session timeline. Never read prompts.
         for (message in messages) {
             if (message.sourceKind != "scheduled_task_result" || message.isHiddenFollowUpInTimeline) continue
-            if ((message.automationRunId ?: message.automation?.runId) in knownRuns) continue
             val origin = message.automation
-            val task = origin?.id?.takeIf { it.isNotBlank() } ?: origin?.name?.takeIf { it.isNotBlank() } ?: message.chatJid
+            val taskId = origin?.id?.takeIf { it.isNotBlank() }
+            val runId = message.automationRunId?.takeIf { it.isNotBlank() } ?: origin?.runId?.takeIf { it.isNotBlank() }
+            val owners = runId?.let { knownRuns[it] }
+            if (owners != null && (taskId == null || taskId in owners)) continue
+            // Delayed release changes displayTimestamp, not when the report was produced.
+            val timestamp = time(message.timestamp)
+            if (timestamp !in cutoff..now) continue
+            val task = taskId ?: runId ?: message.id
             val title = names[task] ?: origin?.name.orEmpty().ifBlank { "定时任务" }
-            reports += Report(task, title, message.content, time(message.displayTimestamp))
+            reports += Report(task, title, message.content, timestamp)
         }
-        val reported = mutableSetOf<String>()
         for (report in reports.sortedWith(compareByDescending<Report> { it.time }.thenBy { it.task })) {
-            if (report.task in reported) continue
+            if ((Kind.Report to report.task) in spoken) continue
             val summary = clean(report.text, 140)
             if (summary.isEmpty()) continue
-            reported += report.task
-            addItem("最新简报", report.title, summary)
+            val date = report.time.atZone(zoneId).toLocalDate()
+            val intro = if (date == today) "最新简报" else "${date.year}年${date.monthValue}月${date.dayOfMonth}日简报"
+            addItem(Kind.Report, report.task, intro, report.title, summary)
         }
 
         val coveredWork = mutableSetOf<String>()
         for (item in inbox.sortedBy { it.kind }) {
-            val intro = when (item.kind) {
-                BriefingInboxItem.Kind.Question -> "请您回答"
-                BriefingInboxItem.Kind.Approval -> "请您确认"
-                BriefingInboxItem.Kind.Failure -> "定时任务失败"
+            val (kind, intro) = when (item.kind) {
+                BriefingInboxItem.Kind.Question -> Kind.Question to "请您回答"
+                BriefingInboxItem.Kind.Approval -> Kind.Approval to "请您确认"
+                BriefingInboxItem.Kind.Failure -> Kind.Failure to "定时任务失败"
             }
-            if (item.workId in coveredWork) continue
-            if (addItem(intro, item.title, clean(item.detail, 140)) && item.workId != null) {
-                coveredWork += item.workId
+            val workId = item.workId?.takeIf { it.isNotBlank() }
+            val id = item.businessId?.takeIf { it.isNotBlank() } ?: workId
+            if (addItem(kind, id, intro, item.title, clean(item.detail, 140)) && workId != null) {
+                coveredWork += workId
             }
         }
-        for (work in workItems.sortedByDescending { time(it.updatedAt) }.distinctBy { it.id }) {
-            if (work.id in coveredWork || work.isEnded || work.stage == "ended") continue
+        for (work in workItems.sortedByDescending { time(it.updatedAt) }) {
+            if (work.id.isNotBlank() && !coveredWork.add(work.id)) continue
+            if (work.isEnded || work.stage == "ended") continue
             val intro = when {
                 work.needsApproval || work.stage == "answer" -> "待您确认"
                 (work.stage ?: work.status) in setOf("running", "open", "in_progress", "working") -> "进行中的工作"
                 else -> continue
             }
-            addItem(intro, work.title, clean(work.attention?.takeIf { it.isNotBlank() } ?: work.summary, 140))
+            addItem(Kind.Work, work.id, intro, work.title, clean(work.attention?.takeIf { it.isNotBlank() } ?: work.summary, 140))
         }
     }
 

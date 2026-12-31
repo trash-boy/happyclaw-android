@@ -108,7 +108,12 @@ internal fun PlatformHubContent(
         }
         item(span = { GridItemSpan(maxLineSpan) }) { SearchField(query, search, stringResource(R.string.platform_search)) }
         item(span = { GridItemSpan(maxLineSpan) }) {
-            HubTile(Icons.Rounded.Inbox, stringResource(R.string.platform_inbox), state.currentUser?.displayName ?: stringResource(R.string.app_name), state.inboxItems().count { it.kind != InboxKind.running }.toString()) { open("inbox") }
+            val count = state.inboxItems().count { it.kind != InboxKind.running }
+            val subtitle = if (state.platform.inboxLimited) stringResource(R.string.platform_inbox_recent_scope)
+                else state.currentUser?.displayName ?: stringResource(R.string.app_name)
+            val badge = if (state.platform.inboxLimited) stringResource(R.string.platform_inbox_recent_count, count)
+                else count.toString()
+            HubTile(Icons.Rounded.Inbox, stringResource(R.string.platform_inbox), subtitle, badge) { open("inbox") }
         }
         layout.categories.forEach { (category, entries) ->
             if (entries.isNotEmpty()) item(key = "category:${category.name}", span = { GridItemSpan(maxLineSpan) }) {
@@ -384,7 +389,18 @@ internal fun PlatformPage(destination: PlatformDestination?, inbox: Boolean, sta
                         else -> {
                             if (inbox) {
                                 val pending = state.inboxItems().filter { it.title.orEmpty().contains(query, true) || it.subtitle.contains(query, true) }
-                                if (pending.isEmpty()) item { Text(stringResource(R.string.platform_empty)) }
+                                if (state.platform.inboxLimited && (pending.isNotEmpty() || query.isNotBlank())) {
+                                    item(key = "inbox:limited") {
+                                        Text(
+                                            stringResource(R.string.platform_inbox_recent_scope),
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        )
+                                    }
+                                }
+                                if (pending.isEmpty()) item {
+                                    Text(stringResource(if (state.platform.inboxLimited && query.isBlank()) R.string.platform_inbox_recent_empty else R.string.platform_empty))
+                                }
                                 items(pending, key = { it.id }) { pendingItem ->
                                     val title = pendingItem.title?.takeIf { it.isNotBlank() }
                                     PlatformStatusCard(

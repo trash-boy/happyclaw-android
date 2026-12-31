@@ -3,12 +3,18 @@ package io.happyclaw.android
 import io.happyclaw.domain.BriefingInboxItem
 import io.happyclaw.domain.CarCommuteBriefingBuilder
 import io.happyclaw.kit.*
+import java.time.Clock
+import java.time.Instant
+import java.time.ZoneOffset
 
 internal enum class InboxKind { question, approval, failure, running }
 internal enum class InboxTarget { session, workItem, automation }
 internal data class PlatformInboxItem(val id: String, val kind: InboxKind, val title: String?, val subtitle: String, val target: InboxTarget, val key: String)
 
-internal fun AppState.briefingItems() = CarCommuteBriefingBuilder.build(
+// The offline demo takes place on the fixture timeline, independently of the device date.
+private val demoClock = Clock.fixed(Instant.parse("2026-12-06T02:00:00Z"), ZoneOffset.UTC)
+
+internal fun AppState.briefingItems() = CarCommuteBriefingBuilder(if (isDemo) demoClock else Clock.systemDefaultZone()).build(
     automations = data.automations,
     runs = platform.runs,
     messages = workflow.chats.values.asSequence().flatMap { it.messages }.asIterable(),
@@ -19,7 +25,8 @@ internal fun AppState.briefingItems() = CarCommuteBriefingBuilder.build(
             InboxKind.failure -> BriefingInboxItem.Kind.Failure
             InboxKind.running -> return@mapNotNull null
         }
-        BriefingInboxItem(kind, item.title, item.subtitle, item.key.takeIf { item.target == InboxTarget.workItem })
+        BriefingInboxItem(kind, item.title, item.subtitle, item.key.takeIf { item.target == InboxTarget.workItem },
+            businessId = item.id)
     },
     workItems = workflow.workItems,
 )
