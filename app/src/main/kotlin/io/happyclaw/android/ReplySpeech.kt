@@ -9,6 +9,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.lifecycle.DefaultLifecycleObserver
 import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import io.happyclaw.kit.rethrowIfCancellation
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -64,6 +65,9 @@ internal class AndroidReplySpeechEngine(context: Context, volume: Float? = null)
 internal class ReplySpeechController(
     private val scope: CoroutineScope,
     private val createEngine: () -> ReplySpeechEngine,
+    private val focus: BriefingAudioFocus? = null,
+    private val beforeSpeak: suspend () -> Unit = { focus?.awaitSilence() },
+    private val onCancelled: () -> Unit = {},
     private val unavailable: () -> Unit,
 ) : DefaultLifecycleObserver {
     // Only the UI collection participates in Compose snapshots, never the playback jobs.
@@ -84,9 +88,12 @@ internal class ReplySpeechController(
     fun play(id: String, text: String, rate: Float? = null, onDone: () -> Unit = {}) {
         if (disposed || paused || !scope.isActive || text.isBlank()) return
         if (playback != null) stopPlayback()
+        if (focus?.request { stop() } == false) return unavailable()
         mutableActiveId.value = id
         val job = scope.launch(start = CoroutineStart.LAZY) {
             try {
+                beforeSpeak()
+                ensureActive()
                 val voice = engine ?: createEngine().also { engine = it }
                 check(withTimeoutOrNull(10_000) { voice.awaitReady() } == true)
                 ensureActive()
@@ -107,6 +114,10 @@ internal class ReplySpeechController(
                     start = end
                 }
             } catch (cancelled: CancellationException) {
+                if (playback === coroutineContext.job) {
+                    stopPlayback(release = true)
+                    onCancelled()
+                }
                 throw cancelled
             } catch (_: Exception) {
                 ensureActive()
@@ -117,12 +128,20 @@ internal class ReplySpeechController(
                 if (playback === coroutineContext.job) {
                     playback = null
                     mutableActiveId.value = null
+                    focus?.abandon()
                 }
             }
             ensureActive()
             onDone()
         }
         playback = job
+        job.invokeOnCompletion { cause ->
+            // Parent cancellation may happen before a lazy job enters its try/finally.
+            if (cause is CancellationException && playback === job) {
+                stopPlayback(release = true)
+                onCancelled()
+            }
+        }
         job.start()
     }
 
@@ -131,15 +150,22 @@ internal class ReplySpeechController(
         playback = null
         mutableActiveId.value = null
         old?.cancel()
-        stopEngine(release)
+        try { stopEngine(release) } finally { focus?.abandon() }
     }
 
     private fun stopEngine(release: Boolean) {
         val voice = engine ?: return
-        val stopped = runCatching { voice.stop() }.isSuccess
-        if (release || !stopped) {
-            engine = null
-            runCatching { voice.shutdown() }
+        var stopped = false
+        try {
+            voice.stop()
+            stopped = true
+        } catch (error: Exception) {
+            error.rethrowIfCancellation()
+        } finally {
+            if (release || !stopped) {
+                engine = null
+                try { voice.shutdown() } catch (error: Exception) { error.rethrowIfCancellation() }
+            }
         }
     }
 
@@ -165,8 +191,10 @@ internal fun rememberReplySpeech(store: WorkflowStore, target: String?): ReplySp
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val lifecycle = LocalLifecycleOwner.current.lifecycle
-    val controller = remember(context, lifecycle, store, store.generation, target) {
-        ReplySpeechController(scope, { AndroidReplySpeechEngine(context.applicationContext) }) {
+    val audio = LocalCarAudio.current
+    val controller = remember(context, lifecycle, store, store.generation, target, audio) {
+        ReplySpeechController(scope, { AndroidReplySpeechEngine(context.applicationContext) },
+            focus = audio?.channel(CarAudioCoordinator.Session.ReplyReading)) {
             Toast.makeText(context, R.string.reply_speech_unavailable, Toast.LENGTH_LONG).show()
         }
     }

@@ -166,6 +166,8 @@ class HappyClawApiClient(
                 }
                 (if (authenticated) token else null) to authGeneration
             }
+        val speech = capability == ServerCapability.audioSpeech
+        if (speech && authToken.isNullOrBlank()) throw HappyClawApiError.Unauthorized()
         val url =
             baseUrl
                 .newBuilder()
@@ -193,7 +195,7 @@ class HappyClawApiClient(
                         ?: if (method in setOf("POST", "PUT", "PATCH")) ByteArray(0).toRequestBody()
                         else null,
                 )
-        if (method != "GET") invalidate(path)
+        if (method != "GET" && !speech) invalidate(path)
         val duration = if (method == "GET" && enableResponseCache) ttl(path) else 0
         // Long polls belong to their caller: pausing the flow must cancel the wire request.
         val loginPoll = path.contains("/login/") && query["after"] != null
@@ -253,7 +255,10 @@ class HappyClawApiClient(
                                 }
                     }
                 deferred.await()
-            } else execute(request.build(), method)
+            } else execute(request.build(), method, speech)
+        if (speech && synchronized(lock) { authGeneration != requestAuthGeneration }) {
+            throw CancellationException("Speech session changed")
+        }
         if (result.code == 401) {
             clearResponseCache()
             throw HappyClawApiError.Unauthorized()
@@ -266,7 +271,10 @@ class HappyClawApiClient(
                     .getOrNull()
             // Hono's absent routes return a plain 404. A JSON resource/ACL 404
             // (e.g. "Agent not found") says nothing about route availability.
-            if (result.code == 404 && capability != null && error == null) {
+            val plainRoute = !speech || (result.headers["Content-Type"]?.substringBefore(';')?.trim()
+                ?.equals("text/plain", ignoreCase = true) != false &&
+                result.bytes.decodeToString().trim().lowercase() in setOf("", "404", "not found", "404 not found"))
+            if (result.code == 404 && capability != null && error == null && plainRoute) {
                 markUnsupported(capability, requestAuthGeneration)
                 throw HappyClawApiError.UnsupportedEndpoint(capability)
             }
@@ -283,7 +291,22 @@ class HappyClawApiClient(
         return result
     }
 
-    private suspend fun execute(request: Request, method: String): Wire {
+    private fun Response.speechBytes(): ByteArray {
+        val data = body ?: throw IOException("Missing speech body")
+        if (isSuccessful) {
+            val mime = data.contentType()?.let { "${it.type}/${it.subtype}" }
+            if (headers.values("Content-Type").size != 1 || mime !in speechTypes) throw IOException("Invalid speech MIME")
+        }
+        // Bound the decoded stream too, including chunked, gzip and non-success bodies.
+        val source = data.source()
+        if (data.contentLength() > MAX_SPEECH_BYTES || source.request(MAX_SPEECH_BYTES + 1L)) {
+            throw IOException("Speech response too large")
+        }
+        if (isSuccessful && source.exhausted()) throw IOException("Empty speech body")
+        return source.readByteArray()
+    }
+
+    private suspend fun execute(request: Request, method: String, speech: Boolean = false): Wire {
         suspend fun once(): Wire = suspendCancellableCoroutine { continuation ->
             // Login event reads long-poll for 20 seconds on the server.
             val loginPoll = method == "GET" && request.url.encodedPath.contains("/login/") && request.url.queryParameter("after") != null
@@ -291,6 +314,8 @@ class HappyClawApiClient(
             // A cancelled socket can postpone its address in OkHttp's route database.
             // Idempotent polls may try alternate addresses when reconnecting.
             val requestClient = when {
+                speech -> client.newBuilder().followRedirects(false).followSslRedirects(false)
+                    .retryOnConnectionFailure(false).cache(null).build()
                 loginPoll -> client.newBuilder().readTimeout(35, TimeUnit.SECONDS)
                     .retryOnConnectionFailure(true).build()
                 audioTranscribe -> client.newBuilder().readTimeout(AUDIO_TRANSCRIBE_TIMEOUT_SECONDS, TimeUnit.SECONDS)
@@ -301,6 +326,7 @@ class HappyClawApiClient(
             call.timeout().timeout(
                 when {
                     audioTranscribe -> AUDIO_TRANSCRIBE_TIMEOUT_SECONDS
+                    speech -> 15L
                     loginPoll -> 35L
                     method == "GET" -> 20L
                     else -> 30L
@@ -318,7 +344,7 @@ class HappyClawApiClient(
                         response.use { r ->
                             try {
                                 val result =
-                                    Wire(r.body?.bytes() ?: ByteArray(0), r.code, r.headers)
+                                    Wire(if (speech) r.speechBytes() else r.body?.bytes() ?: ByteArray(0), r.code, r.headers)
                                 if (continuation.isActive) continuation.resume(result)
                             } catch (e: IOException) {
                                 if (continuation.isActive) continuation.resumeWithException(e)
@@ -653,6 +679,16 @@ class HappyClawApiClient(
         if (e.status in setOf(404, 405, 501)) null else throw e
     }
 
+    /** One normalized sentence per POST. Callers must explicitly supply their current demo state. */
+    suspend fun synthesizeSpeech(text: String, voice: String, isDemo: Boolean, model: String? = null): ByteArray {
+        currentCoroutineContext().ensureActive()
+        check(!isDemo) { "Cloud speech is disabled in demo mode" }
+        require(text.isNotBlank() && voice.isNotBlank())
+        val json = obj("text" to text, "voice" to voice, "model" to model)
+        return wire("POST", "/api/audio/speech", body = json.toString().toRequestBody("application/json".toMediaType()),
+            headers = mapOf("Accept" to speechTypes.joinToString())).bytes
+    }
+
     suspend fun transcribeAudio(
         audioBytes: ByteArray,
         fileName: String = "dictation.wav",
@@ -808,6 +844,8 @@ class HappyClawApiClient(
         }
 
     companion object {
+        const val MAX_SPEECH_BYTES = 4 * 1024 * 1024
+        private val speechTypes = setOf("audio/mpeg", "audio/mp4", "audio/wav")
         val defaultClient: OkHttpClient =
             OkHttpClient.Builder()
                 .connectTimeout(20, TimeUnit.SECONDS)

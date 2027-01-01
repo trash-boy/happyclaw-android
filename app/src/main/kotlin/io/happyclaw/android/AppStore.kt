@@ -61,6 +61,7 @@ class AppStore(
     private val pendingDictations: PendingDictationQueue? = null,
     private val dictationCacheDir: java.io.File? = null,
     private val dictationDispatcher: CoroutineDispatcher = dictationAudioDispatcher,
+    private val speechCache: EncryptedSpeechDiskCache? = null,
 ) : Closeable {
     private val mutableState = MutableStateFlow(AppState(restoring = autoRestore))
     val state = mutableState.asStateFlow()
@@ -76,6 +77,7 @@ class AppStore(
     private var service: AppService? = null
     private var socket: AppSocket? = null
     private var activeCredentials: ServerCredentials? = null
+    private var speechCleanup: Job? = null
     private var retryJob: Job? = null
     private var pairingJob: Job? = null
     private var networkRevision = 0L
@@ -137,8 +139,36 @@ class AppStore(
         appearanceWrites.trySend(mutableAppearance.value)
     }
 
+    /** The caller must obtain explicit consent before requesting a sentence from SpeechSentenceSplitter. */
+    internal suspend fun synthesizeSpeech(
+        workspaceScope: String, sentence: String, voice: String, cloudSpeechEnabled: Boolean, model: String? = null,
+    ): ByteArray {
+        val current = state.value
+        check(cloudSpeechEnabled && current.connection == ConnectionState.connected && !current.isDemo)
+        val account = checkNotNull(current.currentUser).id
+        val client = checkNotNull(service)
+        val text = SpeechSentenceSplitter.split(sentence).single()
+        require(account.isNotBlank() && workspaceScope.isNotBlank() && text.isNotBlank() && voice.isNotBlank())
+        val key = SpeechCacheKey(current.serverURL, account, workspaceScope, text, voice, model = model)
+        fun checkIdentity() {
+            if (state.value.identity != current.identity || state.value.currentUser?.id != account || service !== client) {
+                throw CancellationException("Speech identity changed")
+            }
+        }
+        val load: suspend () -> ByteArray = {
+            checkIdentity()
+            client.synthesizeSpeech(text, voice, current.isDemo, model)
+        }
+        val result = speechCache?.getOrLoad(key, load) ?: load()
+        checkIdentity()
+        return result
+    }
+
     private fun retire(): AppService? {
-        if (service != null || state.value.isDemo) cleanDictationCache()
+        if (service != null || state.value.isDemo) {
+            cleanDictationCache()
+            speechCleanup = speechCache?.invalidate(scope)
+        }
         pairingJob?.cancel()
         pairingJob = null
         vault?.close(); vault = null
@@ -211,6 +241,7 @@ class AppStore(
                 val saved = persistence.withLock { credentials.read() }
                 ensureActive()
                 if (saved == null) {
+                    speechCleanup = speechCache?.invalidate(scope)
                     pendingDictations?.reset()
                     mutableState.update { it.copy(restoring = false) }
                     return@launch
@@ -250,6 +281,7 @@ class AppStore(
             // Invalidate pending recorder callbacks before suspending for snapshot cleanup.
             workflows.reset()
             platforms.reset()
+            speechCleanup = speechCache?.invalidate(scope)
             pendingDictations?.reset(verified)
             mutableState.update { it.copy(data = StateSnapshot(), workflow = WorkflowState(), platform = PlatformState()) }
             persistence.withLock { snapshots.clear(saved) }
@@ -589,7 +621,10 @@ class AppStore(
             if (!wasDemo) optional {
                 persistence.withLock { credentials.clear(); saved?.let { snapshots.clear(it) } }
             }
-            try { if (!wasDemo) old?.logout() }
+            try {
+                speechCleanup?.join()
+                if (!wasDemo) old?.logout()
+            }
             catch (e: CancellationException) { throw e }
             catch (_: Exception) { /* Local logout still succeeds offline. */ }
             finally { old?.close() }

@@ -6,6 +6,7 @@ import android.media.AudioManager
 import androidx.lifecycle.DefaultLifecycleObserver
 import androidx.lifecycle.LifecycleOwner
 import io.happyclaw.domain.CarBriefingItem
+import io.happyclaw.kit.rethrowIfCancellation
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -14,6 +15,7 @@ import kotlinx.coroutines.isActive
 internal interface BriefingAudioFocus {
     fun request(onLoss: () -> Unit): Boolean
     fun abandon()
+    suspend fun awaitSilence() {}
 }
 
 internal class AndroidBriefingAudioFocus(
@@ -62,7 +64,8 @@ internal class CarBriefingPlayer(
 ) : DefaultLifecycleObserver {
     private val playback = MutableStateFlow(BriefingPlayback())
     val state = playback.asStateFlow()
-    private val speech = ReplySpeechController(scope, createEngine) { pause(R.string.reply_speech_unavailable) }
+    private val speech = ReplySpeechController(scope, createEngine, beforeSpeak = focus::awaitSilence,
+        onCancelled = { pause() }) { pause(R.string.reply_speech_unavailable) }
     private var disposed = false
     private var background = false
 
@@ -70,7 +73,11 @@ internal class CarBriefingPlayer(
         val current = state.value
         if (current.playing) return pause()
         if (items.isEmpty() || disposed || background || !scope.isActive) return
-        if (!runCatching { focus.request { pause() } }.getOrDefault(false)) {
+        val granted = try { focus.request { pause() } } catch (error: Exception) {
+            error.rethrowIfCancellation()
+            false
+        }
+        if (!granted) {
             playback.value = current.copy(error = R.string.briefing_focus_unavailable)
             return
         }
@@ -106,8 +113,9 @@ internal class CarBriefingPlayer(
     private fun pause(error: Int? = null, completed: Boolean = false) {
         if (!state.value.playing) return
         playback.value = state.value.copy(playing = false, completed = completed, error = error)
-        speech.stop()
-        runCatching { focus.abandon() }
+        try { speech.stop() } finally {
+            try { focus.abandon() } catch (error: Exception) { error.rethrowIfCancellation() }
+        }
     }
 
     override fun onResume(owner: LifecycleOwner) { background = false }

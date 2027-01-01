@@ -32,6 +32,7 @@ internal suspend fun playRestWake(
     focus: BriefingAudioFocus,
     createEngine: () -> ReplySpeechEngine,
     isCurrent: () -> Boolean = { true },
+    canStart: () -> Boolean = { true },
     lines: suspend () -> List<String>,
 ): Int? {
     var engine: ReplySpeechEngine? = null
@@ -44,10 +45,15 @@ internal suspend fun playRestWake(
         val voice = createEngine().also { engine = it }
         check(withTimeoutOrNull(5_000) { voice.awaitReady() } == true)
         playback.ensureActive()
-        if (!isCurrent()) return null
+        if (!isCurrent() || !canStart()) return null
         voice.setRate(0.9f)
-        held = focus.request { playback.cancel() }
+        held = focus.request {
+            try { voice.stop() } catch (error: Exception) { error.rethrowIfCancellation() }
+            finally { playback.cancel() }
+        }
         if (!held) return R.string.briefing_focus_unavailable
+        focus.awaitSilence()
+        playback.ensureActive()
         check(withTimeoutOrNull(90_000) {
             for (line in text) {
                 ensureActive()

@@ -1,11 +1,9 @@
 package io.happyclaw.android
 
-import android.media.AudioManager
 import android.os.SystemClock
 import android.provider.Settings
 import android.view.ViewTreeObserver
 import android.view.Window
-import android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.gestures.awaitEachGesture
@@ -56,17 +54,11 @@ import java.util.Locale
 internal const val REST_ROUTE = "carRest"
 private val clockFormat = DateTimeFormatter.ofPattern("HH:mm", Locale.ROOT)
 
-private class AndroidRestWindow(private val window: Window) : RestWindow {
+private class AndroidRestWindow(private val window: Window) : RestWindow, PolicyWindow by AndroidPolicyWindow(window) {
     private val bars = WindowCompat.getInsetsController(window, window.decorView)
     private var behavior = WindowInsetsControllerCompat.BEHAVIOR_DEFAULT
     private var visibleBars = 0
     private var lastShownBars = 0
-    override var brightness: Float
-        get() = window.attributes.screenBrightness
-        set(value) { window.attributes = window.attributes.apply { screenBrightness = value } }
-    override var keepAwake: Boolean
-        get() = window.attributes.flags and FLAG_KEEP_SCREEN_ON != 0
-        set(value) { if (value) window.addFlags(FLAG_KEEP_SCREEN_ON) else window.clearFlags(FLAG_KEEP_SCREEN_ON) }
 
     // Both the normalized setting and the framework integer overlay are optional on OEM builds.
     private inline fun <T> readSetting(read: () -> T): T? = try {
@@ -147,9 +139,11 @@ internal class RestStatusSemantics(
 internal fun CarRestScreen(activity: ComponentActivity, state: StateFlow<AppState>, identity: Long, exit: () -> Unit) {
     val context = LocalContext.current.applicationContext
     val scope = rememberCoroutineScope()
-    val session = remember(activity, identity) {
+    val policy = checkNotNull(LocalWindowPolicy.current)
+    val audio = checkNotNull(LocalCarAudio.current)
+    val session = remember(activity, identity, policy, audio) {
         fun isCurrent() = state.value.let { it.identity == identity && it.connection == ConnectionState.connected }
-        CarRestSession(scope, RestWindowLease(AndroidRestWindow(activity.window)), SystemClock::elapsedRealtime,
+        CarRestSession(scope, RestWindowLease(AndroidRestWindow(activity.window), policy), SystemClock::elapsedRealtime,
             System::currentTimeMillis, summarize = { start, end ->
                 val snapshot = state.value
                 check(snapshot.identity == identity && snapshot.connection == ConnectionState.connected)
@@ -157,10 +151,10 @@ internal fun CarRestScreen(activity: ComponentActivity, state: StateFlow<AppStat
                 check(isCurrent())
                 items
             }) { summary ->
-            val focus = AndroidBriefingAudioFocus(context.getSystemService(AudioManager::class.java),
-                AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK)
-            playRestWake(focus, { AndroidReplySpeechEngine(context, volume = 0.55f) },
-                isCurrent = ::isCurrent) { context.restWakeLines(summary) }
+            val revision = audio.revision
+            playRestWake(audio.channel(CarAudioCoordinator.Session.RestWake),
+                { AndroidReplySpeechEngine(context, volume = 0.55f) }, isCurrent = ::isCurrent,
+                canStart = { audio.revision == revision }) { context.restWakeLines(summary) }
         }
     }
     RestSessionEffects(session, activity)

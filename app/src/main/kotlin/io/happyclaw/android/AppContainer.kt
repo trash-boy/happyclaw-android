@@ -44,6 +44,7 @@ class AppContainer(context: Context) {
     val appStore = AppStore(credentials, appearance,
         loginMethods = DataStoreLoginMethodRepository(context),
         dictationCacheDir = context.cacheDir,
+        speechCache = EncryptedSpeechDiskCache(File(context.cacheDir, "speech-v1")),
         serviceFactory = { server, token -> ApiAppService(HappyClawApiClient(server, token, client = http, enableResponseCache = true)) },
         text = { context.applicationContext.getString(it) },
         snapshots = DiskStateSnapshotStore(File(context.cacheDir, "state-v1")),

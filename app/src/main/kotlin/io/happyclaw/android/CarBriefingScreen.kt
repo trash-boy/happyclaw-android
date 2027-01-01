@@ -1,6 +1,5 @@
 package io.happyclaw.android
 
-import android.media.AudioManager
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
@@ -32,9 +31,12 @@ internal fun CarBriefingScreen(store: PlatformStore, identity: Long, back: () ->
     var autoPlay by rememberSaveable { mutableStateOf(true) }
     var queue by remember { mutableStateOf<List<CarBriefingItem>?>(null) }
     LaunchedEffect(Unit) { queue = store.commuteBriefing() }
-    val player = remember(queue, lifecycle) {
+    val audio = LocalCarAudio.current
+    val entryRevision = remember(audio) { audio?.revision }
+    val player = remember(queue, lifecycle, audio) {
+        if (audio == null) return@remember null
         queue?.takeIf { it.isNotEmpty() }?.let { items ->
-            CarBriefingPlayer(items, scope, AndroidBriefingAudioFocus(context.getSystemService(AudioManager::class.java))) {
+            CarBriefingPlayer(items, scope, audio.channel(CarAudioCoordinator.Session.CommuteBriefing)) {
                 AndroidReplySpeechEngine(context)
             }
         }
@@ -53,7 +55,7 @@ internal fun CarBriefingScreen(store: PlatformStore, identity: Long, back: () ->
         if (player != null) lifecycle.withResumed {
             if (autoPlay) {
                 autoPlay = false
-                player.toggle()
+                if (audio?.revision == entryRevision) player.toggle()
             }
         }
     }

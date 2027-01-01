@@ -10,6 +10,8 @@ interface AppService : Closeable, WorkflowService, PlatformService, VaultService
     suspend fun login(username: String, password: String): LoginOutcome
     suspend fun verifyTwoFactor(challenge: String, code: String): LoginOutcome.Authenticated
     suspend fun pair(code: String): LoginOutcome.Authenticated
+    suspend fun synthesizeSpeech(text: String, voice: String, isDemo: Boolean, model: String?): ByteArray =
+        throw HappyClawApiError.UnsupportedEndpoint(ServerCapability.audioSpeech)
     suspend fun me(): UserPublic
     suspend fun logout()
     suspend fun evictIdleConnections() {}
@@ -22,6 +24,8 @@ class ApiAppService(private val api: HappyClawApiClient) : AppService, WorkflowS
     override suspend fun login(username: String, password: String) = api.login(username, password)
     override suspend fun verifyTwoFactor(challenge: String, code: String) = api.verifyTwoFactor(challenge, code)
     override suspend fun pair(code: String) = api.redeemPairingCode(code, android.os.Build.MODEL)
+    override suspend fun synthesizeSpeech(text: String, voice: String, isDemo: Boolean, model: String?) =
+        api.synthesizeSpeech(text, voice, isDemo, model)
     override suspend fun me() = api.me().user
     override suspend fun logout() = api.logout()
     override suspend fun evictIdleConnections() = api.evictIdleConnections()
