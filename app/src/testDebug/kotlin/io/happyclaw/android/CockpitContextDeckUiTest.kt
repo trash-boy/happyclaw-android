@@ -70,7 +70,7 @@ class CockpitContextDeckUiTest {
                             onReadParkingMemo = {},
                             onClearParkingMemo = {},
                         )
-                        EvaNavigationDialog(
+                        EvaNavigationCard(
                             destination = CarDestination("杭州东站", "30.29,120.21"),
                             hasContainerMap = hasMapApp,
                             onCopyDestination = {},

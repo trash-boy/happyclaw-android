@@ -67,6 +67,7 @@ internal fun Context.hasGeoMapReceiver(destination: CarDestination): Boolean =
 internal fun evaNavigationPhrase(destination: CarDestination): String =
     "Hi EVA，导航去 ${destination.name}"
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun EvaNavigationDialog(
     destination: CarDestination,
@@ -75,47 +76,73 @@ internal fun EvaNavigationDialog(
     onOpenContainerMap: () -> Unit,
     onDismiss: () -> Unit,
 ) {
+    BasicAlertDialog(onDismissRequest = onDismiss) {
+        EvaNavigationCard(
+            destination = destination,
+            hasContainerMap = hasContainerMap,
+            onCopyDestination = onCopyDestination,
+            onOpenContainerMap = onOpenContainerMap,
+            onDismiss = onDismiss,
+        )
+    }
+}
+
+@Composable
+internal fun EvaNavigationCard(
+    destination: CarDestination,
+    hasContainerMap: Boolean,
+    onCopyDestination: () -> Unit,
+    onOpenContainerMap: () -> Unit,
+    onDismiss: () -> Unit,
+) {
     val colors = LocalCockpitColors.current
     val cockpitType = LocalCockpitTypography.current
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        modifier = Modifier.testTag("eva.nav.dialog"),
-        containerColor = colors.elevated,
-        titleContentColor = colors.textPrimary,
-        textContentColor = colors.textSecondary,
-        title = {
+    Surface(
+        modifier = Modifier.fillMaxWidth().testTag("eva.nav.dialog"),
+        shape = RoundedCornerShape(20.dp),
+        color = colors.elevated,
+        border = BorderStroke(CockpitTokens.borderWidth, colors.border),
+    ) {
+        Column(
+            Modifier.padding(20.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp),
+        ) {
             Row(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(10.dp),
             ) {
                 Icon(Icons.Rounded.RecordVoiceOver, contentDescription = null, tint = colors.accent)
-                Text(stringResource(R.string.car_eva_dialog_title), style = cockpitType.cardTitle)
+                Text(stringResource(R.string.car_eva_dialog_title), style = cockpitType.cardTitle, color = colors.textPrimary)
             }
-        },
-        text = {
-            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                Surface(
-                    Modifier.fillMaxWidth().testTag("eva.nav.phrase"),
-                    shape = RoundedCornerShape(14.dp),
-                    color = colors.canvas,
-                    border = BorderStroke(CockpitTokens.borderWidth, colors.accent),
-                ) {
-                    Text(
-                        evaNavigationPhrase(destination),
-                        Modifier.padding(16.dp),
-                        style = MaterialTheme.typography.headlineSmall.copy(fontWeight = FontWeight.Bold),
-                        color = colors.textPrimary,
-                    )
-                }
+            Surface(
+                Modifier.fillMaxWidth().testTag("eva.nav.phrase"),
+                shape = RoundedCornerShape(14.dp),
+                color = colors.canvas,
+                border = BorderStroke(CockpitTokens.borderWidth, colors.accent),
+            ) {
                 Text(
-                    stringResource(R.string.car_eva_dialog_hint),
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = colors.textSecondary,
+                    evaNavigationPhrase(destination),
+                    Modifier.padding(16.dp),
+                    style = MaterialTheme.typography.headlineSmall.copy(fontWeight = FontWeight.Bold),
+                    color = colors.textPrimary,
                 )
             }
-        },
-        confirmButton = {
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text(
+                stringResource(R.string.car_eva_dialog_hint),
+                style = MaterialTheme.typography.bodyMedium,
+                color = colors.textSecondary,
+            )
+            Row(
+                Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                TextButton(
+                    onClick = onDismiss,
+                    modifier = Modifier.heightIn(min = 52.dp).testTag("eva.nav.close"),
+                ) {
+                    Text(stringResource(R.string.dismiss))
+                }
                 if (hasContainerMap) {
                     FilledTonalButton(
                         onClick = onOpenContainerMap,
@@ -135,14 +162,6 @@ internal fun EvaNavigationDialog(
                     Text(stringResource(R.string.car_eva_copy_place))
                 }
             }
-        },
-        dismissButton = {
-            TextButton(
-                onClick = onDismiss,
-                modifier = Modifier.heightIn(min = 52.dp).testTag("eva.nav.close"),
-            ) {
-                Text(stringResource(R.string.dismiss))
-            }
-        },
-    )
+        }
+    }
 }

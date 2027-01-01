@@ -7,8 +7,9 @@ import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from jituo_phone_use_e2e import (FULL, SPLIT, NARROW, TABS, Suite, countdown, display_value,
-                                layout, matches_key, mode_selected, progress, selected)
+from jituo_phone_use_e2e import (COCKPIT, FULL, SPLIT, NARROW, TABS, Suite, briefing_ready,
+                                countdown, display_value, layout, matches_key, mode_selected,
+                                progress, selected)
 from phone_use import Node, Phone, elements, is_tag, selection_confirmed
 
 
@@ -97,6 +98,8 @@ class ProtocolTest(unittest.TestCase):
              'content': [{'type': 'text', 'text': 'Switched to Xiaomi Pad 6S Pro (android:fixture)'}]},
             {'structuredContent': {'success': True, 'device_id': target, 'name': 'Xiaomi Pad 6S Pro', 'os': 'Android 15'},
              'content': [{'type': 'text', 'text': '已切换到 Xiaomi Pad 6S Pro (24018RPACC Android 15, android:fixture)'}]},
+            {'structuredContent': {'delivery': 'not_sent', 'operationId': 'op-1', 'trace': {'traceId': 'op-1'}},
+             'content': [{'type': 'text', 'text': '已经在控制 24018RPACC (android, android:fixture),之后固定控制这台'}]},
         ):
             with self.subTest(reply=reply):
                 self.assertTrue(selection_confirmed(reply, target))
@@ -334,6 +337,32 @@ class AcceptanceTest(unittest.TestCase):
             nodes = [node('briefing.progress', f'1 / {count}'), node('briefing.body', body)]
             self.assertEqual(expected, bool(progress(nodes, 1)))
             self.assertFalse(progress(nodes, 2))
+        # V2 silent degradation on head units without system Chinese TTS: no red error allowed.
+        silent_nodes = [
+            node('briefing.progress', '1 / 2'),
+            node('briefing.body', '最新简报'),
+            node('briefing.silent', '静音要点阅读模式（未检测到语音引擎）'),
+            node('briefing.play', '播放'),
+        ]
+        self.assertTrue(briefing_ready(silent_nodes, 1))
+        red_error_nodes = silent_nodes + [node('', '暂时无法朗读，请检查系统语音合成引擎和语音包。')]
+        self.assertFalse(briefing_ready(red_error_nodes, 1))
+
+    def test_cockpit_1640x960_requires_wide_timeline_and_three_panes(self):
+        base = chat(COCKPIT)
+        three_pane = base + [
+            node('chat.sidebar', bounds=[160, 0, 816, 1920]),
+            node('chat.timeline', bounds=[840, 120, 2512, 1680]),
+            node('chat.deck', bounds=[2584, 0, 3280, 1920]),
+        ]
+        self.assertTrue(layout(three_pane, COCKPIT))
+        # Reject regression back to 720dp (1440px @ 320dpi) narrow center column.
+        locked_720 = base + [
+            node('chat.sidebar', bounds=[160, 0, 816, 1920]),
+            node('chat.timeline', bounds=[1100, 120, 2540, 1680]),
+            node('chat.deck', bounds=[2584, 0, 3280, 1920]),
+        ]
+        self.assertFalse(layout(locked_720, COCKPIT))
 
     def test_tc06_preset_pause_and_extension(self):
         for minutes in (10, 20, 30, 35):

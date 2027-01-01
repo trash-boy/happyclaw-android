@@ -6,6 +6,10 @@
     <string name="car_viewport">当前视口: %1$d×%2$d dp (%3$d dpi)</string>
     <string name="car_deck_show">展开副驾面板</string>
     <string name="car_deck_hide">收起副驾面板</string>
+    <string name="car_handedness_label">向日葵旋转屏槽位朝向（非镜像翻转）</string>
+    <string name="car_handedness_driver_left">主驾左舵（默认）</string>
+    <string name="car_handedness_passenger_right">副驾右舵（向日葵偏转）</string>
+    <string name="car_handedness_toggle">切换主/副驾槽位朝向</string>
     <string name="car_chat_more">更多对话操作</string>
     <string name="car_chat_briefing">通勤播报</string>
     <string name="car_settings_version">%1$s (%2$s)</string>

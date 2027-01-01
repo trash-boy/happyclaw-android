@@ -391,49 +391,61 @@ internal fun FloatingComposer(chat: ChatSessionState, store: WorkflowStore, targ
                                 trailingIcon = { Icon(Icons.Rounded.Close, stringResource(R.string.remove_image), Modifier.size(16.dp)) })
                         }
                     }
-                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                        if (!carMode) {
-                            ActionIcon(Icons.Rounded.AddPhotoAlternate, stringResource(R.string.attach_image), enabled = hasTarget && chat.images.size < AttachmentLimits.IMAGE_COUNT, onClick = attach)
-                        } else if (!stackedCarActions && dictate != null) {
-                            Button(onClick = dictate, enabled = hasTarget,
-                                modifier = Modifier.testTag("composer.voice").heightIn(min = 56.dp),
-                                contentPadding = PaddingValues(horizontal = 12.dp)) {
-                                Text(stringResource(R.string.car_voice_input), maxLines = 1)
-                            }
-                        }
-                        BasicTextField(
-                            value = editor.value,
-                            onValueChange = { next -> editor.edit(next, draft) },
-                            modifier = Modifier.weight(1f).then(editorModifier),
-                            textStyle = MaterialTheme.typography.bodyLarge.copy(color = tokens.textPrimary),
-                            cursorBrush = SolidColor(tokens.accent),
-                            maxLines = if (compactHeight) 3 else 6,
-                            decorationBox = { inner -> Box { if (editor.value.text.isEmpty()) Text(if (carMode) inputLabel else stringResource(R.string.composer_hint), maxLines = 1, style = MaterialTheme.typography.bodyLarge, color = tokens.textMuted); inner() } },
-                        )
-                        if (!stackedCarActions) {
-                            if (carMode) ActionIcon(Icons.Rounded.AddPhotoAlternate, stringResource(R.string.attach_image),
-                                enabled = hasTarget && chat.images.size < AttachmentLimits.IMAGE_COUNT,
-                                modifier = Modifier.testTag("composer.attach"), onClick = attach)
-                            if (carMode && imeOpen) {
-                                ActionIcon(Icons.Rounded.KeyboardHide, stringResource(R.string.hide_keyboard), modifier = Modifier.testTag("composer.hideKeyboard").size(48.dp)) {
-                                    focusManager.clearFocus()
-                                    keyboard?.hide()
+                    val reverseComposerSlots = carMode && !stackedCarActions &&
+                        LocalCockpitHandedness.current == io.happyclaw.domain.CockpitHandedness.PassengerRight
+                    val hasLeadingComposerSlot = (!carMode) || (!stackedCarActions && dictate != null)
+                    CockpitThreeSlotRow(
+                        reverseSlots = reverseComposerSlots,
+                        modifier = Modifier.fillMaxWidth(),
+                        spacing = 4.dp,
+                        leading = if (!hasLeadingComposerSlot) null else ({
+                            if (!carMode) {
+                                ActionIcon(Icons.Rounded.AddPhotoAlternate, stringResource(R.string.attach_image), enabled = hasTarget && chat.images.size < AttachmentLimits.IMAGE_COUNT, onClick = attach)
+                            } else if (!stackedCarActions && dictate != null) {
+                                Button(onClick = dictate, enabled = hasTarget,
+                                    modifier = Modifier.testTag("composer.voice").heightIn(min = 56.dp),
+                                    contentPadding = PaddingValues(horizontal = 12.dp)) {
+                                    Text(stringResource(R.string.car_voice_input), maxLines = 1)
                                 }
                             }
-                            if (chat.streaming && hasDraft) FilledTonalIconButton(onClick = {
-                                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove); send()
-                            }, enabled = hasTarget && canSend, modifier = Modifier.size(if (carMode) 48.dp else 36.dp)) {
-                                Icon(Icons.Rounded.ArrowUpward, stringResource(if (chat.mode == FollowUpMode.queue) R.string.queue else R.string.steer), Modifier.size(18.dp))
-                            }
-                            if (carMode) {
-                                Button(onClick = action, enabled = actionEnabled, modifier = Modifier.testTag("composer.action").heightIn(min = 48.dp), contentPadding = PaddingValues(horizontal = 16.dp)) { Text(actionLabel) }
-                            } else {
-                                FilledIconButton(onClick = action, enabled = actionEnabled, modifier = Modifier.testTag("composer.action").size(44.dp), shape = CircleShape) {
-                                    Icon(if (stopping) Icons.Rounded.Stop else Icons.Rounded.ArrowUpward, actionLabel)
+                        }),
+                        center = {
+                            BasicTextField(
+                                value = editor.value,
+                                onValueChange = { next -> editor.edit(next, draft) },
+                                modifier = Modifier.fillMaxWidth().then(editorModifier),
+                                textStyle = MaterialTheme.typography.bodyLarge.copy(color = tokens.textPrimary),
+                                cursorBrush = SolidColor(tokens.accent),
+                                maxLines = if (compactHeight) 3 else 6,
+                                decorationBox = { inner -> Box { if (editor.value.text.isEmpty()) Text(if (carMode) inputLabel else stringResource(R.string.composer_hint), maxLines = 1, style = MaterialTheme.typography.bodyLarge, color = tokens.textMuted); inner() } },
+                            )
+                        },
+                        trailing = if (stackedCarActions) null else ({
+                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                if (carMode) ActionIcon(Icons.Rounded.AddPhotoAlternate, stringResource(R.string.attach_image),
+                                    enabled = hasTarget && chat.images.size < AttachmentLimits.IMAGE_COUNT,
+                                    modifier = Modifier.testTag("composer.attach"), onClick = attach)
+                                if (carMode && imeOpen) {
+                                    ActionIcon(Icons.Rounded.KeyboardHide, stringResource(R.string.hide_keyboard), modifier = Modifier.testTag("composer.hideKeyboard").size(48.dp)) {
+                                        focusManager.clearFocus()
+                                        keyboard?.hide()
+                                    }
+                                }
+                                if (chat.streaming && hasDraft) FilledTonalIconButton(onClick = {
+                                    haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove); send()
+                                }, enabled = hasTarget && canSend, modifier = Modifier.size(if (carMode) 48.dp else 36.dp)) {
+                                    Icon(Icons.Rounded.ArrowUpward, stringResource(if (chat.mode == FollowUpMode.queue) R.string.queue else R.string.steer), Modifier.size(18.dp))
+                                }
+                                if (carMode) {
+                                    Button(onClick = action, enabled = actionEnabled, modifier = Modifier.testTag("composer.action").heightIn(min = 48.dp), contentPadding = PaddingValues(horizontal = 16.dp)) { Text(actionLabel) }
+                                } else {
+                                    FilledIconButton(onClick = action, enabled = actionEnabled, modifier = Modifier.testTag("composer.action").size(44.dp), shape = CircleShape) {
+                                        Icon(if (stopping) Icons.Rounded.Stop else Icons.Rounded.ArrowUpward, actionLabel)
+                                    }
                                 }
                             }
-                        }
-                    }
+                        }),
+                    )
                 }
                 if (stackedCarActions) {
                     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
