@@ -679,6 +679,10 @@ class HappyClawApiClient(
         if (e.status in setOf(404, 405, 501)) null else throw e
     }
 
+    /** Passive read-only cockpit telemetry cache. Never wakes a sleeping vehicle. */
+    suspend fun fetchCockpitSnapshot(): CockpitSnapshot =
+        decode(request("GET", "/api/cockpit/snapshot"))
+
     /** One normalized sentence per POST. Callers must explicitly supply their current demo state. */
     suspend fun synthesizeSpeech(text: String, voice: String, isDemo: Boolean, model: String? = null): ByteArray {
         currentCoroutineContext().ensureActive()

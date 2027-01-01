@@ -26,9 +26,14 @@ import io.happyclaw.design.LocalHappyClawTokens
 import io.happyclaw.domain.AppTab
 import io.happyclaw.domain.PlatformDestination
 import io.happyclaw.kit.ContextUsage
+import kotlinx.coroutines.launch
 
 internal val LocalCockpitWindowWidth = compositionLocalOf<Dp?> { null }
-internal data class CockpitActions(val open: (String) -> Unit, val refresh: () -> Unit)
+internal data class CockpitActions(
+    val open: (String) -> Unit,
+    val refresh: () -> Unit,
+    val loadCockpitSnapshot: () -> Unit = {},
+)
 internal val LocalCockpitActions = compositionLocalOf<CockpitActions?> { null }
 internal data class CockpitPanes(val plan: CockpitLayoutPlan, val toggleDeck: () -> Unit)
 internal val LocalCockpitPanes = compositionLocalOf<CockpitPanes?> { null }
@@ -71,6 +76,32 @@ internal fun CockpitChat(
                 val panes = CockpitPanes(plan) {
                     if (dockable) deckExpanded = !deckExpanded else drawer = true
                 }
+                val parkingStore = rememberCockpitParkingMemoStore()
+                val readParkingMemo = rememberParkingMemoSpeech()
+                val scope = rememberCoroutineScope()
+                val serverOrigin = if (state.isDemo) "demo" else state.serverURL
+                val accountId = state.currentUser?.id.ifNullOrBlank { if (state.isDemo) "demo" else "" }
+                var parkingMemo by remember(serverOrigin, accountId) { mutableStateOf<ParkingSpotMemo?>(null) }
+                var parkingEditorOpen by remember(serverOrigin, accountId) { mutableStateOf(false) }
+                LaunchedEffect(serverOrigin, accountId) {
+                    parkingMemo = if (accountId.isNotBlank()) parkingStore.read(serverOrigin, accountId) else null
+                }
+                if (parkingEditorOpen) {
+                    ParkingMemoDialog(
+                        initialNote = parkingMemo?.note.orEmpty(),
+                        onConfirmSave = { confirmed ->
+                            parkingEditorOpen = false
+                            if (accountId.isNotBlank()) {
+                                scope.launch {
+                                    parkingMemo = runCatching {
+                                        parkingStore.save(serverOrigin, accountId, confirmed)
+                                    }.getOrNull()
+                                }
+                            }
+                        },
+                        onDismiss = { parkingEditorOpen = false },
+                    )
+                }
                 Row(Modifier.fillMaxSize()) {
                     if (!plan.sessionsInSheet) {
                         Box(Modifier.width(plan.sessionsWidth).fillMaxHeight().background(colors.surface).testTag("chat.sidebar")) {
@@ -88,39 +119,44 @@ internal fun CockpitChat(
                         }
                     }
                     if (deck > 0.dp) Box(Modifier.width(deck).fillMaxHeight()) {
-                        ContextDeckSlot(state, Modifier.fillMaxSize())
+                        CockpitContextDeck(
+                            state = state,
+                            modifier = Modifier.fillMaxSize(),
+                            parkingMemo = parkingMemo,
+                            onOpenParkingEditor = { parkingEditorOpen = true },
+                            onReadParkingMemo = readParkingMemo,
+                            onClearParkingMemo = {
+                                scope.launch {
+                                    parkingStore.clear(serverOrigin, accountId)
+                                    parkingMemo = null
+                                }
+                            },
+                        )
                         VerticalDivider(Modifier.align(Alignment.CenterStart), color = colors.border)
                     }
                 }
                 if (drawer) InsetBottomSheet(onDismissRequest = { drawer = false }) {
-                    ContextDeckSlot(state, Modifier.fillMaxWidth()) { drawer = false }
+                    CockpitContextDeck(
+                        state = state,
+                        modifier = Modifier.fillMaxWidth(),
+                        parkingMemo = parkingMemo,
+                        onOpenParkingEditor = { drawer = false; parkingEditorOpen = true },
+                        onReadParkingMemo = readParkingMemo,
+                        onClearParkingMemo = {
+                            scope.launch {
+                                parkingStore.clear(serverOrigin, accountId)
+                                parkingMemo = null
+                            }
+                        },
+                    ) { drawer = false }
                 }
             }
         }
     }
 }
 
-/** Read-only slot. Use the current selection and the existing briefing route without fetching data. */
-@Composable
-private fun ContextDeckSlot(state: AppState, modifier: Modifier, dismiss: () -> Unit = {}) {
-    val actions = LocalCockpitActions.current
-    val workspace = state.data.workspaces.firstOrNull { it.jid == state.data.selectedWorkspaceJid }
-    val session = state.data.sessionsByWorkspace[workspace?.jid]?.firstOrNull { it.id == state.data.selectedSessionId }
-    Column(modifier.testTag("chat.deck").background(MaterialTheme.colorScheme.surface)
-        .verticalScroll(rememberScrollState()).padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-        if (actions != null) Button({ dismiss(); actions.open(BRIEFING_ROUTE) },
-            Modifier.fillMaxWidth().heightIn(min = 56.dp).testTag("chat.deck.briefing")) {
-            Icon(Icons.Rounded.Radio, null)
-            Spacer(Modifier.width(8.dp))
-            Text(stringResource(R.string.briefing_title))
-        }
-        PaperCard(Modifier.fillMaxWidth()) {
-            Text(session?.name ?: stringResource(R.string.choose_session), style = MaterialTheme.typography.titleMedium)
-            workspace?.let { Text(it.name, color = MaterialTheme.colorScheme.onSurfaceVariant) }
-            state.activeChat().model?.activeOption?.displayName?.let { Text(it, style = MaterialTheme.typography.bodyMedium) }
-        }
-    }
-}
+private inline fun String?.ifNullOrBlank(fallback: () -> String): String =
+    if (this.isNullOrBlank()) fallback() else this
 
 @Composable
 internal fun CockpitTopBar(

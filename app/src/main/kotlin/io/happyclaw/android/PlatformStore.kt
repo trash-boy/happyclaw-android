@@ -18,6 +18,7 @@ data class PlatformState(
     val usage: UsageSummary? = null,
     val billing: BillingBalance? = null,
     val monitor: MonitorSystemStatus? = null,
+    val cockpitSnapshot: CockpitSnapshot? = null,
     val serverVersion: ServerVersion? = null,
     val credentialCount: Int = 0,
     val credentialWarningCount: Int = 0,
@@ -113,6 +114,49 @@ class PlatformStore(
         }
     }
     fun version(force: Boolean = false) = load(ServerCapability.serverVersion, force, { ServerVersion("demo") }, { it.serverVersion() }) { v -> edit { it.copy(serverVersion = v) } }
+    /**
+     * Passive cache-only vehicle/cockpit snapshot read. Never called for real accounts unless requested
+     * by the cockpit deck, and never mixes Demo telemetry into a real account.
+     */
+    fun cockpitSnapshot(force: Boolean = false): Job? {
+        val cap = ServerCapability.cockpitSnapshot
+        val key = cap.name
+        if (cap in state().workflow.unsupported) return null
+        if (state().isDemo) {
+            if (cap !in state().platform.loaded) {
+                edit {
+                    it.copy(
+                        cockpitSnapshot = CockpitSnapshot(
+                            status = CockpitSnapshotStatus.Fresh,
+                            capturedAt = "2026-12-05T11:30:00Z",
+                            socPercent = 82,
+                            rangeKm = 548,
+                            tripDistanceKm = 18.6,
+                            energyKwhPer100Km = 15.4,
+                        ),
+                        loaded = it.loaded + cap,
+                    )
+                }
+            }
+            return null
+        }
+        if (!force && freshness[key]?.let { clock() - it < 60_000L } == true) return null
+        freshness.remove(key)
+        return command(key) {
+            val snapshot = fetch { it.cockpitSnapshot() }
+            if (snapshot.status == CockpitSnapshotStatus.Unsupported) {
+                update {
+                    it.copy(
+                        workflow = it.workflow.copy(unsupported = it.workflow.unsupported + cap),
+                        platform = it.platform.copy(cockpitSnapshot = null, loaded = it.platform.loaded + cap),
+                    )
+                }
+            } else {
+                freshness[key] = clock()
+                edit { it.copy(cockpitSnapshot = snapshot, loaded = it.loaded + cap) }
+            }
+        }
+    }
     fun load(destination: PlatformDestination, force: Boolean = false): Job? = when (destination) {
         PlatformDestination.credentials -> load(ServerCapability.credentials, force, { HappyClawFixtures.credentialApps }, { it.credentialApps() }) { v -> edit { it.copy(credentialCount = v.size, credentialWarningCount = v.sumOf { a -> a.entries.count { e -> e.expired || e.expiring_soon } }) } }
         PlatformDestination.memory -> memories(force = force)
