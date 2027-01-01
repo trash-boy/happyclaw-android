@@ -66,10 +66,10 @@ class ZeekrChatLayoutTest(private val width: Int, private val height: Int, priva
         assertEquals(expectedTabs, tabNodes.map { it.config[SemanticsProperties.TestTag] }.toSet())
         val tabs = tabNodes.map { it.boundsInRoot }
         val lists = nodes.filter { it.config.contains(SemanticsActions.ScrollToIndex) }.sortedBy { it.boundsInRoot.left }
-        val sidebar = width != 427 && ime == 0
+        val sidebar = width >= 840 && height - 24 - maxOf(24, ime) >= 420
         assertEquals(if (sidebar) 2 else 1, lists.size)
         assertEquals(sidebar, nodes.any { it.describes("收起会话列表") })
-        assertEquals(width != 427 && ime > 0, nodes.any { it.describes("展开会话列表") })
+        assertEquals(width >= 840 && !sidebar, nodes.any { it.describes("展开会话列表") })
         val timeline = lists.last().boundsInRoot
         val editorNode = nodes.filter { it.config.contains(SemanticsProperties.EditableText) }.maxBy { it.boundsInRoot.right }
         assertEquals("composer.input", editorNode.config[SemanticsProperties.TestTag])
@@ -81,7 +81,8 @@ class ZeekrChatLayoutTest(private val width: Int, private val height: Int, priva
         val voice = nodes.single { it.hasText("语音输入") }.buttonBounds()
         val stop = nodes.single { it.hasText("停止") }.buttonBounds()
         assertTrue(timeline.height > 0 && timeline.bottom <= editor.top)
-        assertTrue(attach.right <= voice.left && voice.right <= stop.left && stop.bottom <= height - ime)
+        assertTrue(voice.right <= attach.left && attach.right <= stop.left && stop.bottom <= height - ime)
+        assertEquals(composer.left + 8, voice.left, 1f)
         assertEquals(timeline.left, composer.left, 1f)
         assertEquals(timeline.right, composer.right, 1f)
         assertTrue(timeline.bottom <= composer.top && composer.bottom <= height - ime)
@@ -95,12 +96,15 @@ class ZeekrChatLayoutTest(private val width: Int, private val height: Int, priva
             assertTrue(tabs.all { it.right <= lists.first().boundsInRoot.left })
             val paneStart = if (sidebar) {
                 val sessions = lists.first().boundsInRoot
-                assertEquals(if (width == 853) 248f else 320f, sessions.width + 24, 1f)
-                sessions.right + 12 + 1 // list padding and divider
-            } else tabs.maxOf { it.right } + 1
+                assertEquals(if (width == 853) 248f else 300f, sessions.width + 24, 1f)
+                sessions.right + 12 // divider is inside the pane
+            } else tabs.maxOf { it.right }
             assertEquals((paneStart + width) / 2, timeline.center.x, 1f)
-            if (width == 1280) assertEquals(720f, timeline.width, 1f)
-            else assertEquals(width - paneStart - 32, timeline.width, 1f)
+            assertEquals(when {
+                width == 1280 -> 820f // 32 cutout, 80 rail, 300 list, 48 gutters
+                sidebar -> 501f // the cutout consumes the gutters first
+                else -> 709f
+            }, timeline.width, 1f)
         }
     }
 

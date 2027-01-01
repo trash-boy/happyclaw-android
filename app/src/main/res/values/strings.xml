@@ -3,6 +3,11 @@
     <string name="app_name">HappyClaw</string>
     <string name="car_app_name">小氪助手</string>
     <string name="car_settings">设置</string>
+    <string name="car_viewport">当前视口: %1$d×%2$d dp (%3$d dpi)</string>
+    <string name="car_deck_show">展开副驾面板</string>
+    <string name="car_deck_hide">收起副驾面板</string>
+    <string name="car_chat_more">更多对话操作</string>
+    <string name="car_chat_briefing">通勤播报</string>
     <string name="car_settings_version">%1$s (%2$s)</string>
     <string name="car_update_unconfigured">本地构建未配置更新源</string>
     <string name="car_update_check">检查更新</string>

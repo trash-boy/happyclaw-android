@@ -18,6 +18,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
@@ -421,7 +422,7 @@ internal fun AccountContent(
     Box(Modifier.fillMaxSize().padding(horizontal = 16.dp), contentAlignment = Alignment.TopCenter) {
         Column(
             Modifier.widthIn(max = 720.dp).fillMaxWidth().verticalScroll(rememberScrollState()).padding(vertical = 16.dp),
-            verticalArrangement = Arrangement.spacedBy(16.dp),
+            verticalArrangement = Arrangement.spacedBy(if (LocalCarMode.current) 12.dp else 16.dp),
         ) {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                 ActionIcon(Icons.Rounded.ArrowBack, stringResource(R.string.back), onClick = back)
@@ -452,6 +453,14 @@ internal fun AccountContent(
                     stringResource(R.string.car_settings_version, BuildConfig.VERSION_NAME, BuildConfig.VERSION_CODE.toString())
                 } else BuildConfig.VERSION_NAME
                 AccountRow(R.string.version, version)
+                if (LocalCarMode.current) {
+                    val window = LocalConfiguration.current
+                    Text(
+                        stringResource(R.string.car_viewport, window.screenWidthDp, window.screenHeightDp, window.densityDpi),
+                        Modifier.fillMaxWidth().testTag("settings.viewport"),
+                        style = MaterialTheme.typography.bodyMedium, color = tokens.textSecondary,
+                    )
+                }
                 if (checkUpdates != null) {
                     OutlinedButton(
                         onClick = checkUpdates,

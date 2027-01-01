@@ -1,0 +1,210 @@
+package io.happyclaw.android
+
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.MenuOpen
+import androidx.compose.material.icons.automirrored.rounded.ViewSidebar
+import androidx.compose.material.icons.rounded.*
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.dp
+import io.happyclaw.design.CockpitTokens
+import io.happyclaw.design.LocalCockpitColors
+import io.happyclaw.design.LocalHappyClawTokens
+import io.happyclaw.domain.AppTab
+import io.happyclaw.domain.PlatformDestination
+import io.happyclaw.kit.ContextUsage
+
+internal val LocalCockpitWindowWidth = compositionLocalOf<Dp?> { null }
+internal data class CockpitActions(val open: (String) -> Unit, val refresh: () -> Unit)
+internal val LocalCockpitActions = compositionLocalOf<CockpitActions?> { null }
+internal data class CockpitPanes(val plan: CockpitLayoutPlan, val toggleDeck: () -> Unit)
+internal val LocalCockpitPanes = compositionLocalOf<CockpitPanes?> { null }
+
+@OptIn(ExperimentalLayoutApi::class, ExperimentalMaterial3Api::class)
+@Composable
+internal fun CockpitChat(
+    state: AppState,
+    sidebar: @Composable (onFocus: (Boolean) -> Unit) -> Unit,
+    conversation: @Composable ColumnScope.(compact: Boolean) -> Unit,
+) {
+    val colors = LocalCockpitColors.current
+    CompositionLocalProvider(
+        LocalHappyClawTokens provides colors,
+        LocalContentColor provides colors.textPrimary,
+        LocalCarLiteRender provides true,
+    ) {
+        MaterialTheme(colorScheme = colors.colorScheme()) {
+            BoxWithConstraints(Modifier.fillMaxSize().background(colors.canvas)) {
+                val ime = WindowInsets.isImeVisible
+                val window = LocalCockpitWindowWidth.current ?: maxWidth
+                var sessionsExpanded by rememberSaveable { mutableStateOf(true) }
+                var deckExpanded by rememberSaveable { mutableStateOf(true) }
+                var wasWide by remember { mutableStateOf(false) }
+                var focused by remember { mutableStateOf(false) }
+                var temporarySessions by remember(ime, maxHeight < 420.dp) { mutableStateOf<Boolean?>(null) }
+                val temporary = ime || maxHeight < 420.dp
+                val prefs = CockpitLayoutPrefs(temporarySessions ?: sessionsExpanded, deckExpanded)
+                val windowPlan = CockpitLayoutPolicy.resolve(window, maxHeight, ime, prefs, wasWide,
+                    sessionSearchFocused = focused || temporarySessions == true)
+                SideEffect { wasWide = windowPlan.supportsThreePanes }
+                val plan = CockpitLayoutPolicy.fitToPane(windowPlan, maxWidth)
+                val toggleList = if (window >= 840.dp) SplitSidebarState(plan.sessionsInSheet) {
+                    if (temporary) temporarySessions = plan.sessionsInSheet else sessionsExpanded = plan.sessionsInSheet
+                } else null
+                val dockable = plan.supportsThreePanes && plan.height == CockpitHeight.Full
+                val deck = plan.deckWidth
+                val reading = plan.mainWidth
+                var drawer by remember(dockable) { mutableStateOf(false) }
+                val panes = CockpitPanes(plan) {
+                    if (dockable) deckExpanded = !deckExpanded else drawer = true
+                }
+                Row(Modifier.fillMaxSize()) {
+                    if (!plan.sessionsInSheet) {
+                        Box(Modifier.width(plan.sessionsWidth).fillMaxHeight().background(colors.surface).testTag("chat.sidebar")) {
+                            sidebar { focused = it }
+                            VerticalDivider(Modifier.align(Alignment.CenterEnd))
+                        }
+                    }
+                    // The siblings may come and go, but the editor, speech controller and
+                    // LazyListState all live under this one unconditional call site.
+                    CompositionLocalProvider(LocalSplitSidebar provides toggleList, LocalCockpitPanes provides panes) {
+                        Box(Modifier.weight(1f).fillMaxHeight(), contentAlignment = Alignment.TopCenter) {
+                            Column(Modifier.width(reading).fillMaxHeight()) {
+                                conversation(plan.height.collapseQueue || ime)
+                            }
+                        }
+                    }
+                    if (deck > 0.dp) Box(Modifier.width(deck).fillMaxHeight()) {
+                        ContextDeckSlot(state, Modifier.fillMaxSize())
+                        VerticalDivider(Modifier.align(Alignment.CenterStart), color = colors.border)
+                    }
+                }
+                if (drawer) InsetBottomSheet(onDismissRequest = { drawer = false }) {
+                    ContextDeckSlot(state, Modifier.fillMaxWidth()) { drawer = false }
+                }
+            }
+        }
+    }
+}
+
+/** Read-only slot. Use the current selection and the existing briefing route without fetching data. */
+@Composable
+private fun ContextDeckSlot(state: AppState, modifier: Modifier, dismiss: () -> Unit = {}) {
+    val actions = LocalCockpitActions.current
+    val workspace = state.data.workspaces.firstOrNull { it.jid == state.data.selectedWorkspaceJid }
+    val session = state.data.sessionsByWorkspace[workspace?.jid]?.firstOrNull { it.id == state.data.selectedSessionId }
+    Column(modifier.testTag("chat.deck").background(MaterialTheme.colorScheme.surface)
+        .verticalScroll(rememberScrollState()).padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        if (actions != null) Button({ dismiss(); actions.open(BRIEFING_ROUTE) },
+            Modifier.fillMaxWidth().heightIn(min = 56.dp).testTag("chat.deck.briefing")) {
+            Icon(Icons.Rounded.Radio, null)
+            Spacer(Modifier.width(8.dp))
+            Text(stringResource(R.string.briefing_title))
+        }
+        PaperCard(Modifier.fillMaxWidth()) {
+            Text(session?.name ?: stringResource(R.string.choose_session), style = MaterialTheme.typography.titleMedium)
+            workspace?.let { Text(it.name, color = MaterialTheme.colorScheme.onSurfaceVariant) }
+            state.activeChat().model?.activeOption?.displayName?.let { Text(it, style = MaterialTheme.typography.bodyMedium) }
+        }
+    }
+}
+
+@Composable
+internal fun CockpitTopBar(
+    state: AppState, title: String, subtitle: String, context: ContextUsage?, ime: Boolean,
+    selectSession: () -> Unit, inspect: () -> Unit,
+) {
+    val actions = LocalCockpitActions.current
+    val sidebar = LocalSplitSidebar.current
+    val panes = LocalCockpitPanes.current
+    val height = panes?.plan?.height ?: CockpitHeight.Full
+    val colors = LocalCockpitColors.current
+    val large = LocalDensity.current.fontScale > 1.35f
+    val refreshEnabled = !state.isDemo && AppTab.workspaces !in state.refreshingTabs
+    var menu by remember { mutableStateOf(false) }
+    val deckLabel = stringResource(if (panes?.plan?.deckInDrawer == false) R.string.car_deck_hide else R.string.car_deck_show)
+    BoxWithConstraints(Modifier.fillMaxWidth().height(height.topBarHeight).background(colors.surface).testTag("chat.topBar")) {
+        val full = maxWidth >= 756.dp
+        val split = maxWidth >= 520.dp
+        val shortcuts = actions != null && !ime && (maxWidth >= 320.dp && !large || maxWidth >= 520.dp)
+        Row(Modifier.fillMaxSize(), verticalAlignment = Alignment.CenterVertically) {
+            if (sidebar != null) ActionIcon(if (sidebar.hidden) Icons.AutoMirrored.Rounded.MenuOpen else Icons.Rounded.Menu,
+                stringResource(if (sidebar.hidden) R.string.sidebar_show else R.string.sidebar_hide),
+                modifier = Modifier.testTag("chat.sidebar.toggle"), onClick = sidebar.toggle)
+            Surface(onClick = selectSession, modifier = Modifier.weight(1f).heightIn(min = 48.dp).testTag("chat.session"),
+                border = BorderStroke(CockpitTokens.borderWidth, colors.border), color = colors.elevated,
+                shape = MaterialTheme.shapes.medium) {
+                Row(Modifier.padding(horizontal = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+                    if (large || height.hideBanners) {
+                        if (!ime) Text(stringResource(R.string.car_app_name), Modifier.padding(end = 8.dp),
+                            style = MaterialTheme.typography.labelMedium, color = colors.textSecondary, maxLines = 1)
+                        Text(title, Modifier.weight(1f), style = MaterialTheme.typography.labelLarge,
+                            maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        if (ime && state.activeChat().streaming) Text(subtitle, style = MaterialTheme.typography.labelSmall,
+                            color = colors.textSecondary, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    } else Column(Modifier.weight(1f), verticalArrangement = Arrangement.Center) {
+                        if (!ime) Text(stringResource(R.string.car_app_name), style = MaterialTheme.typography.labelMedium,
+                            color = colors.textSecondary, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        Text(title, style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        if (ime && subtitle.isNotBlank()) Text(subtitle, style = MaterialTheme.typography.labelSmall,
+                            color = colors.textSecondary, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
+                    Icon(Icons.Rounded.ExpandMore, null, Modifier.size(18.dp))
+                }
+            }
+            if (actions != null) {
+                val briefing = stringResource(R.string.car_chat_briefing)
+                Button({ actions.open(BRIEFING_ROUTE) }, Modifier.padding(horizontal = 4.dp).heightIn(min = 48.dp)
+                    .widthIn(min = 48.dp).testTag("chat.briefing"), contentPadding = PaddingValues(horizontal = 8.dp),
+                    shape = MaterialTheme.shapes.medium) {
+                    Icon(Icons.Rounded.Radio, if (full && !large) null else briefing)
+                    if (full && !large) Text(briefing, Modifier.padding(start = 6.dp), maxLines = 1)
+                }
+                if (full) ActionIcon(Icons.Rounded.Refresh, stringResource(R.string.platform_refresh), refreshEnabled,
+                    modifier = Modifier.testTag("chat.refresh"), onClick = actions.refresh)
+                if (split && panes != null) ActionIcon(Icons.AutoMirrored.Rounded.ViewSidebar, deckLabel,
+                    modifier = Modifier.testTag("chat.deck.toggle"), onClick = panes.toggleDeck)
+                if (shortcuts) {
+                    TextButton({ actions.open(PlatformDestination.appearance.name) }, Modifier.testTag("chat.appearance"),
+                        contentPadding = PaddingValues(horizontal = 4.dp)) { Text(stringResource(R.string.car_appearance), maxLines = 1) }
+                    TextButton({ actions.open(PlatformDestination.settings.name) }, Modifier.testTag("chat.settings"),
+                        contentPadding = PaddingValues(horizontal = 4.dp)) { Text(stringResource(R.string.car_settings), maxLines = 1) }
+                }
+            }
+            if (full && !large && context != null) ContextRing(context, inspect)
+            if (actions == null || full && shortcuts) {
+                ActionIcon(Icons.Rounded.Tune, stringResource(R.string.inspector), modifier = Modifier.testTag("chat.inspector"), onClick = inspect)
+            } else Box {
+                ActionIcon(Icons.Rounded.MoreHoriz, stringResource(R.string.car_chat_more), modifier = Modifier.testTag("chat.more")) { menu = true }
+                DropdownMenu(menu, { menu = false }) {
+                    if (!full) DropdownMenuItem({ Text(stringResource(R.string.platform_refresh)) },
+                        { menu = false; actions.refresh() }, Modifier.testTag("chat.refresh"), enabled = refreshEnabled)
+                    if (!split && panes != null) DropdownMenuItem({ Text(deckLabel) },
+                        { menu = false; panes.toggleDeck() }, Modifier.testTag("chat.deck.toggle"))
+                    if (!shortcuts) {
+                        DropdownMenuItem({ Text(stringResource(R.string.car_appearance)) },
+                            { menu = false; actions.open(PlatformDestination.appearance.name) }, Modifier.testTag("chat.appearance"))
+                        DropdownMenuItem({ Text(stringResource(R.string.car_settings)) },
+                            { menu = false; actions.open(PlatformDestination.settings.name) }, Modifier.testTag("chat.settings"))
+                    }
+                    DropdownMenuItem({ Text(stringResource(R.string.inspector)) },
+                        { menu = false; inspect() }, Modifier.testTag("chat.inspector"))
+                }
+            }
+        }
+        HorizontalDivider(Modifier.align(Alignment.BottomCenter), color = colors.border)
+    }
+}

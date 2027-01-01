@@ -101,16 +101,28 @@ internal fun AdaptiveChatContent(
     select: (String, String) -> Unit,
     editSession: (String, SessionInfo?) -> Unit,
 ) {
-    var sidebarPutAway by rememberSaveable { mutableStateOf(false) }
     val sidebarContent = rememberSaveableStateHolder()
+    if (LocalCarMode.current) {
+        CockpitChat(state, sidebar = { focus ->
+            Column(Modifier.padding(12.dp).onFocusChanged { focus(it.hasFocus) }.focusGroup()) {
+                sidebarContent.SaveableStateProvider("sessions") {
+                    WorkspaceList(state, store, select, compact = true, editSession = editSession)
+                }
+            }
+        }) { compact ->
+            if (LocalInspectionMode.current) ChatConversation(state, store, select, compactHeight = compact)
+            else ChatScreen(state, store, select, compactHeight = compact)
+        }
+        return
+    }
+    var sidebarPutAway by rememberSaveable { mutableStateOf(false) }
     BoxWithConstraints(Modifier.fillMaxSize()) {
         val shellWidth = LocalShellWidth.current ?: ShellWidth.from(maxWidth)
         val sidebarWidth = shellWidth.sidebarWidth(maxWidth)
         val twoPane = sidebarWidth != null
-        val carMode = LocalCarMode.current
-        val compactHeight = (carMode && maxHeight < 520.dp) || maxHeight < 360.dp
+        val compactHeight = maxHeight < 360.dp
         val compactIme = useCompactIme(WindowInsets.isImeVisible, compactHeight)
-        val collapsibleSidebar = twoPane && (carMode || maxWidth < 960.dp)
+        val collapsibleSidebar = twoPane && maxWidth < 960.dp
         // Don't remove the focused session search field when it opens the keyboard.
         var sidebarFocused by remember(twoPane) { mutableStateOf(false) }
         var imePutAway by remember(compactIme, collapsibleSidebar) { mutableStateOf<Boolean?>(null) }
@@ -213,7 +225,9 @@ internal fun ColumnScope.ChatConversation(
     val focusManager = LocalFocusManager.current
     val keyboard = LocalSoftwareKeyboardController.current
     val imeOpen = WindowInsets.isImeVisible
-    val compactIme = useCompactIme(imeOpen, compactHeight)
+    val cockpitHeight = LocalCockpitPanes.current?.plan?.height
+    val compactIme = useCompactIme(imeOpen, compactHeight) || cockpitHeight?.collapseQueue == true
+    val hideBanners = cockpitHeight?.hideBanners == true
     var conversationFilter by rememberSaveable(key) { mutableStateOf(ConversationFilter.All) }
     val speech = rememberReplySpeech(store, key)
     val generation = store.generation
@@ -234,7 +248,14 @@ internal fun ColumnScope.ChatConversation(
         conversationRows(chat.messages + listOfNotNull(streamMessage), conversationFilter)
     }
     val showStandaloneStream = !automationStream && (chat.streaming || chat.partial.isNotEmpty()) && conversationFilter != ConversationFilter.Automation
-    Surface(Modifier.fillMaxWidth().padding(top = if (compactIme) 0.dp else 8.dp), shape = RoundedCornerShape(16.dp), color = LocalHappyClawTokens.current.elevated, tonalElevation = 2.dp) {
+    if (cockpitHeight != null) {
+        CockpitTopBar(
+            state, session?.name ?: stringResource(R.string.choose_session),
+            if (compactIme && chat.streaming) localizedPhase(chat.phase) else ws?.name.orEmpty(),
+            chat.context?.takeUnless { ServerCapability.contextUsage in state.workflow.unsupported }, imeOpen,
+            selectSession = { sessions = true }, inspect = { inspector = true },
+        )
+    } else Surface(Modifier.fillMaxWidth().padding(top = if (compactIme) 0.dp else 8.dp), shape = RoundedCornerShape(16.dp), color = LocalHappyClawTokens.current.elevated, tonalElevation = 2.dp) {
         Row(Modifier.padding(start = if (splitSidebar?.hidden == true) 4.dp else 12.dp), verticalAlignment = Alignment.CenterVertically) {
             if (splitSidebar?.hidden == true) {
                 ActionIcon(Icons.Rounded.MenuOpen, stringResource(R.string.sidebar_show), onClick = splitSidebar.toggle)
@@ -258,7 +279,7 @@ internal fun ColumnScope.ChatConversation(
             ActionIcon(Icons.Rounded.Tune, stringResource(R.string.inspector)) { inspector = true }
         }
     }
-    if (LocalCarMode.current && !state.isDemo) {
+    if (LocalCarMode.current && !state.isDemo && !hideBanners) {
         PendingDictationBar(
             store, key, generation,
             connected = !state.offline && state.currentUser != null,
@@ -367,11 +388,11 @@ internal fun ColumnScope.ChatConversation(
     // Content padding scrolls away. Keep the top inset outside the viewport below the filters.
     val markdownCache = remember(store, generation, key) { ChatMarkdownCache() }
     val timelineInset = 12.dp
-    val filterGap = if (hasAutomations) timelineInset else 0.dp
+    val filterGap = if (hasAutomations && !hideBanners) timelineInset else 0.dp
     Box(Modifier.weight(1f).fillMaxWidth().padding(top = filterGap)) {
         CompositionLocalProvider(LocalChatMarkdownCache provides markdownCache) {
             LazyColumn(
-                modifier = Modifier.fillMaxSize(),
+                modifier = Modifier.fillMaxSize().testTag("chat.timeline"),
                 state = listState,
                 verticalArrangement = Arrangement.spacedBy(10.dp),
                 contentPadding = PaddingValues(top = timelineInset - filterGap, bottom = timelineInset),
@@ -437,16 +458,17 @@ internal fun ColumnScope.ChatConversation(
             if (chat.sending && state.data.selectedSessionId == null) RunStatusPill(stringResource(R.string.phase_creating_session))
             else if (chat.streaming) RunStatusPill(localizedPhase(chat.phase))
         }
-        if (chat.followUps.isNotEmpty() && ServerCapability.followUps !in state.workflow.unsupported) {
-            var queueExpanded by remember { mutableStateOf(true) }
+        if (chat.followUps.isNotEmpty() && ServerCapability.followUps !in state.workflow.unsupported && !hideBanners) {
+            val collapse = cockpitHeight?.collapseQueue == true
+            var queueExpanded by remember(collapse) { mutableStateOf(!collapse) }
             Surface(shape = RoundedCornerShape(12.dp), color = MaterialTheme.colorScheme.surfaceContainerLow) {
                 Column {
-                    Row(Modifier.fillMaxWidth().clickable { queueExpanded = !queueExpanded }.padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Row(Modifier.fillMaxWidth().testTag("chat.queue.toggle").clickable { queueExpanded = !queueExpanded }.padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
                         Icon(Icons.Rounded.PlaylistPlay, null, Modifier.size(18.dp))
                         Text(stringResource(R.string.queued_count, chat.followUps.size), Modifier.weight(1f).padding(start = 8.dp), style = MaterialTheme.typography.labelMedium)
                         Icon(if (queueExpanded) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore, null)
                     }
-                    if (queueExpanded) LazyColumn(Modifier.heightIn(max = 140.dp)) {
+                    if (queueExpanded) LazyColumn(Modifier.heightIn(max = if (collapse) 64.dp else 140.dp)) {
                         items(chat.followUps, key = { it.id }) { item -> FollowUpRow(item, store, "follow:${item.id}" in state.workflow.busy) }
                     }
                 }
@@ -456,7 +478,7 @@ internal fun ColumnScope.ChatConversation(
         val completionMatch = remember(chat.draft, state.workflow.skills, state.workflow.autocompleteFiles, state.workflow.files, state.data.selectedWorkspaceJid, state.data.selectedSessionId) {
             autocompleteMatches(chat.draft, state)
         }
-        Autocomplete(completionMatch, chat.draft) { composer.complete(chat.draft, it) }
+        if (!hideBanners) Autocomplete(completionMatch, chat.draft) { composer.complete(chat.draft, it) }
         FloatingComposer(chat, store, key, !state.offline && (!chat.sending || state.isDemo && chat.streaming),
             ServerCapability.followUps !in state.workflow.unsupported, composer::draft,
             attach,

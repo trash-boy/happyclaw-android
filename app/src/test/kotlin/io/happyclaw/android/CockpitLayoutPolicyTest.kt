@@ -6,6 +6,28 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class CockpitLayoutPolicyTest {
+    @Test fun lateralInsetsConsumeGuttersBeforeTheyForceTheDeckIntoADrawer() {
+        val wide = resolve(1560.dp, 960.dp)
+        val retained = CockpitLayoutPolicy.fitToPane(wide, 1432.dp)
+        assertEquals(756.dp, retained.mainWidth)
+        assertEquals(348.dp, retained.deckWidth)
+        val drawer = CockpitLayoutPolicy.fitToPane(wide, 1431.dp)
+        assertTrue(drawer.deckInDrawer)
+        assertEquals(1055.dp, drawer.mainWidth)
+        val split = CockpitLayoutPolicy.fitToPane(resolve(853.dp, 700.dp), 749.dp)
+        assertEquals(501.dp, split.mainWidth)
+        assertEquals(0.dp, CockpitLayoutPolicy.fitToPane(wide, 0.dp).mainWidth)
+    }
+
+    @Test fun quantitiesIncludeSignsUnitsAndPercentagesButNotLabelsOrMissingValues() {
+        for (value in listOf("91%", "-2.5 °C", "**38.6 km**", "1,200", "约 10台", "约 +3.2%", "16.2 kWh/100km", "0.48 元/度")) {
+            assertTrue(value, numericCell(value))
+        }
+        for (value in listOf("", "—", "B2", "项目", "1.2.3", "2026/12/31", "1/3", "2 分钟前同步")) {
+            assertFalse(value, numericCell(value))
+        }
+    }
+
     @Test fun narrowWindowsUseOverlaysAndOnlyHideBottomNavigationForIme() {
         for (width in listOf(0.dp, 393.dp, 520.dp, 540.dp, 599.9.dp)) {
             val plan = resolve(width, 720.dp)

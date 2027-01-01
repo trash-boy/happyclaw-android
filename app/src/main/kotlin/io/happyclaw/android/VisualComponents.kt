@@ -20,11 +20,13 @@ import androidx.compose.ui.graphics.compositeOver
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.*
 import androidx.compose.ui.semantics.*
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.*
+import io.happyclaw.design.CockpitTokens
 import io.happyclaw.design.HappyClawColorTokens
 import io.happyclaw.design.LocalCarMode
 import io.happyclaw.design.LocalHappyClawTokens
@@ -246,13 +248,41 @@ internal fun SessionRowContent(
     val isAutomation = session.latestIsAutomation(messages)
     val (avatarText, displayTitle) = sessionAvatarAndTitle(session.name, avatarShowsMonogram = !isAutomation)
     val rowBackground = if (selected) tokens.accentSoft.compositeOver(containerColor) else containerColor
+    val preview = plainTextPreview(session.latestActivityMessage(messages)?.content ?: session.lastMessagePreview.orEmpty())
+    val labeledPreview = when (session.previewRole(messages)) {
+        PreviewRole.Automation -> stringResource(R.string.preview_automation, preview)
+        PreviewRole.Human -> stringResource(R.string.preview_human, preview)
+        PreviewRole.Other -> stringResource(R.string.preview_other, preview)
+        PreviewRole.Assistant -> preview
+    }
     Box {
         Surface(color = if (selected) tokens.accentSoft else Color.Transparent,
-            shape = RoundedCornerShape(12.dp), modifier = Modifier.fillMaxWidth().semantics { this.selected = selected }
+            border = if (carMode && selected) BorderStroke(CockpitTokens.borderWidth, tokens.accent) else null,
+            shape = RoundedCornerShape(12.dp), modifier = Modifier.fillMaxWidth().testTag("session.row.${session.id}").semantics { this.selected = selected }
                 .combinedClickable(onClick = select, onLongClickLabel = menuLabel, onLongClick = {
                     haptic.performHapticFeedback(HapticFeedbackType.LongPress); expanded = true
                 })) {
-            Row(Modifier.padding(start = 12.dp, top = 12.dp, end = if (carMode) 4.dp else 12.dp, bottom = 12.dp),
+            if (carMode) Column(Modifier.padding(start = 10.dp, top = 10.dp, end = 4.dp)) {
+                // Keep all status, time and menu affordances off the title's baseline.
+                Text(session.name.ifBlank { stringResource(R.string.new_session) },
+                    Modifier.fillMaxWidth().testTag("session.title.${session.id}"),
+                    style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    if (session.isRunning) Icon(Icons.Rounded.PlayArrow, stringResource(R.string.status_running), Modifier.size(16.dp), tint = tokens.accent)
+                    if (isAutomation) Icon(Icons.Rounded.Bolt, stringResource(R.string.automation_only), Modifier.size(16.dp), tint = tokens.accent)
+                    if (session.isPinned) Icon(Icons.Rounded.PushPin, stringResource(R.string.pinned), Modifier.size(16.dp), tint = tokens.accent)
+                    Text(labeledPreview, Modifier.weight(1f), style = MaterialTheme.typography.bodySmall,
+                        color = tokens.textSecondary, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Text(relativeTime(session.lastActiveAt), Modifier.testTag("session.time.${session.id}"),
+                        style = MaterialTheme.typography.labelSmall, color = tokens.textMuted, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Box {
+                        IconButton(onClick = { expanded = true }, modifier = Modifier.size(48.dp).testTag("session.menu.${session.id}")) {
+                            Icon(Icons.Rounded.MoreVert, menuLabel, tint = tokens.textSecondary)
+                        }
+                        menu(expanded) { expanded = false }
+                    }
+                }
+            } else Row(Modifier.padding(12.dp),
                 verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                 val colors = listOf(MaterialTheme.colorScheme.primary, MaterialTheme.colorScheme.secondary, MaterialTheme.colorScheme.tertiary)
                 val color = colors[Math.floorMod(session.name.hashCode(), colors.size)]
@@ -270,23 +300,7 @@ internal fun SessionRowContent(
                         if (session.isPinned) Icon(Icons.Rounded.PushPin, stringResource(R.string.pinned), Modifier.size(if (carMode) 16.dp else 14.dp).align(Alignment.CenterVertically), tint = tokens.accent)
                         Text(relativeTime(session.lastActiveAt), modifier = Modifier.alignByBaseline(), style = MaterialTheme.typography.labelSmall, color = tokens.textMuted)
                     }
-                    val latest = session.latestActivityMessage(messages)
-                    val preview = plainTextPreview(latest?.content ?: session.lastMessagePreview.orEmpty())
-                    val labeledPreview = when (session.previewRole(messages)) {
-                        PreviewRole.Automation -> stringResource(R.string.preview_automation, preview)
-                        PreviewRole.Human -> stringResource(R.string.preview_human, preview)
-                        PreviewRole.Other -> stringResource(R.string.preview_other, preview)
-                        PreviewRole.Assistant -> preview
-                    }
                     Text(labeledPreview, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                }
-                if (carMode) {
-                    Box {
-                        IconButton(onClick = { expanded = true }, modifier = Modifier.size(48.dp)) {
-                            Icon(Icons.Rounded.MoreVert, menuLabel, tint = MaterialTheme.colorScheme.onSurfaceVariant)
-                        }
-                        menu(expanded) { expanded = false }
-                    }
                 }
             }
         }
