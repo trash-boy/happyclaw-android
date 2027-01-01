@@ -118,8 +118,48 @@ internal fun ReplyActions(message: ChatMessage, speech: ReplySpeechController) {
         }
     }
     val destinations = if (car) remember(message.content) { CarNavigationExtractor.extract(message.content) } else emptyList()
+    var evaTarget by remember(message.id) { mutableStateOf<io.happyclaw.domain.CarDestination?>(null) }
+    evaTarget?.let { target ->
+        val hasMap = remember(context, target) { context.hasGeoMapReceiver(target) }
+        EvaNavigationDialog(
+            destination = target,
+            hasContainerMap = hasMap,
+            onCopyDestination = {
+                runCatching { clipboard.setText(AnnotatedString(target.name)) }
+                runCatching { Toast.makeText(context, R.string.car_eva_copied_toast, Toast.LENGTH_SHORT).show() }
+            },
+            onOpenContainerMap = {
+                evaTarget = null
+                launchCarNavigation(
+                    target,
+                    launch = { uri ->
+                        val intent = Intent(Intent.ACTION_VIEW, Uri.parse(uri))
+                        if (context !is Activity) intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                        context.startActivity(intent)
+                    },
+                    copy = { clipboard.setText(AnnotatedString(it)) },
+                    showToast = { Toast.makeText(context, it, Toast.LENGTH_SHORT).show() },
+                )
+            },
+            onDismiss = { evaTarget = null },
+        )
+    }
     FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-        destinations.forEach { destination ->
+        destinations.forEachIndexed { index, destination ->
+            FilledTonalButton(
+                onClick = {
+                    runCatching { clipboard.setText(AnnotatedString(destination.name)) }
+                    evaTarget = destination
+                },
+                modifier = button.testTag("reply.eva.${message.id}.$index"),
+                shape = CircleShape,
+                contentPadding = padding,
+            ) {
+                Icon(Icons.Rounded.RecordVoiceOver, null, icon)
+                Spacer(Modifier.width(8.dp))
+                Text(stringResource(R.string.car_eva_voice_chip, destination.name), style = label,
+                    maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
             Button(
                 onClick = {
                     launchCarNavigation(
@@ -131,6 +171,7 @@ internal fun ReplyActions(message: ChatMessage, speech: ReplySpeechController) {
                         },
                         copy = { clipboard.setText(AnnotatedString(it)) },
                         showToast = { Toast.makeText(context, it, Toast.LENGTH_SHORT).show() },
+                        onMapUnavailable = { evaTarget = destination },
                     )
                 },
                 modifier = button,

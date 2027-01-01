@@ -4,7 +4,7 @@ package io.happyclaw.kit
 enum class ServerCapability {
     credentialSources, credentialLogin, credentials, serverVersion, sessions, sessionHydration, twoFactor, pairing, modelOptions, modelSelection, contextUsage, turnTraces, followUps,
     agentProfiles, automations, automationRuns, workItems, memory, skills,
-    mcpServers, plugins, channelAccounts, usage, monitor, billing, workItemDetails, workItemActions, memoryDetails, memoryVersions, pluginToggle, skillToggle, mcpToggle, memoryActions, automationRunActions, audioTranscribe, audioSpeech;
+    mcpServers, plugins, channelAccounts, usage, monitor, billing, workItemDetails, workItemActions, memoryDetails, memoryVersions, pluginToggle, skillToggle, mcpToggle, memoryActions, automationRunActions, audioTranscribe, audioSpeech, cockpitSnapshot;
 
     companion object {
         internal fun forRequest(method: String, path: String): ServerCapability? {
@@ -49,6 +49,7 @@ enum class ServerCapability {
                 path == "/api/channel-accounts" -> channelAccounts
                 path == "/api/usage/stats" -> usage
                 path == "/api/status" -> monitor
+                path == "/api/cockpit/snapshot" -> cockpitSnapshot
                 else -> null
             }
         }

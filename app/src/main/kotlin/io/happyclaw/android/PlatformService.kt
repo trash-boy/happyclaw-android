@@ -21,6 +21,7 @@ interface PlatformService {
     suspend fun usage(): UsageSummary = error("Unsupported")
     suspend fun billing(): BillingBalance = error("Unsupported")
     suspend fun monitor(): MonitorSystemStatus = error("Unsupported")
+    suspend fun cockpitSnapshot(): CockpitSnapshot = CockpitSnapshot(CockpitSnapshotStatus.Unsupported)
     suspend fun toggleSkill(id: String, enabled: Boolean) { error("Unsupported") }
     suspend fun toggleMcp(id: String, enabled: Boolean) { error("Unsupported") }
     suspend fun togglePlugin(id: String, enabled: Boolean) { error("Unsupported") }
@@ -44,6 +45,7 @@ class ApiPlatformService(private val api: HappyClawApiClient) : PlatformService 
     override suspend fun usage() = api.fetchUsageSummary()
     override suspend fun billing() = api.fetchBillingBalance()
     override suspend fun monitor() = api.fetchMonitorStatus()
+    override suspend fun cockpitSnapshot() = api.fetchCockpitSnapshot()
     override suspend fun toggleSkill(id: String, enabled: Boolean) = api.toggleSkill(id, enabled)
     override suspend fun toggleMcp(id: String, enabled: Boolean) = api.toggleMcpServer(id, enabled)
     override suspend fun togglePlugin(id: String, enabled: Boolean) = api.togglePlugin(id, enabled)
