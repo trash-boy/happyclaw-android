@@ -1163,6 +1163,53 @@ class CarDictationTest {
         audioDispatcher = StandardTestDispatcher(testScheduler),
     )
 
+    @Test fun sharedAudioPreemptionDrainsRecorderBeforePlaybackAndDenialKeepsMicClosed() = runTest {
+        val store = signedInStore()
+        val recorder = FakeCarAudioRecorder(createTempAudioFile())
+        val window = CarRestSessionTest.Window()
+        var grant = false
+        val audio = CarAudioCoordinator(WindowPolicyCoordinator(window)) {
+            object : BriefingAudioFocus {
+                override fun request(onLoss: () -> Unit) = grant
+                override fun abandon() {}
+            }
+        }
+        val controller = CarDictationSessionController(store.workflows, recorder, newControllerScope(),
+            { store.state.value.composerKey() }, { "zh" }, { fail() }, {}, { fail(it) },
+            ioDispatcher = StandardTestDispatcher(testScheduler), audio = audio)
+        controller.startRecording(key, store.workflows.generation)
+        assertEquals(0, recorder.startCalls)
+        assertEquals(CarDictationPhase.Idle, controller.uiState.value.phase)
+        grant = true
+        controller.startRecording(key, store.workflows.generation)
+        assertEquals(CarDictationPhase.Recording, controller.uiState.value.phase)
+        assertTrue(window.keepAwake)
+        val reading = audio.channel(CarAudioCoordinator.Session.ReplyReading)
+        assertTrue(reading.request { fail() })
+        assertEquals(CarDictationPhase.Idle, controller.uiState.value.phase)
+        assertFalse(window.keepAwake)
+        reading.awaitSilence()
+        assertTrue(recorder.lastSession!!.cancelled)
+        assertNull(api.lastAudioBytes)
+        reading.abandon()
+
+        val draining = CompletableDeferred<Unit>()
+        audio.retiringRecorder(draining)
+        var launches = 0
+        fun handoff() = controller.onVoiceInputTriggered(true, false, { _, _ -> launches++ }, { _, _ -> fail() })
+        handoff()
+        assertTrue(window.keepAwake)
+        controller.onHostLifecycleEvent(Lifecycle.Event.ON_PAUSE)
+        draining.complete(Unit)
+        runCurrent()
+        assertEquals(0, launches)
+        assertFalse(window.keepAwake)
+        handoff()
+        assertEquals(1, launches)
+        controller.onHostLifecycleEvent(Lifecycle.Event.ON_PAUSE)
+        assertNull(audio.active)
+    }
+
     @Test fun focusLossDuringPreflightSilentlyDiscardsLateStatusAndAllowsRetry() = runTest {
         val store = signedInStore()
         val workflow = store.workflows

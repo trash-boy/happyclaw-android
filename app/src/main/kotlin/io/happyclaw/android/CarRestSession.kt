@@ -61,17 +61,19 @@ internal fun normalizedRestBrightness(normalized: Float, raw: Int, maximum: Int?
     else -> null
 }
 
-internal interface RestWindow {
-    var brightness: Float
-    var keepAwake: Boolean
+internal interface RestWindow : PolicyWindow {
     fun systemBrightness(): Float?
     fun enterFullscreen()
     fun leaveFullscreen()
 }
 
 /** STOP, configuration changes and disposal restore the window synchronously, even mid-fade. */
-internal class RestWindowLease(private val window: RestWindow) {
-    private class Original(val brightness: Float, val awake: Boolean) {
+internal class RestWindowLease(
+    private val window: RestWindow,
+    private val policy: WindowPolicyCoordinator = WindowPolicyCoordinator(window),
+) {
+    private var lease: WindowPolicyCoordinator.Lease? = null
+    private class Original(val brightness: Float) {
         var lastSystem: Float? = null
     }
     private class Resize(val original: Original, val brightness: Float, val alpha: Float)
@@ -86,12 +88,12 @@ internal class RestWindowLease(private val window: RestWindow) {
         pendingResize = null
         // Compose disposes and reinstalls the effect on Main in one pass. Reuse the
         // snapshot identity so the existing fade and any greeting waiting on it continue.
-        original = resize?.original ?: Original(window.brightness, window.keepAwake)
+        original = resize?.original ?: Original(window.brightness)
         try {
-            setCounting(counting)
+            lease = policy.acquire(WindowPolicyCoordinator.Token.RestSession, counting, window.brightness)
             window.enterFullscreen()
             if (resize != null) {
-                window.brightness = resize.brightness
+                lease?.brightness = resize.brightness
                 alpha.value = resize.alpha
             }
             return true
@@ -102,7 +104,7 @@ internal class RestWindowLease(private val window: RestWindow) {
     }
 
     fun setCounting(counting: Boolean) {
-        original?.let { window.keepAwake = counting || it.awake }
+        lease?.awake = counting
     }
 
     suspend fun fade(dim: Boolean) {
@@ -132,9 +134,9 @@ internal class RestWindowLease(private val window: RestWindow) {
             delay(35)
             if (original !== saved) return
             val value = from + (to - from) * step / 16f
-            if (contentOnly) alpha.value = value else window.brightness = value
+            if (contentOnly) alpha.value = value else lease?.brightness = value
         }
-        if (contentOnly) alpha.value = to else window.brightness = target
+        if (contentOnly) alpha.value = to else lease?.brightness = target
     }
 
     fun release(forConfiguration: Boolean = false) {
@@ -144,9 +146,10 @@ internal class RestWindowLease(private val window: RestWindow) {
         alpha.value = 1f
         original = null
         try {
-            window.brightness = saved.brightness
+            lease?.close()
         } finally {
-            try { window.keepAwake = saved.awake } finally { window.leaveFullscreen() }
+            lease = null
+            window.leaveFullscreen()
         }
     }
 }
@@ -187,6 +190,18 @@ internal class CarRestSession(
     private var greeting: Job? = null
     private var summaryJob: Job? = null
     private var windowAllowed = true
+    private var paused = false
+    private var missedWake = false
+
+    override fun onPause(owner: LifecycleOwner) {
+        paused = true
+        mute()
+    }
+
+    override fun onResume(owner: LifecycleOwner) {
+        if (paused && timer.phase == RestPhase.Running && elapsed() >= timer.deadline) missedWake = true
+        paused = false
+    }
 
     fun updateWindow(focused: Boolean, multiWindow: Boolean) {
         val allowed = focused && !multiWindow
@@ -235,6 +250,7 @@ internal class CarRestSession(
         mute()
         summaryJob?.cancel()
         summaryJob = null
+        missedWake = false
         current.value = start(minutes)
         window.setCounting(true)
         adjustBrightness()
@@ -286,11 +302,11 @@ internal class CarRestSession(
                 if (timer === next) current.value = current.value.copy(loadingSummary = false)
             }
         }
-        playSummary()
+        if (paused || missedWake) window.setCounting(false) else playSummary()
     }
 
     fun replay() {
-        if (ticker == null || timer.phase != RestPhase.Finished || waking || current.value.summary == null) return
+        if (paused || ticker == null || timer.phase != RestPhase.Finished || waking || current.value.summary == null) return
         current.value = current.value.copy(error = null)
         playSummary()
     }

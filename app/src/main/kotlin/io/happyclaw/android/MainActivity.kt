@@ -4,7 +4,7 @@ import android.content.Context
 import android.content.Intent
 import android.os.Bundle
 import android.provider.Settings
-import android.view.WindowManager
+import android.media.AudioManager
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
@@ -89,6 +89,11 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
+        val policy = WindowPolicyCoordinator(AndroidPolicyWindow(window))
+        val audio = CarAudioCoordinator(policy) { session ->
+            AndroidBriefingAudioFocus(getSystemService(AudioManager::class.java), session.gain)
+        }
+        lifecycle.addObserver(audio)
         if (savedInstanceState == null) intent.dataString?.let(store::handleIncomingURL)
         val reduceMotion = runCatching {
             Settings.Global.getFloat(contentResolver, Settings.Global.ANIMATOR_DURATION_SCALE, 1f) == 0f
@@ -142,17 +147,17 @@ class MainActivity : ComponentActivity() {
                     window.decorView.setBackgroundColor(backdropArgb)
                     onDispose {}
                 }
-                // The rest overlay owns the window while the shell is covered.
-                val keepAwake = !restOverlay && connected &&
+                val keepAwake = connected &&
                     state.selectedTab == AppTab.chat &&
                     (state.wsConnected || state.isDemo) &&
                     state.activeChat().streaming
-                DisposableEffect(keepAwake) {
-                    if (keepAwake) window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-                    else window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-                    onDispose { window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON) }
+                if (keepAwake) DisposableEffect(policy) {
+                    val lease = policy.acquire(WindowPolicyCoordinator.Token.ChatStreaming)
+                    onDispose { lease.close() }
                 }
                 CompositionLocalProvider(
+                    LocalCarAudio provides audio,
+                    LocalWindowPolicy provides policy,
                     LocalChatAppearance provides appearance,
                     LocalVisualTime provides visualTime,
                     LocalSystemReduceMotion provides reduceMotion,
@@ -179,7 +184,7 @@ class MainActivity : ComponentActivity() {
                             Box(Modifier.weight(1f)) {
                                 key(state.identity, connected) {
                                     if (connected) MainShell(model, state, appearance, ::scanPairing, canScanQr, updates?.let { it::checkManually },
-                                        openRest = { if (BuildConfig.JITUO) resting = true })
+                                        openRest = { if (BuildConfig.JITUO) { audio.interrupt(); resting = true } })
                                     else LoginNavigation(model, state, appearance, ::scanPairing, canScanQr)
                                 }
                             }

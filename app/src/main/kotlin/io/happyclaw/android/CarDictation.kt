@@ -48,6 +48,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.currentCoroutineContext
@@ -137,11 +138,16 @@ internal class CarDictationSessionController(
     private val minPcmBytes: Int = CAR_DICTATION_MIN_PCM_BYTES,
     private val ioDispatcher: CoroutineDispatcher = dictationAudioDispatcher,
     private val audioDispatcher: CoroutineDispatcher = ioDispatcher,
+    private val audio: CarAudioCoordinator? = null,
 ) {
+    private val systemFocus = audio?.channel(CarAudioCoordinator.Session.VoiceDictation)
+    private var systemLaunch: Job? = null
     private val _uiState = MutableStateFlow(CarDictationUiState(maxSeconds = maxDurationSeconds))
     val uiState: StateFlow<CarDictationUiState> = _uiState.asStateFlow()
 
     private class Capture(val target: String, val generation: Long, val requestPermission: ((Boolean) -> Unit)?) {
+        var audioRevision: Long? = null
+        var focus: BriefingAudioFocus? = null
         var session: AudioRecordingSession? = null
         var preparation: Job? = null
         val reachedLimit = AtomicBoolean(false)
@@ -169,14 +175,44 @@ internal class CarDictationSessionController(
                 onFallbackToKeyboard()
                 onNotifyMessage(R.string.car_voice_demo_unsupported)
             }
-            CarDictationEngine.SystemSpeech -> launchSystemSpeech(activeTarget, generation)
+            CarDictationEngine.SystemSpeech -> {
+                if (systemLaunch?.isActive == true || !scope.isActive) return
+                if (systemFocus == null) return launchSystemSpeech(activeTarget, generation)
+                // Only the handoff belongs to this activity. The external recognizer owns its
+                // microphone after launch, and onPause must release our focus without losing its result.
+                systemLaunch = scope.launch(start = CoroutineStart.UNDISPATCHED) {
+                    val handoff = currentCoroutineContext()[Job]!!
+                    if (!systemFocus.request { handoff.cancel() }) {
+                        onNotifyMessage(R.string.car_voice_interrupted)
+                        return@launch
+                    }
+                    val revision = audio?.revision
+                    var launched = false
+                    try {
+                        systemFocus.awaitSilence()
+                        ensureActive()
+                        if (store.dictationTarget(activeTarget, generation, currentTarget()) == null) return@launch
+                        launchSystemSpeech(activeTarget, generation)
+                        launched = true
+                    } finally {
+                        if (!launched && audio?.revision == revision) systemFocus.abandon()
+                    }
+                }
+            }
             CarDictationEngine.ServerRecording -> requestBuiltInRecording(activeTarget, generation)
         }
+    }
+
+    fun finishSystemSpeech() {
+        systemLaunch?.cancel()
+        systemLaunch = null
+        systemFocus?.abandon()
     }
 
     fun onSystemSpeechResult(
         target: String?, generation: Long?, code: Int, words: String?, offerBuiltIn: (Int) -> Unit,
     ) {
+        finishSystemSpeech()
         when {
             target == null || generation == null || store.dictationTarget(target, generation, currentTarget()) == null ->
                 onNotifyMessage(R.string.car_voice_changed)
@@ -236,6 +272,7 @@ internal class CarDictationSessionController(
     ) {
         if (_uiState.value.phase != CarDictationPhase.Idle) return
         val capture = Capture(target, startedAtGeneration, requestPermission)
+        capture.audioRevision = audio?.revision
         current = capture
         if (!valid(capture)) return
         _uiState.value = CarDictationUiState(CarDictationPhase.Checking, 0, maxDurationSeconds)
@@ -306,6 +343,16 @@ internal class CarDictationSessionController(
             // Retain ownership across withContext's cancellable return to the UI dispatcher.
             var pending: AudioRecordingSession? = null
             try {
+                if (!valid(capture)) return@launch
+                capture.focus = audio?.channel(CarAudioCoordinator.Session.VoiceDictation)
+                if (capture.audioRevision != audio?.revision || capture.focus?.request {
+                        if (current === capture) interruptRecording()
+                    } == false) {
+                    interruptRecording()
+                    return@launch
+                }
+                capture.focus?.awaitSilence()
+                ensureActive()
                 if (!valid(capture)) return@launch
                 withContext(audioDispatcher) {
                     val token = currentCoroutineContext()
@@ -384,6 +431,7 @@ internal class CarDictationSessionController(
             try {
                 val recorded = withContext(audioDispatcher) { session.stopAndFinalize() }
                 capture.session = null
+                capture.focus?.abandon()
                 tempFile = recorded?.file
                 if (current !== capture) return@launch
                 capture.failure.get()?.let { interruptRecording(it); return@launch }
@@ -474,7 +522,10 @@ internal class CarDictationSessionController(
     }
 
     fun onHostLifecycleEvent(event: Lifecycle.Event) {
-        if (event == Lifecycle.Event.ON_PAUSE || event == Lifecycle.Event.ON_STOP) interruptRecording()
+        if (event == Lifecycle.Event.ON_PAUSE || event == Lifecycle.Event.ON_STOP) {
+            finishSystemSpeech()
+            interruptRecording()
+        }
     }
 
     private fun interruptRecording(error: Throwable? = null) {
@@ -498,11 +549,17 @@ internal class CarDictationSessionController(
         current = null
         timerJob?.cancel()
         timerJob = null
-        capture?.preparation?.cancel()
+        finishSystemSpeech()
+        capture?.preparation?.let { job ->
+            job.cancel()
+            if (capture.focus != null) audio?.retiringRecorder(job)
+        }
         capture?.session?.let { session ->
             // Disposal also cancels the composition scope. Device cleanup must survive it.
-            CoroutineScope(audioDispatcher).launch { session.cancelAndDelete() }
+            val cleanup = CoroutineScope(audioDispatcher).launch { session.cancelAndDelete() }
+            audio?.retiringRecorder(cleanup)
         }
+        capture?.focus?.abandon()
         transcribeJob?.cancel()
         transcribeJob = null
         _uiState.value = CarDictationUiState(CarDictationPhase.Idle, 0, maxDurationSeconds)
@@ -530,8 +587,10 @@ internal fun rememberCarDictation(store: WorkflowStore, target: String?, keyboar
     val currentTarget by rememberUpdatedState(target)
     val currentKeyboard by rememberUpdatedState(keyboard)
 
-    val controller = remember(store, context, scope) {
+    val audio = LocalCarAudio.current
+    val controller = remember(store, context, scope, audio) {
         CarDictationSessionController(
+            audio = audio,
             store = store,
             recorder = AndroidWavAudioRecorder(context.cacheDir),
             scope = scope,
@@ -644,8 +703,10 @@ internal fun rememberCarDictation(store: WorkflowStore, target: String?, keyboar
                     try {
                         speechLauncher.launch(request)
                     } catch (_: ActivityNotFoundException) {
+                        controller.finishSystemSpeech()
                         speechFailure = R.string.car_voice_system_failed
                     } catch (_: SecurityException) {
+                        controller.finishSystemSpeech()
                         speechFailure = R.string.car_voice_system_failed
                     }
                 },
