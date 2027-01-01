@@ -148,4 +148,43 @@ class CarBriefingPlayerTest {
         assertEquals(3, focus.releases)
         assertFalse(player.state.value.playing)
     }
+
+    @Test fun restoresStableItemIdAfterHeadInsertionSupportsQueueJumpAndDegradesToSilentMode() = runTest {
+        val shifted = listOf(
+            CarBriefingItem("新增快讯", "新增", id = "report:new:2"),
+            CarBriefingItem("晨报", "晨报正文", id = "report:morning:1"),
+            CarBriefingItem("待办", "待办正文", id = "work:99"),
+        )
+        val saved = mutableListOf<SavedBriefingProgress>()
+        val focus = Focus()
+        val missingVoice = object : ReplySpeechEngine {
+            override val maxLength = 4000
+            override val silentWhenUnavailable = true
+            override suspend fun awaitReady() = false
+            override suspend fun speak(text: String) = false
+            override fun stop() {}
+            override fun shutdown() {}
+        }
+        val silentPlayer = CarBriefingPlayer(
+            items = shifted,
+            scope = this,
+            focus = focus,
+            initialProgress = SavedBriefingProgress(lastItemId = "report:morning:1", playbackRate = 1.25f),
+            onProgressChanged = { saved += it },
+        ) { missingVoice }
+        assertEquals(1, silentPlayer.state.value.index)
+        assertEquals(1.25f, silentPlayer.state.value.rate, 0f)
+        silentPlayer.toggle()
+        runCurrent()
+        assertTrue(silentPlayer.state.value.silentMode)
+        assertFalse(silentPlayer.state.value.playing)
+        assertNull(silentPlayer.state.value.error)
+        assertEquals(SpeechTrack.SilentSummary, silentPlayer.state.value.track)
+        assertTrue(focus.releases >= 1)
+
+        silentPlayer.selectItem(2)
+        assertEquals(2, silentPlayer.state.value.index)
+        assertEquals(SavedBriefingProgress(lastItemId = "work:99", playbackRate = 1.25f), saved.last())
+        silentPlayer.dispose()
+    }
 }

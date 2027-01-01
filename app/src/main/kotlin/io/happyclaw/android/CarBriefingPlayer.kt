@@ -53,21 +53,56 @@ internal data class BriefingPlayback(
     val rate: Float = 1f,
     val completed: Boolean = false,
     val error: Int? = null,
+    val silentMode: Boolean = false,
+    val track: SpeechTrack = SpeechTrack.LocalTts,
 )
 
-/** Main-thread only. Android TTS resumes at the beginning of the current short card. */
+/** Main-thread only. Resumes from saved stable item ID and falls back cleanly to silent summary mode. */
 internal class CarBriefingPlayer(
     private val items: List<CarBriefingItem>,
     private val scope: CoroutineScope,
     private val focus: BriefingAudioFocus,
+    initialProgress: SavedBriefingProgress = SavedBriefingProgress(),
+    private val onProgressChanged: (SavedBriefingProgress) -> Unit = {},
     createEngine: () -> ReplySpeechEngine,
 ) : DefaultLifecycleObserver {
-    private val playback = MutableStateFlow(BriefingPlayback())
+    private val initialIndex = initialProgress.lastItemId
+        ?.let { target -> items.indexOfFirst { it.id == target }.takeIf { it >= 0 } } ?: 0
+    private val playback = MutableStateFlow(
+        BriefingPlayback(
+            index = if (items.isEmpty()) 0 else initialIndex.coerceIn(0, items.lastIndex),
+            rate = if (items.isEmpty()) 1f else initialProgress.normalizedRate(),
+        )
+    )
     val state = playback.asStateFlow()
-    private val speech = ReplySpeechController(scope, createEngine, beforeSpeak = focus::awaitSilence,
-        onCancelled = { pause() }) { pause(R.string.reply_speech_unavailable) }
+    private val speech = ReplySpeechController(
+        scope = scope,
+        createEngine = createEngine,
+        beforeSpeak = focus::awaitSilence,
+        onCancelled = { pause() },
+        onSilentFallback = { enterSilentMode() },
+    ) { pause(R.string.reply_speech_unavailable) }
     private var disposed = false
     private var background = false
+
+    fun onTrackDetected(track: SpeechTrack) {
+        if (disposed) return
+        playback.value = playback.value.copy(
+            track = track,
+            silentMode = track == SpeechTrack.SilentSummary || playback.value.silentMode,
+        )
+    }
+
+    fun restoreProgress(saved: SavedBriefingProgress) {
+        if (disposed || items.isEmpty() || state.value.playing) return
+        val restoredIndex = saved.lastItemId
+            ?.let { id -> items.indexOfFirst { it.id == id }.takeIf { it >= 0 } }
+            ?: state.value.index
+        playback.value = state.value.copy(
+            index = restoredIndex.coerceIn(0, items.lastIndex),
+            rate = saved.normalizedRate(),
+        )
+    }
 
     fun toggle() {
         val current = state.value
@@ -84,13 +119,17 @@ internal class CarBriefingPlayer(
         play(if (current.completed) 0 else current.index)
     }
 
-    fun previous() = select(state.value.index - 1)
-    fun next() = select(state.value.index + 1)
+    fun previous() = selectItem(state.value.index - 1)
+    fun next() = selectItem(state.value.index + 1)
 
-    private fun select(index: Int) {
+    fun selectItem(index: Int) {
         if (disposed || index !in items.indices) return
-        if (state.value.playing) play(index)
-        else playback.value = state.value.copy(index = index, completed = false, error = null)
+        if (state.value.playing) {
+            play(index)
+        } else {
+            playback.value = state.value.copy(index = index, completed = false, error = null)
+            persistCurrent()
+        }
     }
 
     fun cycleRate() {
@@ -98,15 +137,36 @@ internal class CarBriefingPlayer(
         val current = state.value
         val rate = when (current.rate) { 1f -> 1.25f; 1.25f -> 1.5f; else -> 1f }
         playback.value = current.copy(rate = rate)
+        persistCurrent()
         if (current.playing) play(current.index)
     }
 
     private fun play(index: Int) {
-        val rate = state.value.rate
-        playback.value = BriefingPlayback(index, playing = true, rate = rate)
-        speech.play(index.toString(), items[index].speech, rate) {
+        val current = state.value
+        playback.value = BriefingPlayback(
+            index = index,
+            playing = true,
+            rate = current.rate,
+            silentMode = false,
+            track = current.track,
+        )
+        persistCurrent()
+        speech.play(index.toString(), items[index].speech, current.rate) {
             if (index < items.lastIndex) play(index + 1)
             else pause(completed = true)
+        }
+    }
+
+    private fun enterSilentMode() {
+        val current = state.value
+        playback.value = current.copy(
+            playing = false,
+            error = null,
+            silentMode = true,
+            track = SpeechTrack.SilentSummary,
+        )
+        try { speech.stop() } finally {
+            try { focus.abandon() } catch (error: Exception) { error.rethrowIfCancellation() }
         }
     }
 
@@ -116,6 +176,12 @@ internal class CarBriefingPlayer(
         try { speech.stop() } finally {
             try { focus.abandon() } catch (error: Exception) { error.rethrowIfCancellation() }
         }
+    }
+
+    private fun persistCurrent() {
+        val current = state.value
+        val itemId = items.getOrNull(current.index)?.id ?: return
+        onProgressChanged(SavedBriefingProgress(lastItemId = itemId, playbackRate = current.rate))
     }
 
     override fun onResume(owner: LifecycleOwner) { background = false }

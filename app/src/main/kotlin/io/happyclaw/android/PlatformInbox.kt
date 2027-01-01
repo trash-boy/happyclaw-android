@@ -8,9 +8,12 @@ internal enum class InboxKind { question, approval, failure, running }
 internal enum class InboxTarget { session, workItem, automation }
 internal data class PlatformInboxItem(val id: String, val kind: InboxKind, val title: String?, val subtitle: String, val target: InboxTarget, val key: String)
 
-internal fun AppState.briefingItems() = briefingItems(data.sessionsByWorkspace.sessionKeys())
+internal fun AppState.briefingItems() = briefingItems(
+    live = data.sessionsByWorkspace.sessionKeys(),
+    now = if (isDemo) null else java.time.Instant.now(),
+)
 
-private fun AppState.briefingItems(live: Set<String>) = CarCommuteBriefingBuilder.build(
+private fun AppState.briefingItems(live: Set<String>, now: java.time.Instant? = null) = CarCommuteBriefingBuilder.build(
     automations = data.automations,
     runs = platform.runs,
     messages = live.asSequence().flatMap { key -> workflow.chats[key]?.messages.orEmpty() }.asIterable(),
@@ -24,6 +27,7 @@ private fun AppState.briefingItems(live: Set<String>) = CarCommuteBriefingBuilde
         BriefingInboxItem(kind, item.title, item.subtitle, item.key.takeIf { item.target == InboxTarget.workItem })
     },
     workItems = workflow.workItems,
+    now = now,
 )
 
 /** Apple PendingInbox ordering, deduplication, settled questions and unread failures. */
