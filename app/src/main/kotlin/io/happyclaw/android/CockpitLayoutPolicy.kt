@@ -42,6 +42,27 @@ internal object CockpitLayoutPolicy {
     private val minimumThreePaneMain = 756.dp
     private val wideMargins = 48.dp
 
+    private fun readingWidth(window: Dp, container: Dp, threePane: Boolean): Dp = when {
+        threePane -> (container - wideMargins).coerceAtLeast(minimumThreePaneMain)
+        window >= 1160.dp -> (container - wideMargins).coerceAtMost(1130.dp)
+        window >= 840.dp -> splitReadingWidth(container)
+        window >= 600.dp -> (container - 32.dp).coerceIn(500.dp, 735.dp)
+        else -> container
+    }.coerceIn(0.dp, container)
+
+    /** The rail and lateral cutouts were consumed by the shell after width classification. */
+    fun fitToPane(plan: CockpitLayoutPlan, pane: Dp): CockpitLayoutPlan {
+        val available = (pane - plan.sessionsWidth).coerceAtLeast(0.dp)
+        val dockable = plan.supportsThreePanes && available >= deck + minimumThreePaneMain
+        val deckWidth = if (dockable) plan.deckWidth else 0.dp
+        val container = available - deckWidth
+        val window = plan.railWidth + plan.sessionsWidth + plan.mainContainerWidth + plan.deckWidth
+        val reading = if (plan.railWidth == 0.dp) (container - 32.dp).coerceAtLeast(0.dp)
+            else readingWidth(window, container, dockable)
+        return plan.copy(deckWidth = deckWidth, mainContainerWidth = container,
+            mainWidth = reading, supportsThreePanes = dockable)
+    }
+
     /** Reapply the same reading gutters after the shell consumes lateral display insets. */
     fun splitReadingWidth(container: Dp): Dp =
         (container - 40.dp).coerceAtLeast(splitMinimum).coerceAtMost(container.coerceAtLeast(0.dp))
@@ -90,13 +111,7 @@ internal object CockpitLayoutPolicy {
         val deckWidth = if (threePane && userPrefs.deckExpanded && height == CockpitHeight.Full) deck else 0.dp
         val container = width - rail - sessions - deckWidth
         // The composer measures the container. Reading gutters yield to its 520dp split minimum.
-        val main = when {
-            threePane -> (container - wideMargins).coerceAtLeast(minimumThreePaneMain)
-            width >= 1160.dp -> (container - wideMargins).coerceAtMost(1130.dp)
-            width >= 840.dp -> splitReadingWidth(container)
-            width >= 600.dp -> (container - 32.dp).coerceIn(500.dp, 735.dp)
-            else -> container
-        }
+        val main = readingWidth(width, container, threePane)
         return CockpitLayoutPlan(
             railWidth = rail,
             showBottomNavigation = rail == 0.dp && !imeOpen,

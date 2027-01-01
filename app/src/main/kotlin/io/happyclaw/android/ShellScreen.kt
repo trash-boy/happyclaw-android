@@ -27,6 +27,7 @@ import androidx.navigation.NavGraphBuilder
 import androidx.navigation.compose.*
 import androidx.navigation.navigation
 import io.happyclaw.design.LocalCarMode
+import io.happyclaw.design.LocalCockpitColors
 import io.happyclaw.domain.*
 import kotlinx.coroutines.delay
 
@@ -109,29 +110,38 @@ internal fun MainShell(model: AppViewModel, state: AppState, appearance: Appeara
     LaunchedEffect(tab) { tabChange?.let(model::selectTab) }
     BoxWithConstraints(Modifier.fillMaxSize()) {
         val shellWidth = ShellWidth.from(maxWidth)
-        val wide = shellWidth.showRail
         val imeOpen = WindowInsets.isImeVisible
         val safeInsets = appSystemInsets
+        val carMode = LocalCarMode.current
+        val cockpit = if (carMode && tab == AppTab.chat) CockpitLayoutPolicy.resolve(maxWidth, maxHeight, imeOpen) else null
+        val wide = cockpit?.let { it.railWidth > 0.dp } ?: shellWidth.showRail
+        val windowWidth = maxWidth
         Row(Modifier.fillMaxSize()) {
             if (wide) {
-                NavigationRail(containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
-                    windowInsets = safeInsets.only(WindowInsetsSides.Vertical + WindowInsetsSides.Start), header = {
-                    BrandMark(Modifier.padding(top = 12.dp, bottom = 24.dp).size(40.dp))
-                }) {
-                    AppTab.entries.forEach { item ->
-                        NavigationRailItem(selected = item == tab, onClick = { nav.navigateToTab(item) },
-                            modifier = Modifier.testTag("nav.tab.${item.name}"),
-                            icon = { Icon(item.icon(), contentDescription = null) }, label = { Text(stringResource(item.label())) })
+                Box(Modifier.fillMaxHeight()) {
+                    NavigationRail(
+                        modifier = if (cockpit == null) Modifier else Modifier
+                            .windowInsetsPadding(safeInsets.only(WindowInsetsSides.Start)).width(cockpit.railWidth),
+                        containerColor = if (cockpit == null) MaterialTheme.colorScheme.surfaceContainerLow else LocalCockpitColors.current.surface,
+                        windowInsets = safeInsets.only(if (cockpit != null) WindowInsetsSides.Vertical else WindowInsetsSides.Vertical + WindowInsetsSides.Start), header = {
+                        BrandMark(Modifier.padding(top = 12.dp, bottom = 24.dp).size(40.dp))
+                    }) {
+                        AppTab.entries.forEach { item ->
+                            NavigationRailItem(selected = item == tab, onClick = { nav.navigateToTab(item) },
+                                modifier = Modifier.testTag("nav.tab.${item.name}"),
+                                icon = { Icon(item.icon(), contentDescription = null) }, label = { Text(stringResource(item.label())) })
+                        }
                     }
+                    if (cockpit != null) VerticalDivider(Modifier.align(Alignment.CenterEnd), color = LocalCockpitColors.current.border)
                 }
-                VerticalDivider()
+                if (cockpit == null) VerticalDivider()
             }
             Scaffold(Modifier.weight(1f),
                 // One safe viewport for every destination: headers, lists, composers and FABs.
                 // The rail owns start-side insets in expanded windows.
                 contentWindowInsets = if (wide) safeInsets.only(WindowInsetsSides.Vertical + WindowInsetsSides.End) else safeInsets,
                 bottomBar = {
-                if (!wide && !imeOpen) NavigationBar(windowInsets = safeInsets.only(WindowInsetsSides.Horizontal + WindowInsetsSides.Bottom)) {
+                if (cockpit?.showBottomNavigation ?: (!wide && !imeOpen)) NavigationBar(windowInsets = safeInsets.only(WindowInsetsSides.Horizontal + WindowInsetsSides.Bottom)) {
                     AppTab.entries.forEach { item ->
                         NavigationBarItem(selected = item == tab, onClick = { nav.navigateToTab(item) },
                             modifier = Modifier.testTag("nav.tab.${item.name}"),
@@ -156,7 +166,7 @@ internal fun MainShell(model: AppViewModel, state: AppState, appearance: Appeara
                 ) {
                     shellDestinations(
                         home = { item ->
-                            CompositionLocalProvider(LocalShellWidth provides shellWidth) {
+                            CompositionLocalProvider(LocalShellWidth provides shellWidth, LocalCockpitWindowWidth provides windowWidth) {
                                 TabContent(item, state, model, imeOpen, { route ->
                                     when (route) {
                                         REST_ROUTE -> if (BuildConfig.JITUO) openRest()
@@ -169,7 +179,7 @@ internal fun MainShell(model: AppViewModel, state: AppState, appearance: Appeara
                             }
                         },
                         platformDetail = { route ->
-                            if (BuildConfig.JITUO && route == BRIEFING_ROUTE) {
+                            if (carMode && route == BRIEFING_ROUTE) {
                                 CarBriefingScreen(model.platforms, state.identity) { nav.popBackStack() }
                             } else if (route == PlatformDestination.credentials.name) VaultScreen(model, state.identity) { nav.popBackStack() }
                             else PlatformPage(PlatformDestination.entries.firstOrNull { it.name == route }, route == "inbox", state, model.platforms, { nav.popBackStack() }) { ws, sid ->
@@ -214,33 +224,15 @@ private fun TabContent(tab: AppTab, state: AppState, model: AppViewModel, imeOpe
     }
     val carMode = LocalCarMode.current
     Column(Modifier.fillMaxSize().testTag("nav.page.${tab.name}")) {
-        if (carMode && tab == AppTab.chat && !imeOpen) {
-            Row(
-                Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(4.dp),
-            ) {
-                Text(stringResource(R.string.car_app_name), Modifier.weight(1f), style = MaterialTheme.typography.titleMedium)
-                TextButton(
-                    onClick = model::refresh,
-                    enabled = !state.isDemo && AppTab.workspaces !in state.refreshingTabs,
-                    modifier = Modifier.heightIn(min = 48.dp),
-                ) { Text(stringResource(R.string.platform_refresh)) }
-                TextButton(onClick = { open(PlatformDestination.appearance.name) }, modifier = Modifier.testTag("chat.appearance").heightIn(min = 48.dp)) {
-                    Text(stringResource(R.string.car_appearance))
-                }
-                TextButton(onClick = { open(PlatformDestination.settings.name) }, modifier = Modifier.testTag("chat.settings").heightIn(min = 48.dp)) {
-                    Text(stringResource(R.string.car_settings))
-                }
-            }
-        }
         PullToRefreshBox(
             isRefreshing = (if (tab == AppTab.chat) AppTab.workspaces else tab) in state.refreshingTabs,
             onRefresh = model::refresh,
             modifier = Modifier.weight(1f).fillMaxWidth(),
         ) {
             if (tab == AppTab.platform) PlatformHub(state, model.platforms, open, imeOpen)
-            else WorkflowContent(tab, state, model, selectSession)
+            else CompositionLocalProvider(LocalCockpitActions provides CockpitActions(open, model::refresh)) {
+                WorkflowContent(tab, state, model, selectSession)
+            }
         }
         RecoveryVisibility(visible = recoveryVisible && state.showConnectionRecovery) {
             Box(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp), contentAlignment = Alignment.Center) {

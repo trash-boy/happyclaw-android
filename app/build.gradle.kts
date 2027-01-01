@@ -81,8 +81,8 @@ composeCompiler {
 
 kotlin { jvmToolchain(17) }
 
+val jituoSnapshotsDir = layout.projectDirectory.dir("src/test/snapshots-jituo").asFile
 if (jituo) {
-    val jituoSnapshotsDir = layout.projectDirectory.dir("src/test/snapshots-jituo").asFile
     // Isolate Jituo car-variant Paparazzi goldens from phone goldens (`src/test/snapshots`).
     // Register `doFirst` during script evaluation so PaparazziPlugin's later `onVariants` `doFirst`
     // is prepended ahead of ours (LIFO), letting ours override `paparazzi.snapshot.dir` right
@@ -93,6 +93,13 @@ if (jituo) {
             jituoSnapshotsDir.mkdirs()
             systemProperties["paparazzi.snapshot.dir"] = jituoSnapshotsDir.absolutePath
         }
+    }
+} else {
+    // This suite forces car mode in both builds. Changes to its car goldens must also
+    // invalidate the standard variant's cached test result.
+    tasks.withType<Test>().configureEach {
+        inputs.files(fileTree(jituoSnapshotsDir) { include("images/*_JituoViewportSnapshotTest_*.png") })
+            .withPathSensitivity(PathSensitivity.RELATIVE)
     }
 }
 

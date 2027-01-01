@@ -11,9 +11,12 @@ import androidx.compose.ui.semantics.SemanticsNode
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.semantics.getOrNull
 import app.cash.paparazzi.DeviceConfig
+import app.cash.paparazzi.HtmlReportWriter
 import app.cash.paparazzi.Paparazzi
+import app.cash.paparazzi.SnapshotVerifier
 import com.android.resources.Density
 import com.android.resources.ScreenOrientation
+import java.io.File
 import java.util.Locale
 import java.util.TimeZone
 import org.junit.After
@@ -49,6 +52,10 @@ class JituoViewportSnapshotTest(viewport: Viewport) {
     private val wide = width == 1280
     private val draft = if (ime > 0) "继续检查布局" else null
 
+    // All cases explicitly render carMode=true, even in the standard build. Keep the
+    // directory local to this rule so phone tests in the same JVM retain their own goldens.
+    private val carGoldens = File(checkNotNull(System.getProperty("paparazzi.snapshot.dir")))
+        .resolveSibling("snapshots-jituo")
     @get:Rule val paparazzi = Paparazzi(
         deviceConfig = DeviceConfig.PIXEL_5.copy(
             screenWidth = width, screenHeight = HEIGHT,
@@ -56,7 +63,11 @@ class JituoViewportSnapshotTest(viewport: Viewport) {
             density = Density.MEDIUM, xdpi = 160, ydpi = 160, softButtons = false, locale = "zh",
         ),
         theme = "android:style/Theme.Material.Light.NoActionBar", showSystemUi = false,
-        maxPercentDifference = 0.01,
+        snapshotHandler = if (java.lang.Boolean.getBoolean("paparazzi.test.verify")) {
+            SnapshotVerifier(maxPercentDifference = 0.01, rootDirectory = carGoldens)
+        } else {
+            HtmlReportWriter(snapshotRootDirectory = carGoldens)
+        },
     )
 
     private lateinit var originalZone: TimeZone
@@ -85,16 +96,17 @@ class JituoViewportSnapshotTest(viewport: Viewport) {
         val attach = nodes.icon("图片").action().visible("attach", area)
         val voice = nodes.text("语音输入").action().visible("voice input", area)
         val stop = nodes.text("停止").action().visible("stop", area)
-        assertTrue(attach.right <= voice.left && voice.right <= stop.left)
-        if (wide) assertTrue(attach.right <= input.left && input.right <= voice.left)
-        else assertTrue("Actions must stack below the split-screen editor", input.bottom <= attach.top)
+        assertTrue(voice.right <= attach.left && attach.right <= stop.left)
+        assertEquals(timeline.left + 8f, voice.left, 1f)
+        if (wide) assertTrue(voice.right <= input.left && input.right <= attach.left)
+        else assertTrue("Actions must stack below the split-screen editor", input.bottom <= voice.top && input.bottom <= attach.top)
         assertEquals(ime > 0, nodes.any { it.describes("收起键盘") })
         assertEquals("Only a nonempty draft has a send action", ime > 0, nodes.any { it.describes("排队发送") })
         if (ime > 0) {
             val hide = nodes.icon("收起键盘").action().visible("hide keyboard", area)
             val send = nodes.icon("排队发送").action().visible("send draft", area)
             assertTrue("Keyboard button overlaps its neighbor", (if (wide) input.right else attach.right) <= hide.left)
-            assertTrue(hide.right <= voice.left && voice.right <= send.left && send.right <= stop.left)
+            assertTrue(voice.right <= attach.left && attach.right <= hide.left && hide.right <= send.left && send.right <= stop.left)
         }
         val queue = nodes.text("排队发送").action().visible("queue", area)
         val steer = nodes.text("插队引导").action().visible("steer", area)
@@ -139,6 +151,8 @@ class JituoViewportSnapshotTest(viewport: Viewport) {
         val account = nodes.text("账号信息").visible("account", pane)
         val server = nodes.text("服务器与连接").visible("server", pane)
         assertTrue(title.bottom <= account.top && account.bottom <= server.top)
+        assertTrue(nodes.any { it.hasText("当前视口: ${width}×$HEIGHT dp (160 dpi)") })
+        assertEquals(BuildConfig.JITUO, nodes.any { it.hasText("本地构建未配置更新源") })
         // Lower actions can start below the fold, but the scroll range must expose them in full.
         val range = scroll.config[SemanticsProperties.VerticalScrollAxisRange]
         if (ime > 0) assertTrue("Settings must scroll above the keyboard", range.maxValue() > 0f)
@@ -187,7 +201,9 @@ class JituoViewportSnapshotTest(viewport: Viewport) {
             }
         }
         root.addView(view)
-        paparazzi.snapshot(root)
+        // The version and update-source rows depend on the APK, unlike chat and platform.
+        val variant = if (screen == PreviewScreen.Account && !BuildConfig.JITUO) "standard" else null
+        paparazzi.snapshot(root, name = variant)
         assertEquals("Status bar inset", 24, status)
         assertEquals("IME inset", ime, keyboard)
         assertTrue("No frame with the requested insets", checked)
