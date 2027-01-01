@@ -98,8 +98,9 @@ if (jituo) {
     // This suite forces car mode in both builds. Changes to its car goldens must also
     // invalidate the standard variant's cached test result.
     tasks.withType<Test>().configureEach {
-        inputs.files(fileTree(jituoSnapshotsDir) { include("images/*_JituoViewportSnapshotTest_*.png") })
-            .withPathSensitivity(PathSensitivity.RELATIVE)
+        inputs.files(fileTree(jituoSnapshotsDir) {
+            include("images/*_JituoViewportSnapshotTest_*.png", "images/*_CockpitViewportSnapshotTest_*.png")
+        }).withPathSensitivity(PathSensitivity.RELATIVE)
     }
 }
 

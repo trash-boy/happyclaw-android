@@ -277,7 +277,8 @@ class PlatformStore(
         while (true) {
             val snapshot = state()
             if (identity != snapshot.identity) return emptyList()
-            val queue = withContext(Dispatchers.Default) { snapshot.briefingItems() }
+            val nowInstant = if (snapshot.isDemo) null else clock().takeIf { it >= 1_000_000_000_000L }?.let(java.time.Instant::ofEpochMilli)
+            val queue = withContext(Dispatchers.Default) { snapshot.briefingItems(now = nowInstant) }
             val current = state()
             if (identity != current.identity) return emptyList()
             // A removal during background text processing invalidates the unpublished playlist.

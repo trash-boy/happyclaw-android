@@ -28,12 +28,16 @@ internal fun DesignPreview(
     dark: Boolean? = null,
     previewDraft: String? = null,
     carMode: Boolean = BuildConfig.JITUO,
+    cockpitHandedness: CockpitHandedness = CockpitHandedness.DriverLeft,
 ) {
-    val preferences = AppearancePreferences(appearanceMode = when (dark) {
-        true -> HappyClawAppearanceMode.dark
-        false -> HappyClawAppearanceMode.light
-        null -> HappyClawAppearanceMode.system
-    })
+    val preferences = AppearancePreferences(
+        appearanceMode = when (dark) {
+            true -> HappyClawAppearanceMode.dark
+            false -> HappyClawAppearanceMode.light
+            null -> HappyClawAppearanceMode.system
+        },
+        cockpitHandedness = cockpitHandedness,
+    )
     val scope = rememberCoroutineScope()
     var state by remember { mutableStateOf(designPreviewState().let { initial ->
         if (previewDraft == null) initial else initial.copy(workflow = initial.workflow.copy(

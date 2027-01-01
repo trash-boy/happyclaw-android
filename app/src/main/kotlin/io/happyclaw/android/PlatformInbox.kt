@@ -8,9 +8,9 @@ internal enum class InboxKind { question, approval, failure, running }
 internal enum class InboxTarget { session, workItem, automation }
 internal data class PlatformInboxItem(val id: String, val kind: InboxKind, val title: String?, val subtitle: String, val target: InboxTarget, val key: String)
 
-internal fun AppState.briefingItems() = briefingItems(
+internal fun AppState.briefingItems(now: java.time.Instant? = null) = briefingItems(
     live = data.sessionsByWorkspace.sessionKeys(),
-    now = if (isDemo) null else java.time.Instant.now(),
+    now = if (isDemo) null else now,
 )
 
 private fun AppState.briefingItems(live: Set<String>, now: java.time.Instant? = null) = CarCommuteBriefingBuilder.build(

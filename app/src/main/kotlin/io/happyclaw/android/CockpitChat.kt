@@ -24,6 +24,7 @@ import io.happyclaw.design.CockpitTokens
 import io.happyclaw.design.LocalCockpitColors
 import io.happyclaw.design.LocalHappyClawTokens
 import io.happyclaw.domain.AppTab
+import io.happyclaw.domain.CockpitHandedness
 import io.happyclaw.domain.PlatformDestination
 import io.happyclaw.kit.ContextUsage
 import kotlinx.coroutines.launch
@@ -102,39 +103,55 @@ internal fun CockpitChat(
                         onDismiss = { parkingEditorOpen = false },
                     )
                 }
-                Row(Modifier.fillMaxSize()) {
-                    if (!plan.sessionsInSheet) {
+                val reverseSlots = window >= 600.dp &&
+                    (LocalCockpitHandedness.current == CockpitHandedness.PassengerRight ||
+                        LocalChatAppearance.current.resolveHandedness(carMode = true, windowWidthDp = window.value) == CockpitHandedness.PassengerRight)
+                CockpitThreeSlotRow(
+                    reverseSlots = reverseSlots,
+                    modifier = Modifier.fillMaxSize(),
+                    leading = if (plan.sessionsInSheet) null else ({
                         Box(Modifier.width(plan.sessionsWidth).fillMaxHeight().background(colors.surface).testTag("chat.sidebar")) {
                             sidebar { focused = it }
-                            VerticalDivider(Modifier.align(Alignment.CenterEnd))
+                            VerticalDivider(Modifier.align(if (reverseSlots) Alignment.CenterStart else Alignment.CenterEnd))
                         }
-                    }
-                    // The siblings may come and go, but the editor, speech controller and
-                    // LazyListState all live under this one unconditional call site.
-                    CompositionLocalProvider(LocalSplitSidebar provides toggleList, LocalCockpitPanes provides panes) {
-                        Box(Modifier.weight(1f).fillMaxHeight(), contentAlignment = Alignment.TopCenter) {
-                            Column(Modifier.width(reading).fillMaxHeight()) {
-                                conversation(plan.height.collapseQueue || ime)
+                    }),
+                    center = {
+                        // The siblings may come and go, but the editor, speech controller and
+                        // LazyListState all live under this one unconditional call site.
+                        CompositionLocalProvider(
+                            LocalSplitSidebar provides toggleList,
+                            LocalCockpitPanes provides panes,
+                            LocalCockpitHandedness provides if (reverseSlots) CockpitHandedness.PassengerRight else CockpitHandedness.DriverLeft,
+                        ) {
+                            Box(Modifier.fillMaxSize(), contentAlignment = Alignment.TopCenter) {
+                                Column(Modifier.width(reading).fillMaxHeight()) {
+                                    conversation(plan.height.collapseQueue || ime)
+                                }
                             }
                         }
-                    }
-                    if (deck > 0.dp) Box(Modifier.width(deck).fillMaxHeight()) {
-                        CockpitContextDeck(
-                            state = state,
-                            modifier = Modifier.fillMaxSize(),
-                            parkingMemo = parkingMemo,
-                            onOpenParkingEditor = { parkingEditorOpen = true },
-                            onReadParkingMemo = readParkingMemo,
-                            onClearParkingMemo = {
-                                scope.launch {
-                                    parkingStore.clear(serverOrigin, accountId)
-                                    parkingMemo = null
-                                }
-                            },
-                        )
-                        VerticalDivider(Modifier.align(Alignment.CenterStart), color = colors.border)
-                    }
-                }
+                    },
+                    trailing = if (deck <= 0.dp) null else ({
+                        Box(Modifier.width(deck).fillMaxHeight()) {
+                            CockpitContextDeck(
+                                state = state,
+                                modifier = Modifier.fillMaxSize(),
+                                parkingMemo = parkingMemo,
+                                onOpenParkingEditor = { parkingEditorOpen = true },
+                                onReadParkingMemo = readParkingMemo,
+                                onClearParkingMemo = {
+                                    scope.launch {
+                                        parkingStore.clear(serverOrigin, accountId)
+                                        parkingMemo = null
+                                    }
+                                },
+                            )
+                            VerticalDivider(
+                                Modifier.align(if (reverseSlots) Alignment.CenterEnd else Alignment.CenterStart),
+                                color = colors.border,
+                            )
+                        }
+                    }),
+                )
                 if (drawer) InsetBottomSheet(onDismissRequest = { drawer = false }) {
                     CockpitContextDeck(
                         state = state,
@@ -176,71 +193,82 @@ internal fun CockpitTopBar(
         val full = maxWidth >= 756.dp
         val split = maxWidth >= 520.dp
         val shortcuts = actions != null && !ime && (maxWidth >= 320.dp && !large || maxWidth >= 520.dp)
-        Row(Modifier.fillMaxSize(), verticalAlignment = Alignment.CenterVertically) {
-            if (sidebar != null) ActionIcon(if (sidebar.hidden) Icons.AutoMirrored.Rounded.MenuOpen else Icons.Rounded.Menu,
-                stringResource(if (sidebar.hidden) R.string.sidebar_show else R.string.sidebar_hide),
-                modifier = Modifier.testTag("chat.sidebar.toggle"), onClick = sidebar.toggle)
-            Surface(onClick = selectSession, modifier = Modifier.weight(1f).heightIn(min = 48.dp).testTag("chat.session"),
-                border = BorderStroke(CockpitTokens.borderWidth, colors.border), color = colors.elevated,
-                shape = MaterialTheme.shapes.medium) {
-                Row(Modifier.padding(horizontal = 8.dp), verticalAlignment = Alignment.CenterVertically) {
-                    if (large || height.hideBanners) {
-                        if (!ime) Text(stringResource(R.string.car_app_name), Modifier.padding(end = 8.dp),
-                            style = MaterialTheme.typography.labelMedium, color = colors.textSecondary, maxLines = 1)
-                        Text(title, Modifier.weight(1f), style = MaterialTheme.typography.labelLarge,
-                            maxLines = 1, overflow = TextOverflow.Ellipsis)
-                        if (ime && state.activeChat().streaming) Text(subtitle, style = MaterialTheme.typography.labelSmall,
-                            color = colors.textSecondary, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    } else Column(Modifier.weight(1f), verticalArrangement = Arrangement.Center) {
-                        if (!ime) Text(stringResource(R.string.car_app_name), style = MaterialTheme.typography.labelMedium,
-                            color = colors.textSecondary, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                        Text(title, style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                        if (ime && subtitle.isNotBlank()) Text(subtitle, style = MaterialTheme.typography.labelSmall,
-                            color = colors.textSecondary, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    }
-                    Icon(Icons.Rounded.ExpandMore, null, Modifier.size(18.dp))
-                }
-            }
-            if (actions != null) {
-                val briefing = stringResource(R.string.car_chat_briefing)
-                Button({ actions.open(BRIEFING_ROUTE) }, Modifier.padding(horizontal = 4.dp).heightIn(min = 48.dp)
-                    .widthIn(min = 48.dp).testTag("chat.briefing"), contentPadding = PaddingValues(horizontal = 8.dp),
+        val reverseSlots = LocalCockpitHandedness.current == CockpitHandedness.PassengerRight
+        CockpitThreeSlotRow(
+            reverseSlots = reverseSlots,
+            modifier = Modifier.fillMaxSize(),
+            leading = if (sidebar == null) null else ({
+                ActionIcon(if (sidebar.hidden) Icons.AutoMirrored.Rounded.MenuOpen else Icons.Rounded.Menu,
+                    stringResource(if (sidebar.hidden) R.string.sidebar_show else R.string.sidebar_hide),
+                    modifier = Modifier.testTag("chat.sidebar.toggle"), onClick = sidebar.toggle)
+            }),
+            center = {
+                Surface(onClick = selectSession, modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp).testTag("chat.session"),
+                    border = BorderStroke(CockpitTokens.borderWidth, colors.border), color = colors.elevated,
                     shape = MaterialTheme.shapes.medium) {
-                    Icon(Icons.Rounded.Radio, if (full && !large) null else briefing)
-                    if (full && !large) Text(briefing, Modifier.padding(start = 6.dp), maxLines = 1)
-                }
-                if (full) ActionIcon(Icons.Rounded.Refresh, stringResource(R.string.platform_refresh), refreshEnabled,
-                    modifier = Modifier.testTag("chat.refresh"), onClick = actions.refresh)
-                if (split && panes != null) ActionIcon(Icons.AutoMirrored.Rounded.ViewSidebar, deckLabel,
-                    modifier = Modifier.testTag("chat.deck.toggle"), onClick = panes.toggleDeck)
-                if (shortcuts) {
-                    TextButton({ actions.open(PlatformDestination.appearance.name) }, Modifier.testTag("chat.appearance"),
-                        contentPadding = PaddingValues(horizontal = 4.dp)) { Text(stringResource(R.string.car_appearance), maxLines = 1) }
-                    TextButton({ actions.open(PlatformDestination.settings.name) }, Modifier.testTag("chat.settings"),
-                        contentPadding = PaddingValues(horizontal = 4.dp)) { Text(stringResource(R.string.car_settings), maxLines = 1) }
-                }
-            }
-            if (full && !large && context != null) ContextRing(context, inspect)
-            if (actions == null || full && shortcuts) {
-                ActionIcon(Icons.Rounded.Tune, stringResource(R.string.inspector), modifier = Modifier.testTag("chat.inspector"), onClick = inspect)
-            } else Box {
-                ActionIcon(Icons.Rounded.MoreHoriz, stringResource(R.string.car_chat_more), modifier = Modifier.testTag("chat.more")) { menu = true }
-                DropdownMenu(menu, { menu = false }) {
-                    if (!full) DropdownMenuItem({ Text(stringResource(R.string.platform_refresh)) },
-                        { menu = false; actions.refresh() }, Modifier.testTag("chat.refresh"), enabled = refreshEnabled)
-                    if (!split && panes != null) DropdownMenuItem({ Text(deckLabel) },
-                        { menu = false; panes.toggleDeck() }, Modifier.testTag("chat.deck.toggle"))
-                    if (!shortcuts) {
-                        DropdownMenuItem({ Text(stringResource(R.string.car_appearance)) },
-                            { menu = false; actions.open(PlatformDestination.appearance.name) }, Modifier.testTag("chat.appearance"))
-                        DropdownMenuItem({ Text(stringResource(R.string.car_settings)) },
-                            { menu = false; actions.open(PlatformDestination.settings.name) }, Modifier.testTag("chat.settings"))
+                    Row(Modifier.padding(horizontal = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+                        if (large || height.hideBanners) {
+                            if (!ime) Text(stringResource(R.string.car_app_name), Modifier.padding(end = 8.dp),
+                                style = MaterialTheme.typography.labelMedium, color = colors.textSecondary, maxLines = 1)
+                            Text(title, Modifier.weight(1f), style = MaterialTheme.typography.labelLarge,
+                                maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            if (ime && state.activeChat().streaming) Text(subtitle, style = MaterialTheme.typography.labelSmall,
+                                color = colors.textSecondary, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        } else Column(Modifier.weight(1f), verticalArrangement = Arrangement.Center) {
+                            if (!ime) Text(stringResource(R.string.car_app_name), style = MaterialTheme.typography.labelMedium,
+                                color = colors.textSecondary, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            Text(title, style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            if (ime && subtitle.isNotBlank()) Text(subtitle, style = MaterialTheme.typography.labelSmall,
+                                color = colors.textSecondary, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        }
+                        Icon(Icons.Rounded.ExpandMore, null, Modifier.size(18.dp))
                     }
-                    DropdownMenuItem({ Text(stringResource(R.string.inspector)) },
-                        { menu = false; inspect() }, Modifier.testTag("chat.inspector"))
                 }
-            }
-        }
+            },
+            trailing = {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    if (actions != null) {
+                        val briefing = stringResource(R.string.car_chat_briefing)
+                        Button({ actions.open(BRIEFING_ROUTE) }, Modifier.padding(horizontal = 4.dp).heightIn(min = 48.dp)
+                            .widthIn(min = 48.dp).testTag("chat.briefing"), contentPadding = PaddingValues(horizontal = 8.dp),
+                            shape = MaterialTheme.shapes.medium) {
+                            Icon(Icons.Rounded.Radio, if (full && !large) null else briefing)
+                            if (full && !large) Text(briefing, Modifier.padding(start = 6.dp), maxLines = 1)
+                        }
+                        if (full) ActionIcon(Icons.Rounded.Refresh, stringResource(R.string.platform_refresh), refreshEnabled,
+                            modifier = Modifier.testTag("chat.refresh"), onClick = actions.refresh)
+                        if (split && panes != null) ActionIcon(Icons.AutoMirrored.Rounded.ViewSidebar, deckLabel,
+                            modifier = Modifier.testTag("chat.deck.toggle"), onClick = panes.toggleDeck)
+                        if (shortcuts) {
+                            TextButton({ actions.open(PlatformDestination.appearance.name) }, Modifier.testTag("chat.appearance"),
+                                contentPadding = PaddingValues(horizontal = 4.dp)) { Text(stringResource(R.string.car_appearance), maxLines = 1) }
+                            TextButton({ actions.open(PlatformDestination.settings.name) }, Modifier.testTag("chat.settings"),
+                                contentPadding = PaddingValues(horizontal = 4.dp)) { Text(stringResource(R.string.car_settings), maxLines = 1) }
+                        }
+                    }
+                    if (full && !large && context != null) ContextRing(context, inspect)
+                    if (actions == null || full && shortcuts) {
+                        ActionIcon(Icons.Rounded.Tune, stringResource(R.string.inspector), modifier = Modifier.testTag("chat.inspector"), onClick = inspect)
+                    } else Box {
+                        ActionIcon(Icons.Rounded.MoreHoriz, stringResource(R.string.car_chat_more), modifier = Modifier.testTag("chat.more")) { menu = true }
+                        DropdownMenu(menu, { menu = false }) {
+                            if (!full) DropdownMenuItem({ Text(stringResource(R.string.platform_refresh)) },
+                                { menu = false; actions.refresh() }, Modifier.testTag("chat.refresh"), enabled = refreshEnabled)
+                            if (!split && panes != null) DropdownMenuItem({ Text(deckLabel) },
+                                { menu = false; panes.toggleDeck() }, Modifier.testTag("chat.deck.toggle"))
+                            if (!shortcuts) {
+                                DropdownMenuItem({ Text(stringResource(R.string.car_appearance)) },
+                                    { menu = false; actions.open(PlatformDestination.appearance.name) }, Modifier.testTag("chat.appearance"))
+                                DropdownMenuItem({ Text(stringResource(R.string.car_settings)) },
+                                    { menu = false; actions.open(PlatformDestination.settings.name) }, Modifier.testTag("chat.settings"))
+                            }
+                            DropdownMenuItem({ Text(stringResource(R.string.inspector)) },
+                                { menu = false; inspect() }, Modifier.testTag("chat.inspector"))
+                        }
+                    }
+                }
+            },
+        )
         HorizontalDivider(Modifier.align(Alignment.BottomCenter), color = colors.border)
     }
 }

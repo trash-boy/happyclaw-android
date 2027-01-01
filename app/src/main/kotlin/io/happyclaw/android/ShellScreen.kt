@@ -116,90 +116,108 @@ internal fun MainShell(model: AppViewModel, state: AppState, appearance: Appeara
         val cockpit = if (carMode && tab == AppTab.chat) CockpitLayoutPolicy.resolve(maxWidth, maxHeight, imeOpen) else null
         val wide = cockpit?.let { it.railWidth > 0.dp } ?: shellWidth.showRail
         val windowWidth = maxWidth
-        Row(Modifier.fillMaxSize()) {
-            if (wide) {
-                Box(Modifier.fillMaxHeight()) {
-                    NavigationRail(
-                        modifier = if (cockpit == null) Modifier else Modifier
-                            .windowInsetsPadding(safeInsets.only(WindowInsetsSides.Start)).width(cockpit.railWidth),
-                        containerColor = if (cockpit == null) MaterialTheme.colorScheme.surfaceContainerLow else LocalCockpitColors.current.surface,
-                        windowInsets = safeInsets.only(if (cockpit != null) WindowInsetsSides.Vertical else WindowInsetsSides.Vertical + WindowInsetsSides.Start), header = {
-                        BrandMark(Modifier.padding(top = 12.dp, bottom = 24.dp).size(40.dp))
-                    }) {
-                        AppTab.entries.forEach { item ->
-                            NavigationRailItem(selected = item == tab, onClick = { nav.navigateToTab(item) },
-                                modifier = Modifier.testTag("nav.tab.${item.name}"),
-                                icon = { Icon(item.icon(), contentDescription = null) }, label = { Text(stringResource(item.label())) })
-                        }
-                    }
-                    if (cockpit != null) VerticalDivider(Modifier.align(Alignment.CenterEnd), color = LocalCockpitColors.current.border)
-                }
-                if (cockpit == null) VerticalDivider()
-            }
-            Scaffold(Modifier.weight(1f),
-                // One safe viewport for every destination: headers, lists, composers and FABs.
-                // The rail owns start-side insets in expanded windows.
-                contentWindowInsets = if (wide) safeInsets.only(WindowInsetsSides.Vertical + WindowInsetsSides.End) else safeInsets,
-                bottomBar = {
-                if (cockpit?.showBottomNavigation ?: (!wide && !imeOpen)) NavigationBar(windowInsets = safeInsets.only(WindowInsetsSides.Horizontal + WindowInsetsSides.Bottom)) {
-                    AppTab.entries.forEach { item ->
-                        NavigationBarItem(selected = item == tab, onClick = { nav.navigateToTab(item) },
-                            modifier = Modifier.testTag("nav.tab.${item.name}"),
-                            icon = { Icon(item.icon(), contentDescription = null) }, label = { Text(stringResource(item.label())) })
-                    }
-                }
-            }) { padding ->
-                NavHost(nav, startDestination = initialTab.name,
-                    // Consume Scaffold padding before IME padding, so navigation space is not
-                    // added twice. Resizing this viewport also keeps tablet sidebars above IME.
-                    modifier = Modifier.padding(padding).consumeWindowInsets(padding).imePadding(),
-                    // Tab switches are immediate, including when leaving a platform detail page.
-                    // Pop transitions inherit these same forward transitions.
-                    enterTransition = {
-                        if (animatePlatform && initialState.destination.isPlatform() && targetState.destination.isPlatform())
-                            fadeIn(tween(120)) else EnterTransition.None
-                    },
-                    exitTransition = {
-                        if (animatePlatform && initialState.destination.isPlatform() && targetState.destination.isPlatform())
-                            fadeOut(tween(120)) else ExitTransition.None
-                    },
-                ) {
-                    shellDestinations(
-                        home = { item ->
-                            CompositionLocalProvider(LocalShellWidth provides shellWidth, LocalCockpitWindowWidth provides windowWidth) {
-                                TabContent(item, state, model, imeOpen, { route ->
-                                    when (route) {
-                                        REST_ROUTE -> if (BuildConfig.JITUO) openRest()
-                                        else -> nav.openShellPage(route)
-                                    }
-                                }) { ws, sid ->
-                                    model.selectSession(ws, sid)
-                                    nav.navigateToTab(AppTab.chat)
+        val handedness = appearance.resolveHandedness(carMode, windowWidth.value)
+        val reverseOuter = handedness == CockpitHandedness.PassengerRight
+        CompositionLocalProvider(LocalCockpitHandedness provides handedness) {
+            CockpitThreeSlotRow(
+                reverseSlots = reverseOuter,
+                modifier = Modifier.fillMaxSize(),
+                leading = if (!wide) null else ({
+                    Row(Modifier.fillMaxHeight()) {
+                        if (reverseOuter && cockpit == null) VerticalDivider()
+                        Box(Modifier.fillMaxHeight()) {
+                            val railInsetSide = if (reverseOuter) WindowInsetsSides.End else WindowInsetsSides.Start
+                            NavigationRail(
+                                modifier = if (cockpit == null) Modifier else Modifier
+                                    .windowInsetsPadding(safeInsets.only(railInsetSide)).width(cockpit.railWidth),
+                                containerColor = if (cockpit == null) MaterialTheme.colorScheme.surfaceContainerLow else LocalCockpitColors.current.surface,
+                                windowInsets = safeInsets.only(if (cockpit != null) WindowInsetsSides.Vertical else WindowInsetsSides.Vertical + railInsetSide), header = {
+                                    BrandMark(Modifier.padding(top = 12.dp, bottom = 24.dp).size(40.dp))
+                                }) {
+                                AppTab.entries.forEach { item ->
+                                    NavigationRailItem(selected = item == tab, onClick = { nav.navigateToTab(item) },
+                                        modifier = Modifier.testTag("nav.tab.${item.name}"),
+                                        icon = { Icon(item.icon(), contentDescription = null) }, label = { Text(stringResource(item.label())) })
                                 }
                             }
-                        },
-                        platformDetail = { route ->
-                            if (carMode && route == BRIEFING_ROUTE) {
-                                CarBriefingScreen(
-                                    store = model.platforms,
-                                    identity = state.identity,
-                                    serverOrigin = if (state.isDemo) "demo" else state.serverURL,
-                                    accountId = state.currentUser?.id.orEmpty(),
-                                ) { nav.popBackStack() }
-                            } else if (route == PlatformDestination.credentials.name) VaultScreen(model, state.identity) { nav.popBackStack() }
-                            else PlatformPage(PlatformDestination.entries.firstOrNull { it.name == route }, route == "inbox", state, model.platforms, { nav.popBackStack() }) { ws, sid ->
-                                model.selectSession(ws, sid)
-                                nav.navigateToTab(AppTab.chat)
+                            if (cockpit != null) {
+                                VerticalDivider(
+                                    Modifier.align(if (reverseOuter) Alignment.CenterStart else Alignment.CenterEnd),
+                                    color = LocalCockpitColors.current.border,
+                                )
                             }
-                        },
-                        appearance = { AppearanceScreen(appearance, model::updateAppearance, { nav.popBackStack() }) },
-                        settings = {
-                            LaunchedEffect(Unit) { model.platforms.version() }
-                            AccountScreen(state, model::signOut, scan, { nav.popBackStack() }, canScanQr, model::incomingURL, checkUpdates)
-                        },
-                    )
-                }
-            }
+                        }
+                        if (!reverseOuter && cockpit == null) VerticalDivider()
+                    }
+                }),
+                center = {
+                    val contentInsetSide = if (reverseOuter) WindowInsetsSides.Start else WindowInsetsSides.End
+                    Scaffold(Modifier.fillMaxSize(),
+                        // One safe viewport for every destination: headers, lists, composers and FABs.
+                        // The rail owns its outer-edge insets in expanded windows.
+                        contentWindowInsets = if (wide) safeInsets.only(WindowInsetsSides.Vertical + contentInsetSide) else safeInsets,
+                        bottomBar = {
+                        if (cockpit?.showBottomNavigation ?: (!wide && !imeOpen)) NavigationBar(windowInsets = safeInsets.only(WindowInsetsSides.Horizontal + WindowInsetsSides.Bottom)) {
+                            AppTab.entries.forEach { item ->
+                                NavigationBarItem(selected = item == tab, onClick = { nav.navigateToTab(item) },
+                                    modifier = Modifier.testTag("nav.tab.${item.name}"),
+                                    icon = { Icon(item.icon(), contentDescription = null) }, label = { Text(stringResource(item.label())) })
+                            }
+                        }
+                    }) { padding ->
+                        NavHost(nav, startDestination = initialTab.name,
+                            // Consume Scaffold padding before IME padding, so navigation space is not
+                            // added twice. Resizing this viewport also keeps tablet sidebars above IME.
+                            modifier = Modifier.padding(padding).consumeWindowInsets(padding).imePadding(),
+                            // Tab switches are immediate, including when leaving a platform detail page.
+                            // Pop transitions inherit these same forward transitions.
+                            enterTransition = {
+                                if (animatePlatform && initialState.destination.isPlatform() && targetState.destination.isPlatform())
+                                    fadeIn(tween(120)) else EnterTransition.None
+                            },
+                            exitTransition = {
+                                if (animatePlatform && initialState.destination.isPlatform() && targetState.destination.isPlatform())
+                                    fadeOut(tween(120)) else ExitTransition.None
+                            },
+                        ) {
+                            shellDestinations(
+                                home = { item ->
+                                    CompositionLocalProvider(LocalShellWidth provides shellWidth, LocalCockpitWindowWidth provides windowWidth) {
+                                        TabContent(item, state, model, imeOpen, { route ->
+                                            when (route) {
+                                                REST_ROUTE -> if (BuildConfig.JITUO) openRest()
+                                                else -> nav.openShellPage(route)
+                                            }
+                                        }) { ws, sid ->
+                                            model.selectSession(ws, sid)
+                                            nav.navigateToTab(AppTab.chat)
+                                        }
+                                    }
+                                },
+                                platformDetail = { route ->
+                                    if (carMode && route == BRIEFING_ROUTE) {
+                                        CarBriefingScreen(
+                                            store = model.platforms,
+                                            identity = state.identity,
+                                            serverOrigin = if (state.isDemo) "demo" else state.serverURL,
+                                            accountId = state.currentUser?.id.orEmpty(),
+                                        ) { nav.popBackStack() }
+                                    } else if (route == PlatformDestination.credentials.name) VaultScreen(model, state.identity) { nav.popBackStack() }
+                                    else PlatformPage(PlatformDestination.entries.firstOrNull { it.name == route }, route == "inbox", state, model.platforms, { nav.popBackStack() }) { ws, sid ->
+                                        model.selectSession(ws, sid)
+                                        nav.navigateToTab(AppTab.chat)
+                                    }
+                                },
+                                appearance = { AppearanceScreen(appearance, model::updateAppearance, { nav.popBackStack() }) },
+                                settings = {
+                                    LaunchedEffect(Unit) { model.platforms.version() }
+                                    AccountScreen(state, model::signOut, scan, { nav.popBackStack() }, canScanQr, model::incomingURL, checkUpdates)
+                                },
+                            )
+                        }
+                    }
+                },
+            )
         }
     }
 }

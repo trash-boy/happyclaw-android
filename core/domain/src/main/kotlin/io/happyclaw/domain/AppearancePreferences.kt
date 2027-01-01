@@ -5,6 +5,9 @@ import java.time.LocalTime
 import kotlinx.serialization.Serializable
 
 @Serializable
+enum class CockpitHandedness { DriverLeft, PassengerRight }
+
+@Serializable
 data class AppearancePreferences(
     var colorScheme: HappyClawColorScheme = HappyClawColorScheme.orange,
     var separateLightDarkThemes: Boolean = false,
@@ -19,7 +22,10 @@ data class AppearancePreferences(
     var codeFontSize: Double = 13.0,
     var brandAccentPreset: HCBrandAccentPreset = HCBrandAccentPreset.themeDefault,
     var carAutoNight: Boolean = false,
+    var cockpitHandedness: CockpitHandedness = CockpitHandedness.DriverLeft,
 ) {
+    fun resolveHandedness(carMode: Boolean, windowWidthDp: Float): CockpitHandedness =
+        if (carMode && windowWidthDp >= 600f) cockpitHandedness else CockpitHandedness.DriverLeft
     fun resolveDark(systemDark: Boolean, carMode: Boolean, clock: Clock = Clock.systemDefaultZone()): Boolean {
         if (carMode && carAutoNight) {
             val time = LocalTime.now(clock)

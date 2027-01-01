@@ -12,6 +12,7 @@ from pathlib import Path
 from phone_use import Phone, is_tag, require
 
 PACKAGE = 'io.happyclaw.android'
+COCKPIT = '3280x1920'
 FULL, SPLIT, NARROW = '2560x1600', '1706x1400', '854x1400'
 TABS = ('chat', 'workspaces', 'agents', 'automations', 'platform')
 
@@ -63,9 +64,18 @@ def layout(nodes, size, typing=False):
     narrow = size == NARROW
     if has(nodes, 'chat.settings') == typing or has(nodes, 'chat.appearance') == typing:
         return False
-    if has(nodes, '收起会话列表') != (not narrow and not typing):
-        return False
-    if has(nodes, '展开会话列表') != (typing and not narrow) or has(nodes, '收起键盘') != typing:
+    if narrow:
+        if has(nodes, '收起会话列表') or has(nodes, '展开会话列表'):
+            return False
+    elif not typing:
+        if not has(nodes, '收起会话列表') or has(nodes, '展开会话列表'):
+            return False
+    else:
+        # CockpitLayoutPolicy keeps the session pane open when remaining height >= 420dp,
+        # and collapses it when remaining height < 420dp. Exactly one toggle state must show.
+        if has(nodes, '收起会话列表') == has(nodes, '展开会话列表'):
+            return False
+    if has(nodes, '收起键盘') != typing:
         return False
     if narrow and typing:
         if any(has(nodes, 'nav.tab.' + t) for t in TABS):
@@ -80,7 +90,25 @@ def layout(nodes, size, typing=False):
         x, y, right, bottom = one(nodes, key).bounds()
         if not (0 <= x < right <= width and 0 <= y < bottom <= height and bottom - y >= 36):
             return False
+    if size == COCKPIT and not typing and has(nodes, 'chat.timeline'):
+        sx, _, sright, _ = one(nodes, 'chat.sidebar').bounds()
+        tx, _, tright, _ = one(nodes, 'chat.timeline').bounds()
+        dx, _, dright, _ = one(nodes, 'chat.deck').bounds()
+        # 1640x960dp @ 320dpi (2px/dp): main stage >= 756dp (1512px), eliminating the 720dp lock.
+        if not (0 <= sx < sright <= tx < tright <= dx < dright <= width and tright - tx >= 1500):
+            return False
     return True
+
+
+def briefing_no_red_tts_error(nodes):
+    return not any('检查系统语音合成引擎' in n.text for n in nodes)
+
+
+def briefing_ready(nodes, index=1):
+    if not progress(nodes, index) or not briefing_no_red_tts_error(nodes):
+        return False
+    # Either active cloud/local TTS playback ('暂停') or calm no-TTS silent summary mode ('briefing.silent').
+    return has(nodes, '暂停') or (has(nodes, 'briefing.silent') and has(nodes, '播放'))
 
 
 def countdown(nodes, minutes, paused=False):
@@ -192,6 +220,10 @@ class Suite:
         self.step(size, change, lambda n: layout(n, size))
 
     def tc01(self):
+        self.resize(COCKPIT)
+        if has(self.phone.tree(), 'chat.deck.toggle'):
+            self.tap('chat.deck.toggle', lambda n: not has(n, 'chat.deck') and has(n, 'chat.timeline'))
+            self.tap('chat.deck.toggle', lambda n: has(n, 'chat.deck') and layout(n, COCKPIT))
         for size in (FULL, SPLIT, NARROW):
             self.resize(size)
         self.step('reset viewport', lambda: (self.wm('size', 'reset'), self.wm('density', 'reset')),
@@ -244,13 +276,19 @@ class Suite:
 
     def tc05(self):
         self.tab('platform')
-        self.tap('briefing.open', lambda n: progress(n, 1) and has(n, '暂停'))
-        self.tap('briefing.play', lambda n: progress(n, 1) and has(n, '播放'))
-        first = self.tap('briefing.rate', lambda n: has(n, '语速 1.25x'))
+        opened = self.tap('briefing.open', lambda n: briefing_ready(n, 1))
+        silent = has(opened, 'briefing.silent')
+        if not silent:
+            self.tap('briefing.play', lambda n: progress(n, 1) and has(n, '播放') and briefing_no_red_tts_error(n))
+        first = self.tap('briefing.rate', lambda n: has(n, '语速 1.25x') and briefing_no_red_tts_error(n))
         body = one(first, 'briefing.body').text
+        if has(first, 'briefing.queue.1'):
+            self.tap('briefing.queue.1', lambda n: progress(n, 2) and one(n, 'briefing.body').text != body)
+            self.tap('briefing.queue.0', lambda n: progress(n, 1) and one(n, 'briefing.body').text == body)
         self.tap('briefing.next', lambda n: progress(n, 2) and one(n, 'briefing.body').text != body)
         self.tap('briefing.previous', lambda n: progress(n, 1) and one(n, 'briefing.body').text == body)
-        self.tap('briefing.play', lambda n: has(n, '暂停'))
+        self.tap('briefing.play', lambda n: (has(n, 'briefing.silent') if silent else has(n, '暂停')) and
+                 briefing_no_red_tts_error(n))
         self.tap('briefing.back', lambda n: has(n, 'briefing.open') and not has(n, 'briefing.body'))
 
     def tc06(self):

@@ -230,6 +230,30 @@ private fun AppearanceModePicker(selected: HappyClawAppearanceMode, select: (Hap
     }
 }
 
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun CockpitHandednessPicker(selected: CockpitHandedness, select: (CockpitHandedness) -> Unit) {
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Text(stringResource(R.string.car_handedness_label), style = MaterialTheme.typography.labelLarge)
+        SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth()) {
+            CockpitHandedness.entries.forEachIndexed { index, mode ->
+                val textRes = when (mode) {
+                    CockpitHandedness.DriverLeft -> R.string.car_handedness_driver_left
+                    CockpitHandedness.PassengerRight -> R.string.car_handedness_passenger_right
+                }
+                SegmentedButton(
+                    selected = selected == mode,
+                    modifier = Modifier.testTag("appearance.handedness.${mode.name}"),
+                    onClick = { select(mode) },
+                    shape = SegmentedButtonDefaults.itemShape(index, CockpitHandedness.entries.size),
+                ) {
+                    Text(stringResource(textRes), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
+            }
+        }
+    }
+}
+
 @Composable
 private fun AppearanceControls(preferences: AppearancePreferences, update: (AppearancePreferences) -> Unit) {
     val p = preferences
@@ -237,6 +261,7 @@ private fun AppearanceControls(preferences: AppearancePreferences, update: (Appe
     AppearanceModePicker(p.appearanceMode) { update(p.copy(appearanceMode = it)) }
     if (LocalCarMode.current) {
         SettingSwitch(stringResource(R.string.car_auto_night), p.carAutoNight, Modifier.testTag("appearance.autoNight")) { update(p.copy(carAutoNight = it)) }
+        CockpitHandednessPicker(p.cockpitHandedness) { update(p.copy(cockpitHandedness = it)) }
     }
     SettingSwitch(stringResource(R.string.separate_themes), p.separateLightDarkThemes) { enabled ->
         update(p.copy(

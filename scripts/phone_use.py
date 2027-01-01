@@ -103,7 +103,8 @@ def selection_confirmed(result, device):
     fields = ('device', 'deviceId', 'device_id')
     flags = ('ok', 'success', 'selected')
     metadata = ('name', 'deviceName', 'device_name', 'model', 'platform', 'os',
-                'osVersion', 'os_version', 'version', 'serial', 'udid', 'brand', 'manufacturer')
+                'osVersion', 'os_version', 'version', 'serial', 'udid', 'brand', 'manufacturer',
+                'delivery', 'operationId', 'trace')
     if not isinstance(status, dict) or status.keys() - set(fields + flags + metadata):
         return False
     if any(status[k] is not True for k in flags if k in status):
@@ -138,8 +139,9 @@ def selection_confirmed(result, device):
         return False
     target = re.escape(device)
     meta = r'(?:[^()\n（），,\s][^()\n（）]*[,，] *)?'
+    suffix = r'(?:[,，]\s*之后[^()\n（）]*)?[。.]?'
     return bool(re.fullmatch(
-        rf'已切换到 *(?:{target}|[^()\n（），,\s][^()\n（），,]*(?:\({meta}{target}\)|（{meta}{target}）))',
+        rf'(?:已切换到|已经在控制) *(?:{target}|[^()\n（），,\s][^()\n（），,]*(?:\({meta}{target}\)|（{meta}{target}）)){suffix}',
         text,
     ))
 
