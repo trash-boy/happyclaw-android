@@ -180,7 +180,12 @@ internal fun MainShell(model: AppViewModel, state: AppState, appearance: Appeara
                         },
                         platformDetail = { route ->
                             if (carMode && route == BRIEFING_ROUTE) {
-                                CarBriefingScreen(model.platforms, state.identity) { nav.popBackStack() }
+                                CarBriefingScreen(
+                                    store = model.platforms,
+                                    identity = state.identity,
+                                    serverOrigin = if (state.isDemo) "demo" else state.serverURL,
+                                    accountId = state.currentUser?.id.orEmpty(),
+                                ) { nav.popBackStack() }
                             } else if (route == PlatformDestination.credentials.name) VaultScreen(model, state.identity) { nav.popBackStack() }
                             else PlatformPage(PlatformDestination.entries.firstOrNull { it.name == route }, route == "inbox", state, model.platforms, { nav.popBackStack() }) { ws, sid ->
                                 model.selectSession(ws, sid)

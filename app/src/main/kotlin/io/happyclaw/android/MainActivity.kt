@@ -55,6 +55,7 @@ class AppViewModel(private val store: AppStore) : ViewModel() {
     val workflows = store.workflows
     val state = store.state
     val appearance = store.appearance
+    internal val cloudSpeech = store.cloudSpeech
     fun signIn(server: String, username: String, password: String) { store.signIn(server, username, password) }
     fun verify(code: String) { store.submitTwoFactor(code) }
     fun cancelTwoFactor() = store.cancelTwoFactor()
@@ -158,6 +159,7 @@ class MainActivity : ComponentActivity() {
                 CompositionLocalProvider(
                     LocalCarAudio provides audio,
                     LocalWindowPolicy provides policy,
+                    LocalCloudSpeech provides model.cloudSpeech,
                     LocalChatAppearance provides appearance,
                     LocalVisualTime provides visualTime,
                     LocalSystemReduceMotion provides reduceMotion,

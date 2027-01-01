@@ -164,6 +164,28 @@ class AppStore(
         return result
     }
 
+    internal val cloudSpeech: CloudSentenceSynthesizer = object : CloudSentenceSynthesizer {
+        override fun isAvailable(): Boolean {
+            val current = state.value
+            return current.connection == ConnectionState.connected &&
+                !current.isDemo &&
+                current.currentUser?.id?.isNotBlank() == true &&
+                service != null &&
+                ServerCapability.audioSpeech !in current.workflow.unsupported
+        }
+
+        override fun markUnsupported() {
+            mutableState.update { current ->
+                current.copy(workflow = current.workflow.copy(unsupported = current.workflow.unsupported + ServerCapability.audioSpeech))
+            }
+        }
+
+        override suspend fun synthesize(sentence: String): ByteArray {
+            val scopeKey = state.value.data.selectedWorkspaceJid?.takeIf { it.isNotBlank() } ?: "_global_"
+            return synthesizeSpeech(scopeKey, sentence, voice = "alloy", cloudSpeechEnabled = true)
+        }
+    }
+
     private fun retire(): AppService? {
         if (service != null || state.value.isDemo) {
             cleanDictationCache()

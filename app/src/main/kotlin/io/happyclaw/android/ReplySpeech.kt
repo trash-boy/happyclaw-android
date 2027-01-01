@@ -9,13 +9,16 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.lifecycle.DefaultLifecycleObserver
 import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import io.happyclaw.design.LocalCarMode
 import io.happyclaw.kit.rethrowIfCancellation
+import java.util.Locale
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 
 internal interface ReplySpeechEngine {
     val maxLength: Int
+    val silentWhenUnavailable: Boolean get() = false
     suspend fun awaitReady(): Boolean
     fun setRate(rate: Float): Boolean = rate == 1f
     suspend fun speak(text: String): Boolean
@@ -23,11 +26,35 @@ internal interface ReplySpeechEngine {
     fun shutdown()
 }
 
-internal class AndroidReplySpeechEngine(context: Context, volume: Float? = null) : ReplySpeechEngine {
+internal class AndroidReplySpeechEngine(
+    context: Context,
+    volume: Float? = null,
+    private val requireChinese: Boolean = false,
+) : ReplySpeechEngine {
     private val params = volume?.let { android.os.Bundle().apply { putFloat(TextToSpeech.Engine.KEY_PARAM_VOLUME, it) } }
     private val ready = CompletableDeferred<Boolean>()
-    private val tts = TextToSpeech(context) { ready.complete(it == TextToSpeech.SUCCESS) }
+    private lateinit var tts: TextToSpeech
     private var sequence = 0L
+
+    init {
+        tts = TextToSpeech(context) { status ->
+            if (status != TextToSpeech.SUCCESS) {
+                ready.complete(false)
+            } else if (!requireChinese) {
+                ready.complete(true)
+            } else {
+                val chineseReady = runCatching {
+                    val simplified = tts.isLanguageAvailable(Locale.SIMPLIFIED_CHINESE)
+                    val chinese = tts.isLanguageAvailable(Locale.CHINESE)
+                    val supported = simplified >= TextToSpeech.LANG_AVAILABLE || chinese >= TextToSpeech.LANG_AVAILABLE
+                    if (supported) tts.language = Locale.SIMPLIFIED_CHINESE
+                    supported
+                }.getOrDefault(false)
+                ready.complete(chineseReady)
+            }
+        }
+    }
+
     override val maxLength get() = TextToSpeech.getMaxSpeechInputLength()
     override suspend fun awaitReady() = ready.await()
     override fun setRate(rate: Float) = tts.setSpeechRate(rate) == TextToSpeech.SUCCESS
@@ -68,6 +95,7 @@ internal class ReplySpeechController(
     private val focus: BriefingAudioFocus? = null,
     private val beforeSpeak: suspend () -> Unit = { focus?.awaitSilence() },
     private val onCancelled: () -> Unit = {},
+    private val onSilentFallback: (() -> Unit)? = null,
     private val unavailable: () -> Unit,
 ) : DefaultLifecycleObserver {
     // Only the UI collection participates in Compose snapshots, never the playback jobs.
@@ -91,11 +119,19 @@ internal class ReplySpeechController(
         if (focus?.request { stop() } == false) return unavailable()
         mutableActiveId.value = id
         val job = scope.launch(start = CoroutineStart.LAZY) {
+            var activeVoice: ReplySpeechEngine? = null
             try {
                 beforeSpeak()
                 ensureActive()
                 val voice = engine ?: createEngine().also { engine = it }
-                check(withTimeoutOrNull(10_000) { voice.awaitReady() } == true)
+                activeVoice = voice
+                val isReady = withTimeoutOrNull(10_000) { voice.awaitReady() } == true
+                if (!isReady) {
+                    if (voice.silentWhenUnavailable && onSilentFallback != null) {
+                        throw NoSpeechEngineException()
+                    }
+                    error("Speech engine not ready")
+                }
                 ensureActive()
                 if (rate != null) check(voice.setRate(rate))
                 val limit = voice.maxLength
@@ -119,6 +155,13 @@ internal class ReplySpeechController(
                     onCancelled()
                 }
                 throw cancelled
+            } catch (missing: NoSpeechEngineException) {
+                ensureActive()
+                stopEngine(release = true)
+                val silentHandler = onSilentFallback
+                if (activeVoice?.silentWhenUnavailable == true && silentHandler != null) silentHandler()
+                else unavailable()
+                return@launch
             } catch (_: Exception) {
                 ensureActive()
                 stopEngine(release = true)
@@ -192,9 +235,24 @@ internal fun rememberReplySpeech(store: WorkflowStore, target: String?): ReplySp
     val scope = rememberCoroutineScope()
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     val audio = LocalCarAudio.current
-    val controller = remember(context, lifecycle, store, store.generation, target, audio) {
-        ReplySpeechController(scope, { AndroidReplySpeechEngine(context.applicationContext) },
-            focus = audio?.channel(CarAudioCoordinator.Session.ReplyReading)) {
+    val cloud = LocalCloudSpeech.current
+    val carMode = LocalCarMode.current
+    val controller = remember(context, lifecycle, store, store.generation, target, audio, cloud, carMode) {
+        ReplySpeechController(
+            scope = scope,
+            createEngine = {
+                if (cloud != null || carMode) {
+                    DualTrackSpeechEngine(
+                        cloud = cloud,
+                        createClipPlayer = { AndroidMediaClipPlayer(context.applicationContext.cacheDir) },
+                        createLocalEngine = { AndroidReplySpeechEngine(context.applicationContext, requireChinese = carMode) },
+                    )
+                } else {
+                    AndroidReplySpeechEngine(context.applicationContext)
+                }
+            },
+            focus = audio?.channel(CarAudioCoordinator.Session.ReplyReading),
+        ) {
             Toast.makeText(context, R.string.reply_speech_unavailable, Toast.LENGTH_LONG).show()
         }
     }

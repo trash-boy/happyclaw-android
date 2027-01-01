@@ -162,4 +162,27 @@ class CarCommuteBriefingBuilderTest {
             listOf(result("x", "```code```")), listOf(BriefingInboxItem(Kind.Question, null, "  ")),
             listOf("ended", "completed", "cancelled", "unknown").map { WorkItem(it, "任务", it) }).isEmpty())
     }
+
+    @Test fun stableIdsSurviveSharedPrefixesAnd24HourWindowFiltersStaleReportsOnly() {
+        val now = java.time.Instant.parse("2026-01-02T12:00:00Z")
+        val freshTime = "2026-01-02T06:00:00Z"
+        val staleTime = "2025-12-30T06:00:00Z"
+        val sharedPrefix = "长标题前缀".repeat(10)
+        val queue = builder.build(
+            automations = listOf(morning, checkIn),
+            runs = mapOf(
+                morning.id to listOf(AutomationRunRecord("run-fresh", "completed", finishedAt = freshTime, summary = "第一要点。第二要点。第三要点。第四要点。")),
+                checkIn.id to listOf(AutomationRunRecord("run-stale", "completed", finishedAt = staleTime, summary = "两天前的签到")),
+            ),
+            workItems = listOf(
+                WorkItem("w-1", "$sharedPrefix-甲", "working", summary = "${"摘要".repeat(80)}A", updatedAt = freshTime),
+                WorkItem("w-2", "$sharedPrefix-乙", "working", summary = "${"摘要".repeat(80)}B", updatedAt = freshTime),
+                WorkItem("w-stale-work", "旧进行中", "working", summary = "超时", updatedAt = staleTime),
+                WorkItem("w-stale-approval", "仍待批准", "waiting_human", summary = "必须保留", updatedAt = staleTime),
+            ),
+            now = now,
+        )
+        assertEquals(listOf("report:morning:run-fresh", "work:w-1", "work:w-2", "work:w-stale-approval"), queue.map { it.id })
+        assertEquals(listOf("第一要点", "第二要点", "第三要点"), queue.first().bullets)
+    }
 }

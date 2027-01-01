@@ -388,6 +388,16 @@
     <string name="briefing_replay">重播</string>
     <string name="briefing_rate">语速 %1$sx</string>
     <string name="briefing_focus_unavailable">音频正在使用中，请稍后再试。</string>
+    <string name="briefing_silent_mode">静音要点阅读模式（未检测到语音引擎）</string>
+    <string name="briefing_cloud_mode">云端语音播报</string>
+    <string name="briefing_summary_header">本条精炼要点</string>
+    <string name="briefing_silent_summary_header">静音要点阅读（支持点击右侧队列快速翻阅）</string>
+    <string name="briefing_queue_header">待播队列</string>
+    <string name="briefing_queue_count">共 %1$d 条</string>
+    <string name="briefing_item_playing">播报中</string>
+    <string name="briefing_item_current">当前</string>
+    <string name="briefing_item_played">已读</string>
+    <string name="briefing_item_pending">待播</string>
     <string name="platform_work_detail">工作项详情</string>
     <string name="platform_work_approve">批准</string>
     <string name="platform_work_stop">停止工作项</string>
