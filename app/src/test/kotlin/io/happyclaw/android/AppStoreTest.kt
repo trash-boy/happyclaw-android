@@ -927,6 +927,167 @@ class AppStoreTest {
         assertEquals(0, creates)
     }
 
+    @Test fun firstFrameUsesBuildDefaultThenRespectsSavedLightAndSystem() = runTest {
+        for (mode in listOf(HappyClawAppearanceMode.light, HappyClawAppearanceMode.system)) {
+            appearance.preferences.value = AppearancePreferences(appearanceMode = mode)
+            val app = store()
+            assertEquals(if (BuildConfig.JITUO) HappyClawAppearanceMode.dark else HappyClawAppearanceMode.system,
+                app.appearance.value.appearanceMode)
+            runCurrent()
+            assertEquals(mode, app.appearance.value.appearanceMode)
+        }
+    }
+
+    @Test fun deckWaitsForBootstrapAndSharesUnselectedSessionReportAndTraceWithRadio() = runTest {
+        val workspaceGate = CompletableDeferred<Unit>()
+        val traceGate = CompletableDeferred<Unit>()
+        val api = PlatformStoreTest.Fake().apply {
+            workList = emptyList()
+            messageLists = mapOf("other" to listOf(ChatMessage("report", "other#agent:s", "bot", "Bot",
+                "未打开会话的晨报", java.time.Instant.now().toString(), true, sourceKind = "scheduled_task_result",
+                turnId = "t", hasTrace = true)))
+            gate = { key ->
+                if (key == "workspaces") workspaceGate.await()
+                if (key == "trace") traceGate.await()
+            }
+        }
+        val service = object : AppService by api {
+            override suspend fun workspaces(): HappyClawApiClient.WorkspacesWithSessions {
+                api.hit("workspaces")
+                val ids = listOf("ws", "other")
+                return HappyClawApiClient.WorkspacesWithSessions(ids.map { WorkspaceGroup(it, it, "folder") },
+                    ids.associateWith { listOf(SessionInfo("s", it)) })
+            }
+        }
+        val app = store(factory = { _, _ -> service })
+        app.signIn(saved.serverURL, "alice", "pw"); runCurrent()
+        val identity = app.state.value.identity
+        app.platforms.loadCockpitDeck(identity, false); runCurrent()
+        assertFalse(app.state.value.briefingSourcesReady)
+        workspaceGate.complete(Unit); runCurrent()
+        assertEquals("ws#agent:s", app.state.value.activeKey())
+        assertEquals(1, api.calls["trace"])
+        assertFalse(app.state.value.briefingSourcesReady)
+        val radio = async { app.platforms.commuteBriefing() }
+        runCurrent(); assertFalse(radio.isCompleted)
+        traceGate.complete(Unit); advanceUntilIdle()
+        val state = app.state.value
+        assertTrue(state.briefingSourcesReady)
+        assertEquals(2, state.briefingItems().size)
+        assertTrue("未打开会话的晨报" in state.briefingItems().first().speech)
+        assertEquals("Choose?", state.inboxItems().single().title)
+        assertEquals(state.briefingItems(), radio.await())
+        app.platforms.loadCockpitDeck(identity, false)
+        app.platforms.inbox()?.join()
+        for (key in listOf("workspaces", "messages:ws", "messages:other", "trace", "workItems", "automations")) {
+            assertEquals(key, 1, api.calls[key])
+        }
+        assertTrue(app.state.value.platform.busy.isEmpty() && app.state.value.platform.errors.isEmpty())
+    }
+
+    @Test fun deckRejectsPartialWorkspaceListAndRadioImmediatelyRetriesMissingSessions() = runTest {
+        val release = CompletableDeferred<Unit>()
+        val api = PlatformStoreTest.Fake().apply {
+            workList = emptyList()
+            gate = { if (it == "sessions:other") release.await() }
+            failures["sessions:other"] = IOException("temporary")
+            messageLists = mapOf("other" to listOf(ChatMessage("report", "other#agent:s", "bot", "Bot",
+                "恢复的简报", java.time.Instant.now().toString(), true, sourceKind = "scheduled_task_result",
+                turnId = "t", hasTrace = true)))
+        }
+        val service = object : AppService by api {
+            override suspend fun workspaces(): HappyClawApiClient.WorkspacesWithSessions {
+                api.hit("workspaces")
+                return HappyClawApiClient.WorkspacesWithSessions(
+                    listOf("ws", "other").map { WorkspaceGroup(it, it, "folder") }, null)
+            }
+            override suspend fun sessions(ws: String): List<SessionInfo> {
+                api.hit("sessions:$ws")
+                return listOf(SessionInfo("s", ws))
+            }
+        }
+        val app = store(factory = { _, _ -> service })
+        app.signIn(saved.serverURL, "alice", "pw"); runCurrent()
+        app.platforms.loadCockpitDeck(app.state.value.identity, false); runCurrent()
+        assertEquals(WorkspaceSync.pending, app.state.value.workspaceSync)
+        assertFalse(app.state.value.briefingSourcesReady)
+        release.complete(Unit); advanceUntilIdle()
+        assertEquals(1, api.calls["workspaces"])
+        assertTrue(app.state.value.refreshFailed)
+        app.refresh(AppTab.agents)?.join()
+        assertFalse(app.state.value.refreshFailed)
+        assertEquals(WorkspaceSync.failed, app.state.value.workspaceSync)
+        assertFalse(app.state.value.briefingSourcesReady)
+        assertTrue(app.state.value.platform.busy.isEmpty())
+        api.failures.clear()
+        val queue = app.platforms.commuteBriefing()
+        assertEquals(2, api.calls["workspaces"])
+        assertEquals(2, api.calls["sessions:other"])
+        assertEquals(1, api.calls["messages:other"])
+        assertTrue(app.state.value.briefingSourcesReady)
+        assertEquals("Choose?", app.state.value.inboxItems().single().title)
+        assertTrue(queue.any { "恢复的简报" in it.speech })
+    }
+
+    @Test fun emptyWorkspaceSuccessIsReusableButFailureOrCancellationInvalidatesRecentDeck() = runTest {
+        for (cancel in listOf(false, true)) {
+            val api = PlatformStoreTest.Fake().apply { workList = emptyList() }
+            val service = object : AppService by api {
+                override suspend fun workspaces(): HappyClawApiClient.WorkspacesWithSessions {
+                    api.hit("workspaces")
+                    return HappyClawApiClient.WorkspacesWithSessions(emptyList(), emptyMap())
+                }
+            }
+            val app = store(factory = { _, _ -> service })
+            app.signIn(saved.serverURL, "alice", "pw"); advanceUntilIdle()
+            app.platforms.loadCockpitDeck(app.state.value.identity, false); advanceUntilIdle()
+            assertTrue(app.state.value.briefingSourcesReady)
+            assertTrue(app.platforms.commuteBriefing().isEmpty())
+            assertEquals(1, api.calls["workspaces"])
+            if (cancel) api.gate = { if (it == "workspaces") awaitCancellation() }
+            else api.failures["workspaces"] = IOException()
+            val refresh = checkNotNull(app.refresh(AppTab.workspaces))
+            runCurrent()
+            if (cancel) refresh.cancel()
+            refresh.join()
+            assertTrue(app.state.value.loadingTabs.isEmpty())
+            assertEquals(WorkspaceSync.failed, app.state.value.workspaceSync)
+            assertFalse(app.state.value.briefingSourcesReady)
+            api.gate = {}; api.failures.clear()
+            if (cancel) app.platforms.inbox()?.join() else assertTrue(app.platforms.commuteBriefing().isEmpty())
+            assertEquals(3, api.calls["workspaces"])
+            assertTrue(app.state.value.briefingSourcesReady)
+            assertTrue(app.state.value.platform.busy.isEmpty())
+        }
+    }
+
+    @Test fun deckReadsCancelOnLogoutAndLateResultsCannotCrossIntoDemo() = runTest {
+        val release = CompletableDeferred<Unit>()
+        val api = PlatformStoreTest.Fake().apply {
+            automationList = listOf(AutomationItem("private", "旧账号"))
+            gate = { if (it == "runs" || it == "workItems") withContext(NonCancellable) { release.await() } }
+        }
+        val app = store(factory = { _, _ -> api })
+        app.signIn(saved.serverURL, "alice", "pw"); advanceUntilIdle()
+        val old = app.state.value.identity
+        app.platforms.loadCockpitDeck(old, false); runCurrent()
+        assertTrue(app.state.value.platform.busy.containsAll(listOf(DECK_SOURCES, "runs:private", "workItems")))
+        app.signOut(); runCurrent()
+        assertEquals(ConnectionState.signedOut, app.state.value.connection)
+        assertTrue(app.state.value.platform.busy.isEmpty())
+        app.enterDemoMode(); runCurrent()
+        val calls = api.calls.toMap()
+        app.platforms.loadCockpitDeck(old, false)
+        app.platforms.loadCockpitDeck(app.state.value.identity, true)
+        release.complete(Unit); advanceUntilIdle()
+        val demo = app.state.value
+        assertEquals(calls, api.calls)
+        assertTrue(demo.briefingSourcesReady && demo.briefingItems().isNotEmpty())
+        assertEquals(HappyClawFixtures.workItems, demo.workflow.workItems)
+        assertFalse("private" in demo.platform.runs)
+        assertTrue(demo.platform.busy.isEmpty() && demo.platform.errors.isEmpty())
+    }
+
     @Test fun settingsApplyImmediatelyPersistAndSurviveLogout() = runTest {
         val store = store(); runCurrent()
         val next = AppearancePreferences(colorScheme = HappyClawColorScheme.iris, appearanceMode = HappyClawAppearanceMode.dark,

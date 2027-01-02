@@ -73,9 +73,39 @@ class PersistenceTest {
         } finally { directory.deleteRecursively() }
     }
 
+    @Test fun buildDefaultAppliesOnlyToMissingOrInvalidModesAndPreservesOtherPreferences() {
+        for (car in listOf(false, true)) {
+            val expected = if (car) HappyClawAppearanceMode.dark else HappyClawAppearanceMode.system
+            for (raw in listOf(null, "{broken", "{}", "null", """{"appearanceMode":null}""", """{"appearanceMode":"old"}""")) {
+                assertEquals(AppearancePreferences(appearanceMode = expected), decodeAppearance(raw, car))
+            }
+            val legacy = decodeAppearance("""{"carAutoNight":true,"useAnthropicSerif":true}""", car)
+            assertEquals(expected, legacy.appearanceMode)
+            assertTrue(legacy.carAutoNight)
+            assertEquals(HCFontFamily.serif, legacy.fontFamily)
+        }
+        assertEquals(defaultAppearance(BuildConfig.JITUO), decodeAppearance(null))
+    }
+
+    @Test fun savedModesIncludingSystemSurviveCarAndStandardRestartsWithAutoNight() {
+        val noon = java.time.Clock.fixed(java.time.Instant.parse("2026-12-01T12:00:00Z"), java.time.ZoneOffset.UTC)
+        val night = java.time.Clock.offset(noon, java.time.Duration.ofHours(8))
+        for (mode in HappyClawAppearanceMode.entries) {
+            val saved = AppearancePreferences(appearanceMode = mode, carAutoNight = true, textSize = HCTextSizeScale.large)
+            val raw = HappyClawJson.encodeToString(saved)
+            assertEquals(saved, decodeAppearance(raw, jituo = false))
+            val car = decodeAppearance(raw, jituo = true)
+            assertEquals(saved, car)
+            assertEquals(mode == HappyClawAppearanceMode.dark, car.resolveDark(false, true, noon))
+            assertEquals(mode != HappyClawAppearanceMode.light, car.resolveDark(true, true, noon))
+            assertTrue(car.resolveDark(false, true, night))
+            assertEquals(mode == HappyClawAppearanceMode.dark, car.resolveDark(false, false, night))
+        }
+    }
+
     @Test fun appearanceDecodingUsesDefaultsForCorruptionAndLegacySerif() {
-        assertEquals(AppearancePreferences(), decodeAppearance("{broken"))
-        assertEquals(AppearancePreferences(), decodeAppearance(null))
+        assertEquals(AppearancePreferences(), decodeAppearance("{broken", jituo = false))
+        assertEquals(AppearancePreferences(), decodeAppearance(null, jituo = false))
         assertEquals(HCFontFamily.serif, decodeAppearance("""{"useAnthropicSerif":true}""").fontFamily)
         assertEquals(24.0, decodeAppearance("""{"codeFontSize":100}""").codeFontSize, 0.0)
     }

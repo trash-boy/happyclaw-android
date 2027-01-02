@@ -62,10 +62,22 @@ internal fun CockpitContextDeck(
     val serverOrigin = if (state.isDemo) "demo" else state.serverURL
     val accountId = state.currentUser?.id.orEmpty()
 
-    LaunchedEffect(state.identity, state.isDemo) {
-        if (ServerCapability.cockpitSnapshot !in state.workflow.unsupported) {
-            actions?.loadCockpitSnapshot?.invoke()
+    // A restored shell may be composed before /me verifies the cached account.
+    if (state.canLoadDeck && actions != null) {
+        // Membership changes need a page read. Renames, reordering and read failures do not.
+        val sessionKeys = remember(state.data.sessionsByWorkspace, state.workspaceSync) {
+            if (state.workspaceSync == WorkspaceSync.ready) state.data.sessionsByWorkspace.sessionKeys() else emptySet()
         }
+        LaunchedEffect(state.identity, state.isDemo, sessionKeys) { actions.loadDeck(state.identity, state.isDemo) }
+    }
+    val workspaceFailed = !state.isDemo && state.workspaceSync == WorkspaceSync.failed
+    val pendingSummary = when {
+        state.offline -> R.string.offline_retry
+        workspaceFailed -> R.string.request_failed
+        state.briefingSourcesReady -> null
+        state.platform.errors.keys.any { it == DECK_SOURCES || it == "inbox" ||
+            it == ServerCapability.workItems.name || it.startsWith("runs:") } -> R.string.request_failed
+        else -> R.string.loading_state
     }
 
     var savedRate by remember(serverOrigin, accountId) { mutableFloatStateOf(1f) }
@@ -75,21 +87,23 @@ internal fun CockpitContextDeck(
         }
     }
 
-    val briefingItems = remember(
+    val briefingItems = if (workspaceFailed) emptyList() else remember(
         state.data.automations,
         state.platform.runs,
         state.workflow.workItems,
         state.workflow.chats,
+        state.workflow.traces,
         state.data.sessionsByWorkspace,
         state.isDemo,
     ) {
-        state.briefingItems()
+        state.briefingItems(now = Instant.now())
     }
-    val inboxList = remember(
+    val inboxList = if (workspaceFailed) emptyList() else remember(
         state.data.automations,
         state.platform.runs,
         state.workflow.workItems,
         state.workflow.chats,
+        state.workflow.traces,
         state.data.sessionsByWorkspace,
     ) {
         state.inboxItems().filter { it.kind != InboxKind.running }
@@ -118,20 +132,23 @@ internal fun CockpitContextDeck(
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Row(
+                    Modifier.weight(1f, fill = false),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     Icon(Icons.Rounded.Radio, contentDescription = null, tint = colors.accent)
                     Text(stringResource(R.string.briefing_title), style = cockpitType.cardTitle)
                 }
-                Text(
-                    stringResource(R.string.car_deck_briefing_meta, briefingItems.size, savedRate.toString()),
-                    style = MaterialTheme.typography.labelLarge.copy(fontFeatureSettings = "tnum"),
-                    color = colors.accent,
-                )
+                if (briefingItems.isNotEmpty() || pendingSummary == null) {
+                    Text(
+                        stringResource(R.string.car_deck_briefing_meta, briefingItems.size, savedRate.toString()),
+                        style = MaterialTheme.typography.labelLarge.copy(fontFeatureSettings = "tnum"),
+                        color = colors.accent,
+                    )
+                }
             }
             Text(
-                briefingItems.firstOrNull()?.title ?: stringResource(R.string.car_deck_briefing_empty),
+                briefingItems.firstOrNull()?.title ?: stringResource(pendingSummary ?: R.string.car_deck_briefing_empty),
                 style = MaterialTheme.typography.bodyMedium,
                 color = colors.textSecondary,
                 maxLines = 2,
@@ -287,20 +304,23 @@ internal fun CockpitContextDeck(
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Row(
+                    Modifier.weight(1f, fill = false),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     Icon(Icons.Rounded.Inbox, contentDescription = null, tint = if (inboxList.isNotEmpty()) colors.warning else colors.textSecondary)
                     Text(stringResource(R.string.platform_inbox), style = cockpitType.cardTitle)
                 }
-                Text(
-                    stringResource(R.string.platform_count, inboxList.size),
-                    style = MaterialTheme.typography.labelLarge.copy(fontFeatureSettings = "tnum"),
-                    color = if (inboxList.isNotEmpty()) colors.warning else colors.textMuted,
-                )
+                if (inboxList.isNotEmpty() || pendingSummary == null) {
+                    Text(
+                        stringResource(R.string.platform_count, inboxList.size),
+                        style = MaterialTheme.typography.labelLarge.copy(fontFeatureSettings = "tnum"),
+                        color = if (inboxList.isNotEmpty()) colors.warning else colors.textMuted,
+                    )
+                }
             }
             Text(
-                if (inboxList.isEmpty()) stringResource(R.string.car_deck_inbox_empty)
+                if (inboxList.isEmpty()) stringResource(pendingSummary ?: R.string.car_deck_inbox_empty)
                 else inboxList.first().title ?: inboxList.first().subtitle,
                 style = MaterialTheme.typography.bodyMedium,
                 color = colors.textSecondary,
