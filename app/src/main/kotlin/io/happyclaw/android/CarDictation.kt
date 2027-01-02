@@ -81,6 +81,14 @@ internal fun resolveCarDictationEngine(
 internal object CarDictationPreferences {
     private const val PREFS_NAME = "happyclaw_car_dictation"
     private const val KEY_PREFER_BUILTIN = "prefer_builtin_recording"
+    private const val KEY_INTERCOM = "auto_send_and_speak_voice"
+
+    fun autoSendAndSpeakVoice(context: Context): Boolean = BuildConfig.JITUO &&
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).getBoolean(KEY_INTERCOM, false)
+
+    fun setAutoSendAndSpeakVoice(context: Context, enabled: Boolean) {
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit().putBoolean(KEY_INTERCOM, enabled).apply()
+    }
 
     fun preferBuiltInRecording(context: Context): Boolean =
         context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -111,6 +119,7 @@ internal data class CarDictationUiState(
     val maxSeconds: Int = CAR_DICTATION_MAX_SECONDS,
     val server: String = "",
     val saveLocally: Boolean = false,
+    val intercom: Boolean = false,
 )
 
 internal fun formatDictationDuration(elapsedSeconds: Int, maxSeconds: Int): String {
@@ -139,7 +148,9 @@ internal class CarDictationSessionController(
     private val ioDispatcher: CoroutineDispatcher = dictationAudioDispatcher,
     private val audioDispatcher: CoroutineDispatcher = ioDispatcher,
     private val audio: CarAudioCoordinator? = null,
+    private val intercom: CarIntercom? = null,
 ) {
+    private var linkedInput: ((String) -> Boolean)? = null
     private val systemFocus = audio?.channel(CarAudioCoordinator.Session.VoiceDictation)
     private var systemLaunch: Job? = null
     private val _uiState = MutableStateFlow(CarDictationUiState(maxSeconds = maxDurationSeconds))
@@ -166,9 +177,13 @@ internal class CarDictationSessionController(
         preferBuiltInRecording: Boolean,
         launchSystemSpeech: (target: String, generation: Long) -> Unit,
         requestBuiltInRecording: (target: String, generation: Long) -> Unit,
+        autoSendAndSpeakVoice: Boolean = false,
     ) {
         val activeTarget = currentTarget() ?: return
-        if (_uiState.value.phase != CarDictationPhase.Idle) return
+        if (_uiState.value.phase != CarDictationPhase.Idle || systemLaunch?.isActive == true) return
+        // Silence playback on touch, before capability checks, disclosure or permission UI.
+        intercom?.interrupt()
+        linkedInput = if (autoSendAndSpeakVoice && !store.isDemo) intercom?.input(activeTarget) else null
         val generation = store.generation
         when (resolveCarDictationEngine(hasSystemSpeechRecognizer, preferBuiltInRecording, isDemo = store.isDemo)) {
             CarDictationEngine.DemoFallback -> {
@@ -219,8 +234,13 @@ internal class CarDictationSessionController(
             code == Activity.RESULT_CANCELED -> offerBuiltIn(R.string.car_voice_system_cancelled)
             code != Activity.RESULT_OK -> offerBuiltIn(R.string.car_voice_system_failed)
             words.isNullOrBlank() -> offerBuiltIn(R.string.car_voice_system_empty)
-            !store.appendDictation(target, generation, words, currentTarget()) -> onNotifyMessage(R.string.car_voice_changed)
+            !deliver(target, generation, words) -> onNotifyMessage(R.string.car_voice_changed)
         }
+    }
+
+    private fun deliver(target: String, generation: Long, words: String): Boolean {
+        if (store.dictationTarget(target, generation, currentTarget()) == null) return false
+        return linkedInput?.invoke(words) ?: store.appendDictation(target, generation, words, currentTarget())
     }
 
     fun preflightBuiltInRecording(): Boolean =
@@ -275,7 +295,7 @@ internal class CarDictationSessionController(
         capture.audioRevision = audio?.revision
         current = capture
         if (!valid(capture)) return
-        _uiState.value = CarDictationUiState(CarDictationPhase.Checking, 0, maxDurationSeconds)
+        _uiState.value = CarDictationUiState(CarDictationPhase.Checking, 0, maxDurationSeconds, intercom = linkedInput != null)
         capture.preparation = scope.launch {
             try {
                 // A permission round-trip must not turn a disclosed local save into an upload.
@@ -476,7 +496,7 @@ internal class CarDictationSessionController(
                 val transcript = response.text.trim()
                 when {
                     transcript.isEmpty() -> onNotifyMessage(R.string.car_voice_empty)
-                    !store.appendDictation(originalTarget, generation, transcript, currentTarget()) ->
+                    !deliver(originalTarget, generation, transcript) ->
                         onNotifyMessage(R.string.car_voice_changed)
                 }
             } catch (e: CancellationException) {
@@ -524,7 +544,8 @@ internal class CarDictationSessionController(
     fun onHostLifecycleEvent(event: Lifecycle.Event) {
         if (event == Lifecycle.Event.ON_PAUSE || event == Lifecycle.Event.ON_STOP) {
             finishSystemSpeech()
-            interruptRecording()
+            if (intercom?.state?.value != IntercomState.Idle) intercom?.cancel()
+            if (linkedInput != null && current?.uploading == true) cancel() else interruptRecording()
         }
     }
 
@@ -572,11 +593,15 @@ internal class CarDictationSessionController(
  * or when the user prefers built-in recording in car mode.
  */
 @Composable
-internal fun rememberCarDictation(store: WorkflowStore, target: String?, keyboard: () -> Unit): () -> Unit {
+internal fun rememberCarDictation(
+    store: WorkflowStore, target: String?, intercom: CarIntercom, drivingPad: Boolean, keyboard: () -> Unit,
+): () -> Unit {
     if (LocalActivityResultRegistryOwner.current == null) return keyboard
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     var speechFailure by rememberSaveable { mutableStateOf<Int?>(null) }
+    // Never restore an auto-send authorization after activity recreation.
+    var linked by remember(intercom) { mutableStateOf(false) }
     // Save both generation and original composer key across low-memory activity recreation
     // so a session switch while the speech UI or permission prompt is open can never append into the new session.
     var pendingGeneration by rememberSaveable { mutableStateOf<Long?>(null) }
@@ -588,9 +613,9 @@ internal fun rememberCarDictation(store: WorkflowStore, target: String?, keyboar
     val currentKeyboard by rememberUpdatedState(keyboard)
 
     val audio = LocalCarAudio.current
-    val controller = remember(store, context, scope, audio) {
+    val controller = remember(store, context, scope, audio, intercom) {
         CarDictationSessionController(
-            audio = audio,
+            audio = audio, intercom = intercom,
             store = store,
             recorder = AndroidWavAudioRecorder(context.cacheDir),
             scope = scope,
@@ -668,7 +693,7 @@ internal fun rememberCarDictation(store: WorkflowStore, target: String?, keyboar
 
     speechFailure?.let { message ->
         DictationPrompt(
-            title = stringResource(message), detail = stringResource(R.string.car_voice_system_fallback),
+            title = stringResource(message), detail = stringResource(if (linked) R.string.car_intercom_hint else R.string.car_voice_system_fallback),
             action = R.string.car_voice_use_builtin, tag = "dictation.fallback", onDismiss = ::finishSpeech,
             onConfirm = {
                 val original = pendingTarget
@@ -686,15 +711,17 @@ internal fun rememberCarDictation(store: WorkflowStore, target: String?, keyboar
             pendingPermissionGeneration == null &&
             uiState.phase == CarDictationPhase.Idle
         ) {
+            linked = drivingPad || CarDictationPreferences.autoSendAndSpeakVoice(context)
             val localeTag = Locale.getDefault().toLanguageTag().takeIf { it.isNotBlank() && it != "und" } ?: "zh-CN"
             val request = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH)
                 .putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
                 .putExtra(RecognizerIntent.EXTRA_LANGUAGE, localeTag)
                 .putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
-                .putExtra(RecognizerIntent.EXTRA_PROMPT, context.getString(R.string.car_voice_prompt))
+                .putExtra(RecognizerIntent.EXTRA_PROMPT, context.getString(if (linked) R.string.car_intercom_hint else R.string.car_voice_prompt))
             val hasSystemSpeech = request.resolveActivity(context.packageManager) != null
             val preferBuiltIn = CarDictationPreferences.preferBuiltInRecording(context)
             controller.onVoiceInputTriggered(
+                autoSendAndSpeakVoice = linked,
                 hasSystemSpeechRecognizer = hasSystemSpeech,
                 preferBuiltInRecording = preferBuiltIn,
                 launchSystemSpeech = { activeTarget, generation ->
@@ -879,8 +906,11 @@ private fun CarDictationDialogContent(
                 CarDictationPhase.Disclosure -> {
                     Text(stringResource(R.string.car_voice_disclosure_title),
                         style = MaterialTheme.typography.titleLarge, color = tokens.textPrimary)
-                    Text(stringResource(if (state.saveLocally) R.string.car_voice_local_disclosure else R.string.car_voice_disclosure,
-                        state.maxSeconds, state.server, AUDIO_TRANSCRIBE_TIMEOUT_SECONDS),
+                    Text(stringResource(when {
+                        state.saveLocally -> R.string.car_voice_local_disclosure
+                        state.intercom -> R.string.car_intercom_disclosure
+                        else -> R.string.car_voice_disclosure
+                    }, state.maxSeconds, state.server, AUDIO_TRANSCRIBE_TIMEOUT_SECONDS),
                         style = MaterialTheme.typography.bodyLarge, color = tokens.textSecondary)
                     Button(onClick = onConfirmUpload,
                         modifier = Modifier.testTag("dictation.confirm").fillMaxWidth().heightIn(min = 56.dp)) {
@@ -912,7 +942,11 @@ private fun CarDictationDialogContent(
                         color = tokens.textPrimary,
                     )
                     Text(
-                        text = stringResource(if (state.saveLocally) R.string.car_voice_local_hint else R.string.car_voice_recording_hint),
+                        text = stringResource(when {
+                            state.saveLocally -> R.string.car_voice_local_hint
+                            state.intercom -> R.string.car_intercom_hint
+                            else -> R.string.car_voice_recording_hint
+                        }),
                         style = MaterialTheme.typography.bodyMedium,
                         color = tokens.textSecondary,
                     )
@@ -928,7 +962,7 @@ private fun CarDictationDialogContent(
                         }
                         Button(
                             onClick = onStopAndTranscribe,
-                            modifier = Modifier.testTag("dictation.stop").weight(1.4f).heightIn(min = 56.dp),
+                            modifier = Modifier.testTag("dictation.stop").weight(1.4f).heightIn(min = if (state.intercom) 88.dp else 56.dp),
                         ) {
                             Text(stringResource(if (state.saveLocally) R.string.car_voice_stop_and_save else R.string.car_voice_stop_and_transcribe),
                                 style = MaterialTheme.typography.titleMedium)
@@ -947,7 +981,7 @@ private fun CarDictationDialogContent(
                     }
                     Text(stringResource(title), style = MaterialTheme.typography.titleLarge, color = tokens.textPrimary)
                     if (state.phase == CarDictationPhase.Transcribing) {
-                        Text(stringResource(R.string.car_voice_transcribing_hint),
+                        Text(stringResource(if (state.intercom) R.string.car_intercom_hint else R.string.car_voice_transcribing_hint),
                             style = MaterialTheme.typography.bodyMedium, color = tokens.textSecondary)
                     }
                 }

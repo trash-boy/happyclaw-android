@@ -299,9 +299,9 @@ internal class ComposerDraftState(initialDraft: String) {
 internal fun FloatingComposer(chat: ChatSessionState, store: WorkflowStore, target: String?, canSend: Boolean, followUpsSupported: Boolean,
     draft: (String) -> Unit, attach: () -> Unit, send: () -> Unit, stop: () -> Unit,
     mode: (FollowUpMode) -> Unit, removeImage: (String) -> Unit, compactHeight: Boolean = false,
-    applyCompletion: (() -> Boolean)? = null) {
+    applyCompletion: (() -> Boolean)? = null, dictate: (() -> Unit)? = null,
+    inputFocus: FocusRequester = remember { FocusRequester() }) {
     val hasTarget = target != null
-    val inputFocus = remember { FocusRequester() }
     val focusManager = LocalFocusManager.current
     val keyboard = LocalSoftwareKeyboardController.current
     val imeOpen = WindowInsets.isImeVisible
@@ -336,7 +336,6 @@ internal fun FloatingComposer(chat: ChatSessionState, store: WorkflowStore, targ
             }
             val stackedCarActions = carMode && (maxWidth < inlineMinimum ||
                 (!minimal && LocalShellWidth.current == ShellWidth.Compact))
-            val dictate = if (carMode) rememberCarDictation(store, target) { inputFocus.requestFocus(); keyboard?.show() } else null
             val actionLabel = stringResource(if (stopping) R.string.stop else R.string.send)
             val actionEnabled = stopping || canSendNow
             val action = { haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove); if (stopping) stop() else send() }

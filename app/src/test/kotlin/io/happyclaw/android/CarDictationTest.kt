@@ -175,6 +175,38 @@ class CarDictationTest {
         assertEquals("00:00 / 01:00", formatDictationDuration(-3, 60))
     }
 
+    @Test fun linkedRecordingPreviewsOnlyNewWordsAndLeavesDraftAndAttachmentsUntouched() = runTest {
+        val app = signedInStore()
+        val store = app.workflows
+        store.draft("尚未发送")
+        store.addImage(OutgoingImageAttachment(data = "image"))
+        val scope = newControllerScope()
+        val intercom = CarIntercom(store, scope, null)
+        val file = createTempAudioFile()
+        val controller = CarDictationSessionController(store, FakeCarAudioRecorder(file), scope,
+            { app.state.value.composerKey() }, { "zh" }, { fail() }, { fail("notice $it") }, { fail(it) },
+            ioDispatcher = StandardTestDispatcher(testScheduler), intercom = intercom)
+        controller.onVoiceInputTriggered(false, true, { _, _ -> fail() },
+            { target, epoch -> controller.startRecording(target, epoch) }, autoSendAndSpeakVoice = true)
+        assertTrue(controller.uiState.value.intercom)
+        controller.stopAndTranscribe()
+        runCurrent()
+        assertFalse(file.exists())
+        assertEquals(IntercomState.Preview("默认转写", 2500), intercom.state.value)
+        advanceTimeBy(2499); runCurrent()
+        assertEquals(0, api.sendCalls)
+        advanceTimeBy(1); runCurrent()
+        assertEquals(1, api.sendCalls)
+        val chat = app.state.value.activeChat()
+        assertEquals("尚未发送", chat.draft)
+        assertEquals(1, chat.images.size)
+        assertEquals("默认转写", chat.messages.single { it.id == "m1" }.content)
+        assertTrue(chat.messages.single { it.id == "m1" }.attachments.isNullOrEmpty())
+        assertEquals(IntercomState.Waiting, intercom.state.value)
+        controller.onHostLifecycleEvent(Lifecycle.Event.ON_PAUSE)
+        assertEquals(IntercomState.Idle, intercom.state.value)
+    }
+
     @Test
     fun successfulRecordingTranscribesAppendsToDraftWithoutSendingAndDeletesTempFile() = runTest {
         val store = signedInStore()

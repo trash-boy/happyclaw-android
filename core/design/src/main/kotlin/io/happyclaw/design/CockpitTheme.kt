@@ -13,6 +13,8 @@ import androidx.compose.ui.unit.sp
 object CockpitTokens {
     val borderWidth = 1.dp
     val accent = Color(0xFF18D2C4)
+    val drivingOnAccent = Color(0xFF041514)
+    val drivingKeyHeight = 88.dp
     // The mockup's foreground measures 9.85:1. A slightly deeper tint clears 10:1 on cyan.
     val onAccent = Color(0xFF041211)
     val warningBackground = Color(0xFF2B1912)
@@ -50,6 +52,9 @@ class CockpitTypography(font: FontFamily = FontFamily.Default, scale: Float = 1f
         fontFamily = font, fontSize = 20.sp * scale, lineHeight = 28.sp * scale, fontWeight = FontWeight.Bold,
     )
     val briefingPoint = TextStyle(fontFamily = font, fontSize = 20.sp * scale, lineHeight = 31.sp * scale)
+    val drivingConclusion = TextStyle(
+        fontFamily = font, fontSize = 24.sp * scale, lineHeight = 36.sp * scale, fontWeight = FontWeight.Bold,
+    )
     val instrumentNumber = TextStyle(
         fontFamily = FontFamily.Monospace, fontFeatureSettings = "tnum", fontWeight = FontWeight.ExtraBold,
         fontSize = 28.sp * scale, lineHeight = 34.sp * scale,

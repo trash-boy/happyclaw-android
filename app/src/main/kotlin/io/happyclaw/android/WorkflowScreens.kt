@@ -43,6 +43,7 @@ import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.asImageBitmap
@@ -279,14 +280,36 @@ internal fun ColumnScope.ChatConversation(
             ActionIcon(Icons.Rounded.Tune, stringResource(R.string.inspector)) { inspector = true }
         }
     }
-    if (LocalCarMode.current && !state.isDemo && !hideBanners) {
+    val drivingPad = LocalCockpitPanes.current?.drivingPad == true
+    val inputFocus = remember { FocusRequester() }
+    val listState = key(key) { rememberLazyListState() }
+    val dictate = if (LocalCarMode.current) {
+        val scope = rememberCoroutineScope()
+        val audio = LocalCarAudio.current
+        val intercom = remember(store, generation, audio) { CarIntercom(store, scope, audio) }
+        DisposableEffect(intercom) { onDispose { intercom.cancel() } }
+        val phase by intercom.state.collectAsState()
+        val reading by speech.activeId.collectAsState()
+        val microphone = rememberCarDictation(store, key, intercom, drivingPad) {
+            if (!drivingPad) { inputFocus.requestFocus(); keyboard?.show() }
+        }
+        SideEffect { intercom.update(key, speech) }
+        (phase as? IntercomState.Preview)?.let { IntercomCancelBar(it, intercom::cancel) }
+        if (drivingPad) {
+            DrivingPad(state, phase, microphone, intercom)
+        } else if (reading != null) {
+            DrivingStopButton(intercom::interrupt)
+        }
+        microphone
+    } else null
+    if (!drivingPad && LocalCarMode.current && !state.isDemo && !hideBanners) {
         PendingDictationBar(
             store, key, generation,
             connected = !state.offline && state.currentUser != null,
             supported = ServerCapability.audioTranscribe !in state.workflow.unsupported,
         )
     }
-    if (hasAutomations && !compactIme) {
+    if (!drivingPad && hasAutomations && !compactIme) {
         Column(modifier = Modifier.fillMaxWidth().padding(top = 4.dp)) {
             Row(
                 modifier = Modifier
@@ -337,7 +360,7 @@ internal fun ColumnScope.ChatConversation(
         }
     }
     if (models && ServerCapability.modelSelection !in state.workflow.unsupported) ModelPicker(chat, state.data.favoriteModelKeys, state.workflow.busy.any { it.startsWith("model:") }, store, { models = false })
-    val listState = key(key) { rememberLazyListState() }
+    if (drivingPad) return
     var follow by remember(key) { mutableStateOf(ChatScrollPolicy.resolveFollow(ChatScrollPolicy.FollowLatch(), ChatScrollPolicy.Event.Reset)) }
     var olderAnchor by remember(key) { mutableStateOf<Pair<String, Int>?>(null) }
     var initialScroll by remember(key) { mutableStateOf(true) }
@@ -483,7 +506,7 @@ internal fun ColumnScope.ChatConversation(
             ServerCapability.followUps !in state.workflow.unsupported, composer::draft,
             attach,
             { clearPickError(); composer.send() }, { composer.stop() }, composer::mode, { clearPickError(); composer.removeImage(it) },
-            compactHeight = compactIme,
+            compactHeight = compactIme, dictate = dictate, inputFocus = inputFocus,
             applyCompletion = completionMatch?.let { (trigger, options) ->
                 options.firstOrNull()?.let { (_, replacement) ->
                     { composer.complete(chat.draft, chat.draft.take(trigger.start) + replacement) }
