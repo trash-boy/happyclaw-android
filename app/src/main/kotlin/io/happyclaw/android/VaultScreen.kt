@@ -3,8 +3,6 @@ package io.happyclaw.android
 import android.app.Activity
 import android.content.Context
 import android.content.ContextWrapper
-import android.view.View
-import android.view.ViewTreeObserver
 import android.view.WindowManager
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.layout.*
@@ -21,6 +19,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.LocalWindowInfo
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
@@ -32,17 +31,6 @@ import io.happyclaw.kit.*
 
 private tailrec fun Context.activity(): Activity? = when (this) { is Activity -> this; is ContextWrapper -> baseContext.activity(); else -> null }
 
-private fun View.observeVaultFocus(onFocus: (Boolean) -> Unit): () -> Unit {
-    val listener = ViewTreeObserver.OnWindowFocusChangeListener { onFocus(it) }
-    val tree = viewTreeObserver
-    tree.addOnWindowFocusChangeListener(listener)
-    return {
-        // A view attached after registration transfers listeners to the window tree.
-        val current = if (tree.isAlive) tree else viewTreeObserver
-        current.removeOnWindowFocusChangeListener(listener)
-    }
-}
-
 /** The activity and each secure dialog have separate windows but share the application clipboard. */
 @Composable
 internal fun VaultClipboardFocus(clipboard: VaultClipboard? = LocalContext.current.vaultClipboard) {
@@ -50,7 +38,7 @@ internal fun VaultClipboardFocus(clipboard: VaultClipboard? = LocalContext.curre
     val view = LocalView.current
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     DisposableEffect(clipboard, view, lifecycle) {
-        val stop = view.observeVaultFocus { focused -> if (focused) clipboard.checkExpired() }
+        val stop = view.observeWindowFocus { focused -> if (focused) clipboard.checkExpired() }
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_RESUME && view.hasWindowFocus()) clipboard.checkExpired()
         }
@@ -82,7 +70,7 @@ internal fun VaultScreen(model: AppViewModel, identity: Long, back: () -> Unit) 
         val wasSecure = window?.attributes?.flags?.and(WindowManager.LayoutParams.FLAG_SECURE) == WindowManager.LayoutParams.FLAG_SECURE
         window?.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
         // Observe every transition synchronously, including a loss and regain in one frame.
-        val stop = view.observeVaultFocus { focused ->
+        val stop = view.observeWindowFocus { focused ->
             store.onWindowFocusChanged(focused && lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED))
         }
         val observer = LifecycleEventObserver { _, event ->
@@ -116,7 +104,16 @@ internal fun VaultScreen(model: AppViewModel, identity: Long, back: () -> Unit) 
     when (editor) {
         "app" -> VaultAppEditor({ editor = null }) { name, slug, url, notes -> store.create(name, slug, url, notes); editor = null }
         "entry" -> VaultEntryEditor(editing, { editor = null; editing = null }) { key, value, expose, env, expiryAlert -> store.save(editing, key, value, expose, env, expiryAlert); editor = null; editing = null }
-        "bulk" -> VaultBulkEditor({ editor = null }) { store.bulk(it); editor = null }
+        "bulk" -> state.selected?.let { app ->
+            key(store, app.id) {
+                VaultBulkEditor(app, { editor = null }) { update, confirmed ->
+                    if (editor == "bulk") {
+                        editor = null
+                        store.bulk(update, confirmed)
+                    }
+                }
+            }
+        }
     }
     if (deleteApp != null || deleteEntry != null) AppAlertDialog(secure = true, onDismissRequest = { deleteApp = null; deleteEntry = null },
         title = { VaultDialogTitle(R.string.vault_delete_title) }, text = { Text(stringResource(R.string.vault_delete_message, deleteApp?.name ?: deleteEntry?.key.orEmpty())) },
@@ -135,7 +132,7 @@ internal fun VaultContent(state: VaultState, audit: Boolean = false, back: () ->
     windowFocused: Boolean = LocalWindowInfo.current.isWindowFocused,
 ) {
     if (state.login != null) {
-        VaultLoginContent(state, answer, cancelLogin, retryLogin, demoSms, selectLoginMethod, confirmLoginMethod)
+        VaultLoginContent(state, answer, cancelLogin, retryLogin, demoSms, selectLoginMethod, confirmLoginMethod, windowFocused)
         return
     }
     var query by remember { mutableStateOf("") }
@@ -152,7 +149,7 @@ internal fun VaultContent(state: VaultState, audit: Boolean = false, back: () ->
         if (state.busy) LinearProgressIndicator(Modifier.fillMaxWidth())
         if (!audit) Row {
             TextButton(onClick = add, enabled = !state.busy) { Text(stringResource(if (state.selected == null) R.string.vault_create_app else R.string.vault_add_entry)) }
-            if (state.selected != null) TextButton(onClick = bulk, enabled = !state.busy) { Text(stringResource(R.string.vault_bulk)) }
+            if (state.selected != null) TextButton(onClick = bulk, enabled = !state.busy, modifier = Modifier.testTag("vault_bulk_open")) { Text(stringResource(R.string.vault_bulk)) }
             TextButton(onClick = auditOpen, enabled = !state.busy) { Text(stringResource(R.string.vault_audit)) }
         }
         if (showingApps) SearchField(query, { query = it }, stringResource(R.string.vault_search))
@@ -259,15 +256,82 @@ internal fun VaultEntryEditor(entry: CredentialEntry?, dismiss: () -> Unit, save
         if (!CredentialInput.validEnvName(env)) Text(stringResource(R.string.vault_env_invalid), color = MaterialTheme.colorScheme.error)
     }
 }
-@Composable
-private fun VaultBulkEditor(dismiss: () -> Unit, save: (String) -> Unit) {
-    var text by remember { mutableStateOf("") }
-    val parsed = remember(text) { runCatching { CredentialInput.parseBulk(text) } }
-    VaultDialog(R.string.vault_bulk, dismiss, parsed.isSuccess, { save(text) }) {
-        Text(stringResource(R.string.vault_bulk_warning), color = MaterialTheme.colorScheme.error)
-        OutlinedTextField(text, { text = it }, label = { Text(stringResource(R.string.vault_bulk_format)) }, keyboardOptions = androidx.compose.foundation.text.KeyboardOptions(autoCorrectEnabled = false), modifier = Modifier.fillMaxWidth().heightIn(min = 180.dp), isError = parsed.isFailure)
-        if (parsed.isFailure) Text(stringResource(R.string.vault_bulk_invalid), color = MaterialTheme.colorScheme.error)
+/** Invalidate a rendered Save or Confirm action as soon as the draft changes. */
+internal class VaultBulkDraft(private val app: CredentialApp) {
+    var text by mutableStateOf("")
+        private set
+    var update by mutableStateOf<VaultBulkUpdate?>(null)
+        private set
+    var confirming by mutableStateOf(false)
+        private set
+
+    fun edit(value: String) {
+        confirming = false
+        text = value
+        update = VaultBulkUpdate.parse(app, value)
     }
+
+    fun cancelDeletion() {
+        // Give the unchanged text a fresh review identity so a queued Confirm from
+        // the dismissed dialog cannot authorize a later Save of the same draft.
+        if (confirming) edit(text)
+    }
+
+    fun submit(reviewed: VaultBulkUpdate?, confirmed: Boolean, save: (VaultBulkUpdate, Boolean) -> Unit) {
+        // An IME edit or a second tap can arrive before the next composition.
+        if (reviewed == null || reviewed !== update || confirmed != confirming) return
+        if (reviewed.requiresConfirmation && !confirmed) {
+            confirming = true
+            return
+        }
+        update = null
+        confirming = false
+        text = ""
+        save(reviewed, confirmed)
+    }
+}
+
+@Composable
+private fun VaultBulkEditor(app: CredentialApp, dismiss: () -> Unit, save: (VaultBulkUpdate, Boolean) -> Unit) {
+    val draft = remember(app) { VaultBulkDraft(app) }
+    val update = draft.update
+    val summary = update?.let { stringResource(R.string.vault_bulk_summary, it.added, it.modified, it.deleted) }
+    if (draft.confirming && update != null) {
+        AppAlertDialog(secure = true, onDismissRequest = draft::cancelDeletion,
+            title = { VaultDialogTitle(R.string.vault_bulk_confirm_title) },
+            text = {
+                Text(stringResource(R.string.vault_bulk_confirm_message, app.name, summary.orEmpty(), update.deleted),
+                    Modifier.verticalScroll(rememberScrollState()))
+            },
+            confirmButton = {
+                TextButton(onClick = { draft.submit(update, confirmed = true, save = save) }, modifier = Modifier.testTag("vault_bulk_confirm")) {
+                    Text(stringResource(R.string.vault_bulk_confirm), color = MaterialTheme.colorScheme.error)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = draft::cancelDeletion, modifier = Modifier.testTag("vault_bulk_cancel_deletion")) {
+                    Text(stringResource(R.string.cancel))
+                }
+            })
+        return
+    }
+    VaultDialog(R.string.vault_bulk, dismiss, update != null, {
+        draft.submit(update, confirmed = false, save = save)
+    }) {
+        Text(stringResource(R.string.vault_bulk_warning), color = MaterialTheme.colorScheme.error)
+        if (summary != null) Text(summary, style = MaterialTheme.typography.titleMedium)
+        val invalid = draft.text.isNotBlank() && update == null
+        VaultBulkField(draft.text, invalid, draft::edit)
+        if (invalid) Text(stringResource(R.string.vault_bulk_invalid), color = MaterialTheme.colorScheme.error)
+    }
+}
+
+@Composable
+internal fun VaultBulkField(text: String, invalid: Boolean, change: (String) -> Unit) {
+    OutlinedTextField(text, change, label = { Text(stringResource(R.string.vault_bulk_format)) },
+        visualTransformation = sensitiveTransformation(rememberSensitiveWindowFocus().value),
+        keyboardOptions = androidx.compose.foundation.text.KeyboardOptions(autoCorrectEnabled = false),
+        modifier = Modifier.testTag("vault_bulk_input").fillMaxWidth().heightIn(min = 180.dp), isError = invalid)
 }
 @Composable
 private fun VaultField(value: String, change: (String) -> Unit, label: Int) {
@@ -277,6 +341,6 @@ private fun VaultField(value: String, change: (String) -> Unit, label: Int) {
 private fun VaultDialog(title: Int, dismiss: () -> Unit, valid: Boolean, save: () -> Unit, content: @Composable ColumnScope.() -> Unit) {
     AppAlertDialog(secure = true, onDismissRequest = dismiss, title = { VaultDialogTitle(title) },
         text = { Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp), content = content) },
-        confirmButton = { TextButton(onClick = save, enabled = valid) { Text(stringResource(R.string.vault_save)) } },
-        dismissButton = { TextButton(onClick = dismiss) { Text(stringResource(R.string.cancel)) } })
+        confirmButton = { TextButton(onClick = save, enabled = valid, modifier = Modifier.testTag("vault_editor_save")) { Text(stringResource(R.string.vault_save)) } },
+        dismissButton = { TextButton(onClick = dismiss, modifier = Modifier.testTag("vault_editor_cancel")) { Text(stringResource(R.string.cancel)) } })
 }

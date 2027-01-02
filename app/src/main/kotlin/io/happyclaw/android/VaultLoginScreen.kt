@@ -26,14 +26,15 @@ import androidx.compose.ui.platform.LocalAutofill
 import androidx.compose.ui.platform.LocalAutofillTree
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalUriHandler
+import androidx.compose.ui.platform.LocalWindowInfo
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.input.KeyboardType
-import androidx.compose.ui.text.input.PasswordVisualTransformation
-import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import com.google.zxing.BarcodeFormat
 import com.google.zxing.EncodeHintType
 import com.google.zxing.qrcode.QRCodeWriter
+import io.happyclaw.design.LocalHappyClawTokens
 import io.happyclaw.kit.*
 
 @Composable
@@ -42,8 +43,12 @@ internal fun VaultExpiry(expired: Boolean, soon: Boolean, date: String?) {
         date?.let { Text(stringResource(R.string.vault_expiry_date, absoluteTime(it)), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant) }
         return
     }
-    Surface(color = if (expired) MaterialTheme.colorScheme.errorContainer else Color(0xFFFFE0A3),
-        contentColor = if (expired) MaterialTheme.colorScheme.onErrorContainer else Color(0xFF603C00), shape = MaterialTheme.shapes.small) {
+    val tokens = LocalHappyClawTokens.current
+    Surface(
+        color = if (expired) MaterialTheme.colorScheme.errorContainer else tokens.warning.copy(alpha = tokens.accentSoft.alpha),
+        contentColor = if (expired) MaterialTheme.colorScheme.onErrorContainer else tokens.textPrimary,
+        shape = MaterialTheme.shapes.small,
+    ) {
         Text(stringResource(if (expired) R.string.vault_expired else R.string.vault_expiring, date?.let { absoluteTime(it) }.orEmpty()), Modifier.padding(horizontal = 8.dp, vertical = 4.dp), style = MaterialTheme.typography.labelMedium)
     }
 }
@@ -72,7 +77,7 @@ internal fun VaultSources(sources: List<CredentialSource>, busy: Boolean, sync: 
 /** Full screen content inherits the secure window. Inputs use ephemeral Compose state only. */
 @Composable
 internal fun VaultLoginContent(state: VaultState, answer: (String, String) -> Unit = { _, _ -> }, cancel: () -> Unit = {}, retry: () -> Unit = {}, demoSms: (() -> Unit)? = null,
-    selectMethod: (String) -> Unit = {}, start: () -> Unit = {}) {
+    selectMethod: (String) -> Unit = {}, start: () -> Unit = {}, windowFocused: Boolean = LocalWindowInfo.current.isWindowFocused) {
     val login = state.login ?: return
     val uriHandler = LocalUriHandler.current
     Column(Modifier.fillMaxSize().padding(16.dp), horizontalAlignment = Alignment.CenterHorizontally) {
@@ -93,7 +98,9 @@ internal fun VaultLoginContent(state: VaultState, answer: (String, String) -> Un
                 demoSms?.let { TextButton(onClick = it) { Text(stringResource(R.string.vault_login_demo_sms)) } }
             }
             login.prompts.firstOrNull()?.let { prompt ->
-                LoginPrompt(prompt, state.loginWorking) { value -> prompt.id?.let { answer(it, value) } }
+                key(login.appId, login.sessionId) {
+                    LoginPrompt(prompt, state.loginWorking, windowFocused) { value -> prompt.id?.let { answer(it, value) } }
+                }
             }
             login.result?.let { keys ->
                 Text(stringResource(R.string.vault_login_success), color = MaterialTheme.colorScheme.primary, style = MaterialTheme.typography.headlineSmall)
@@ -141,7 +148,7 @@ internal fun offersSmsAutofill(prompt: CredentialLoginEvent): Boolean = prompt.k
 
 @OptIn(ExperimentalComposeUiApi::class)
 @Composable
-private fun LoginPrompt(prompt: CredentialLoginEvent, working: Boolean, submit: (String) -> Unit) {
+private fun LoginPrompt(prompt: CredentialLoginEvent, working: Boolean, windowFocused: Boolean, submit: (String) -> Unit) {
     val inputKind = loginInput(prompt)
     val clipboard = LocalClipboardManager.current
     var input by remember(prompt.seq) { mutableStateOf("") }
@@ -171,16 +178,18 @@ private fun LoginPrompt(prompt: CredentialLoginEvent, working: Boolean, submit: 
             .onFocusChanged { if (it.isFocused && !working) autofill?.requestAutofillForNode(node) else autofill?.cancelAutofillForNode(node) }
         OutlinedTextField(input, { input = it.take(32768) }, label = { Text(prompt.label.orEmpty()) }, enabled = !working,
             singleLine = inputKind != LoginInput.Cookie, minLines = if (inputKind == LoginInput.Cookie) 4 else 1,
-            maxLines = if (inputKind == LoginInput.Cookie) 8 else 1, modifier = Modifier.fillMaxWidth().then(fieldModifier),
-            visualTransformation = if (inputKind in listOf(LoginInput.Password, LoginInput.Cookie)) PasswordVisualTransformation() else VisualTransformation.None,
+            maxLines = if (inputKind == LoginInput.Cookie) 8 else 1, modifier = Modifier.testTag("vault_login_input").fillMaxWidth().then(fieldModifier),
+            visualTransformation = sensitiveTransformation(windowFocused, inputKind != LoginInput.Password && inputKind != LoginInput.Cookie),
             keyboardOptions = KeyboardOptions(autoCorrectEnabled = false, keyboardType = when (inputKind) {
                 LoginInput.Password, LoginInput.Cookie -> KeyboardType.Password
                 LoginInput.Code -> KeyboardType.NumberPassword
                 LoginInput.Phone -> KeyboardType.Phone
                 LoginInput.Text -> KeyboardType.Text
             }))
-        if (inputKind == LoginInput.Cookie) TextButton(onClick = { input = clipboard.getText()?.text.orEmpty().take(32768) }, enabled = !working) { Text(stringResource(R.string.vault_login_paste_cookie)) }
-        Button(onClick = { val value = input; input = ""; submit(value) }, enabled = input.isNotEmpty() && !working) { Text(stringResource(R.string.vault_login_submit)) }
+        if (inputKind == LoginInput.Cookie) TextButton(onClick = { input = clipboard.getText()?.text.orEmpty().take(32768) },
+            modifier = Modifier.testTag("vault_login_paste_cookie"), enabled = !working) { Text(stringResource(R.string.vault_login_paste_cookie)) }
+        Button(onClick = { val value = input; input = ""; submit(value) }, modifier = Modifier.testTag("vault_login_submit"),
+            enabled = input.isNotEmpty() && !working) { Text(stringResource(R.string.vault_login_submit)) }
     }
 }
 

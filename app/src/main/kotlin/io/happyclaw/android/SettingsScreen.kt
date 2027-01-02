@@ -400,7 +400,6 @@ private fun SettingSwitch(title: String, selected: Boolean, modifier: Modifier =
 internal fun AccountScreen(state: AppState, logout: () -> Unit, scan: () -> Unit, back: () -> Unit, canScanQr: Boolean = true, pastePairing: (String) -> Unit = {}, checkUpdates: (() -> Unit)? = null) {
     var confirmLogout by remember { mutableStateOf(false) }
     var showPastePair by remember { mutableStateOf(false) }
-    var pairLinkDraft by remember { mutableStateOf("") }
     val context = LocalContext.current
     var preferBuiltIn by remember {
         mutableStateOf(if (BuildConfig.JITUO) CarDictationPreferences.preferBuiltInRecording(context) else null)
@@ -409,7 +408,7 @@ internal fun AccountScreen(state: AppState, logout: () -> Unit, scan: () -> Unit
         state = state,
         back = back,
         scan = scan.takeIf { canScanQr },
-        openPaste = { pairLinkDraft = ""; showPastePair = true },
+        openPaste = { showPastePair = true },
         requestLogout = { confirmLogout = true },
         carPreferBuiltIn = preferBuiltIn,
         checkUpdates = checkUpdates,
@@ -418,13 +417,7 @@ internal fun AccountScreen(state: AppState, logout: () -> Unit, scan: () -> Unit
             CarDictationPreferences.setPreferBuiltInRecording(context, enabled)
         },
     )
-    if (showPastePair) AppAlertDialog(
-        onDismissRequest = { showPastePair = false },
-        title = { Text(stringResource(R.string.paste_pair_link)) },
-        text = { OutlinedTextField(pairLinkDraft, { pairLinkDraft = it }, Modifier.fillMaxWidth(), label = { Text(stringResource(R.string.paste_pair_hint)) }, singleLine = true) },
-        confirmButton = { TextButton(onClick = { showPastePair = false; pastePairing(pairLinkDraft.trim()) }, enabled = pairLinkDraft.isNotBlank()) { Text(stringResource(R.string.paste_pair_confirm)) } },
-        dismissButton = { TextButton(onClick = { showPastePair = false }) { Text(stringResource(R.string.cancel)) } },
-    )
+    if (showPastePair) PairLinkDialog({ showPastePair = false }, pastePairing)
     if (confirmLogout) AppAlertDialog(onDismissRequest = { confirmLogout = false },
         title = { Text(stringResource(if (state.isDemo) R.string.exit_demo_title else R.string.logout_title)) },
         text = { Text(stringResource(if (state.isDemo) R.string.exit_demo_message else R.string.logout_message)) },
@@ -511,7 +504,7 @@ internal fun AccountContent(
                     }
                 }
                 if (scan == null || carPreferBuiltIn != null || state.banner?.resource == R.string.scanner_failed) {
-                    OutlinedButton(onClick = openPaste, modifier = Modifier.fillMaxWidth()) {
+                    OutlinedButton(onClick = openPaste, modifier = Modifier.testTag("account_pair_open").fillMaxWidth()) {
                         Icon(Icons.Rounded.ContentPaste, null, Modifier.size(18.dp))
                         Spacer(Modifier.width(8.dp))
                         Text(stringResource(R.string.paste_pair_link))

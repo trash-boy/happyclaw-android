@@ -67,6 +67,115 @@ class VaultClipboardTest {
         )
     }
 
+    private class RestartableClipboard {
+        var time = 500L
+        var label: String? = null
+        var disk: Pair<String, Long>? = null
+        var next: Pair<Long, Runnable>? = null
+        var readable = true
+        var storageFailed = false
+        var rejectCopy = false
+        var clears = 0
+
+        fun start(): VaultClipboard {
+            next = null // Process death discards callbacks and the in-memory record.
+            return VaultClipboard(
+                restore = {
+                    check(!storageFailed)
+                    disk?.let { PendingVaultClip(it.first, it.second) }
+                },
+                persist = { clip ->
+                    check(!storageFailed)
+                    disk = clip?.let { it.marker to it.expiresAt }
+                },
+                now = { time }, schedule = { delay, task -> next = delay to task },
+                write = { marker, _ -> check(!rejectCopy); label = marker },
+                readMarker = { label.takeIf { readable } },
+                observeChanges = { {} }, post = { it.run() },
+                clearIfMatching = { marker, pending ->
+                    clearMatchingVaultClip(marker, pending, { label }) { clears++; label = null }
+                },
+            )
+        }
+    }
+
+    @Test fun restartBeforeDeadlineSchedulesOnlyTheRemainingTimeAndRetiresTheRecord() = with(RestartableClipboard()) {
+        start().copy("never persist this value")
+        val marker = UUID.fromString(label).toString()
+        assertEquals(marker to 60_500L, disk)
+        time += 45_000
+        val restored = start()
+        val (delay, callback) = checkNotNull(next)
+        assertEquals(15_000L, delay)
+        restored.checkExpired()
+        assertEquals(marker, label)
+        time += delay
+        callback.run()
+        assertNull(label)
+        assertNull(disk)
+        label = marker
+        start().checkExpired()
+        assertEquals(1, clears)
+        assertEquals(marker, label)
+    }
+
+    @Test fun expiredRestartWaitsForFocusAndOnlyClearsItsOwnCopy() {
+        for (replaced in listOf(false, true)) with(RestartableClipboard()) {
+            val original = start()
+            original.copy("test")
+            val record = checkNotNull(disk)
+            rejectCopy = true
+            original.copy("rejected")
+            assertEquals(record, disk)
+            time += 90_000
+            val restored = start()
+            assertNull(next)
+            assertEquals(0, clears)
+            readable = false
+            restored.checkExpired()
+            assertEquals(record, disk)
+            if (replaced) label = "other-app"
+            readable = true
+            restored.checkExpired()
+            assertNull(disk)
+            assertEquals(if (replaced) "other-app" else null, label)
+            assertEquals(if (replaced) 0 else 1, clears)
+        }
+    }
+
+    @Test fun resetElapsedClockDoesNotExtendTheLifetimeOfARestoredCopy() = with(RestartableClipboard()) {
+        time = 1_000_000L
+        start().copy("temporary")
+        time = 100L
+        val restored = start()
+        assertNull(next)
+        assertEquals(0, clears)
+        restored.checkExpired()
+        assertEquals(1, clears)
+        assertNull(disk)
+    }
+
+    @Test fun storageFailureStillAllowsInProcessCleanup() = with(RestartableClipboard()) {
+        storageFailed = true
+        start().copy("temporary")
+        assertNull(disk)
+        time += 60_000
+        checkNotNull(next).second.run()
+        assertEquals(1, clears)
+    }
+
+    @Test fun cancelledVerificationReleasesListenerAndCanRetry() = with(FakeClipboard()) {
+        clipboard.copy("temporary")
+        time += 60_000
+        onCommitRead = { throw java.util.concurrent.CancellationException() }
+        assertThrows(java.util.concurrent.CancellationException::class.java) { clipboard.checkExpired() }
+        assertNull(changed)
+        assertEquals(0, clears)
+        onCommitRead = null
+        clipboard.checkExpired()
+        assertEquals(1, clears)
+    }
+
     @Test fun pendingCleanupOnlyRetainsTheRandomMarkerAndOriginalDeadline() = with(FakeClipboard()) {
         clipboard.copy("vault-only-test-value")
         val marker = UUID.fromString(checkNotNull(label)).toString()

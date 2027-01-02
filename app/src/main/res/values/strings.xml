@@ -652,7 +652,11 @@
     <string name="vault_change_value">更新密码值</string>
     <string name="vault_env">环境变量名（可选）</string>
     <string name="vault_env_invalid">仅支持 A–Z、0–9、下划线，不能以数字开头。保留名称由服务端校验。</string>
-    <string name="vault_bulk_warning">完整替换所有条目：未列出的键将被删除，空内容将清空应用。现有密码不会预填。</string>
+    <string name="vault_bulk_warning">请至少输入一条凭据。现有密码不会预填，未列出的键将被删除。</string>
+    <string name="vault_bulk_summary">新增 %1$d 条，修改 %2$d 条，删除 %3$d 条</string>
+    <string name="vault_bulk_confirm_title">确认替换凭据？</string>
+    <string name="vault_bulk_confirm_message">将更新「%1$s」的凭据。\n%2$s\n其中 %3$d 条凭据将被永久删除。</string>
+    <string name="vault_bulk_confirm">确认删除并保存</string>
     <string name="vault_bulk_format">每行 KEY=VALUE，支持引号及 # 注释</string>
     <string name="vault_bulk_invalid">格式无效：请检查等号、引号、重复键和条目数量（最多 200）。</string>
     <string name="vault_save">保存</string>
