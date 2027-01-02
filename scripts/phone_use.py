@@ -95,8 +95,44 @@ def elements(data):
     return children
 
 
-def selection_confirmed(result, device):
-    """Accept an exact selected-device record or the local selector's success line."""
+def adb(*args):
+    return subprocess.run(['adb', *args], text=True, capture_output=True, check=True, timeout=20).stdout.strip()
+
+
+def resolve_device(requested):
+    """Bind one online adb transport to one hardware ID before starting MCP."""
+    devices = {}
+    for line in adb('devices').splitlines():
+        if not line.strip() or line.startswith('List of devices attached'):
+            continue
+        fields = line.split()
+        require(len(fields) >= 2 and fields[0] not in devices, 'Ambiguous adb devices response')
+        devices[fields[0]] = fields[1]
+
+    endpoint = ':' in requested or '_adb-tls-connect._tcp' in requested
+    if endpoint or requested in devices:
+        require(devices.get(requested) == 'device', 'Requested adb transport missing or offline')
+
+    hardware = {}
+    for serial, state in devices.items():
+        if state != 'device':
+            continue
+        value = adb('-s', serial, 'shell', 'getprop', 'ro.serialno')
+        require(re.fullmatch(r'[\w.-]+', value) and value.lower() != 'unknown',
+                'Cannot verify Android hardware serial')
+        hardware[serial] = value
+
+    target = hardware[requested] if endpoint else requested
+    matches = [serial for serial, value in hardware.items() if value == target]
+    require(len(matches) == 1, 'Missing or ambiguous Android hardware serial')
+    # A hardware ID that names a different adb transport would make MCP selection ambiguous.
+    require(target not in devices or matches[0] == target, 'Android serial mismatch')
+    return matches[0], 'android:' + target
+
+
+def selection_confirmed(result, device, verified_endpoint=None):
+    """Only accept identities bound to the same transport by resolve_device."""
+    allowed = (device, verified_endpoint) if verified_endpoint else (device,)
     if result.get('isError') or result.get('error'):
         return False
     status = result.get('structuredContent') or {}
@@ -111,12 +147,11 @@ def selection_confirmed(result, device):
         return False
     if 'platform' in status and str(status['platform']).lower() != 'android':
         return False
-    if 'serial' in status and status['serial'] not in (device, device.removeprefix('android:')):
-        return False
-    if 'udid' in status and status['udid'] not in (device, device.removeprefix('android:')):
+    serials = allowed + tuple(value.removeprefix('android:') for value in allowed)
+    if any(status[k] not in serials for k in ('serial', 'udid') if k in status):
         return False
     ids = [status[k] for k in fields if k in status]
-    if any(value != device for value in ids):
+    if any(value not in allowed for value in ids):
         return False
     structured_ok = bool(ids) and any(status.get(k) is True for k in flags)
     content = result.get('content') or []
@@ -133,11 +168,13 @@ def selection_confirmed(result, device):
     if re.search(r'(?:失败|错误|离线|未找到|\bfailed\b|\boffline\b|\berror\b)', text, re.I):
         return False
     mentioned = re.findall(r'android:[\w.:-]+', text)
-    if structured_ok:
-        return not mentioned or mentioned == [device]
-    if mentioned != [device]:
+    if not mentioned:
+        return structured_ok
+    if len(mentioned) != 1 or mentioned[0] not in allowed:
         return False
-    target = re.escape(device)
+    if structured_ok:
+        return True
+    target = re.escape(mentioned[0])
     meta = r'(?:[^()\n（），,\s][^()\n（）]*[,，] *)?'
     suffix = r'(?:[,，]\s*之后[^()\n（）]*)?[。.]?'
     return bool(re.fullmatch(
@@ -148,20 +185,23 @@ def selection_confirmed(result, device):
 
 class Phone:
     def __init__(self, serial):
-        self.serial = serial
+        self.requested = serial
+        self.mcp_device_id = 'android:' + serial
+        self.adb_serial = None
         self.selected = False
         self.selection_failed = False
         self.sequence = 0
         self.buffer = b''
 
     def shell(self, *args):
-        return subprocess.run(['adb', '-s', self.serial, 'shell', *args], text=True,
-                              capture_output=True, check=True, timeout=20).stdout.strip()
+        require(self.adb_serial, 'No verified adb transport')
+        return adb('-s', self.adb_serial, 'shell', *args)
 
     def __enter__(self):
+        self.adb_serial, self.mcp_device_id = resolve_device(self.requested)
         self.proc = subprocess.Popen(['phone-use', 'mcp', '--local'], stdin=subprocess.PIPE,
                                      stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                                     env={**os.environ, 'ANDROID_SERIAL': self.serial})
+                                     env={**os.environ, 'ANDROID_SERIAL': self.adb_serial})
         try:
             self.rpc('initialize', {'protocolVersion': '2025-03-26', 'capabilities': {},
                                     'clientInfo': {'name': 'android-e2e', 'version': '1'}})
@@ -229,7 +269,7 @@ class Phone:
 
     def call(self, tool, **args):
         require(not self.selection_failed, 'MCP device selection previously failed')
-        device = 'android:' + self.serial
+        device = self.mcp_device_id
         field = self.device_field(tool)
         if field:
             args[field] = device
@@ -237,7 +277,8 @@ class Phone:
             # Block even the finally-block screenshot after a rejected or interrupted selection.
             self.selection_failed = True
             result = self.rpc('tools/call', {'name': 'phone_select_device', 'arguments': {'device': device}})
-            require(selection_confirmed(result, device), 'MCP did not confirm the requested Android device')
+            endpoint = 'android:' + self.requested if self.requested == self.adb_serial else None
+            require(selection_confirmed(result, device, endpoint), 'MCP did not confirm the requested Android device')
             self.selected = True
             self.selection_failed = False
         return self.rpc('tools/call', {'name': tool, 'arguments': args})
