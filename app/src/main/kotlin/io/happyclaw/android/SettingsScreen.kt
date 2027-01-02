@@ -405,8 +405,14 @@ internal fun AccountScreen(state: AppState, logout: () -> Unit, scan: () -> Unit
     var preferBuiltIn by remember {
         mutableStateOf(if (BuildConfig.JITUO) CarDictationPreferences.preferBuiltInRecording(context) else null)
     }
+    var intercom by remember { mutableStateOf(CarDictationPreferences.autoSendAndSpeakVoice(context)) }
     AccountContent(
         state = state,
+        intercom = intercom,
+        onIntercomChange = {
+            intercom = it
+            CarDictationPreferences.setAutoSendAndSpeakVoice(context, it)
+        },
         back = back,
         scan = scan.takeIf { canScanQr },
         openPaste = { pairLinkDraft = ""; showPastePair = true },
@@ -442,6 +448,8 @@ internal fun AccountContent(
     carPreferBuiltIn: Boolean?,
     onPreferBuiltInChange: (Boolean) -> Unit,
     checkUpdates: (() -> Unit)? = null,
+    intercom: Boolean = false,
+    onIntercomChange: (Boolean) -> Unit = {},
 ) {
     val tokens = LocalHappyClawTokens.current
     Box(Modifier.fillMaxSize().padding(horizontal = 16.dp), contentAlignment = Alignment.TopCenter) {
@@ -520,6 +528,8 @@ internal fun AccountContent(
                 if (carPreferBuiltIn != null) {
                     SettingSwitch(stringResource(R.string.car_voice_prefer_builtin), carPreferBuiltIn,
                         Modifier.testTag("settings.preferBuiltIn"), onPreferBuiltInChange)
+                    if (BuildConfig.JITUO && !state.isDemo) SettingSwitch(stringResource(R.string.car_intercom_setting), intercom,
+                        Modifier.testTag("settings.autoSendAndSpeakVoice"), onIntercomChange)
                 }
                 Button(
                     onClick = requestLogout,

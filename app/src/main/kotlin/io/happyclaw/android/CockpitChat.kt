@@ -6,6 +6,7 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.Chat
 import androidx.compose.material.icons.automirrored.rounded.MenuOpen
 import androidx.compose.material.icons.automirrored.rounded.ViewSidebar
 import androidx.compose.material.icons.rounded.*
@@ -36,7 +37,9 @@ internal data class CockpitActions(
     val loadDeck: (Long, Boolean) -> Unit = { _, _ -> },
 )
 internal val LocalCockpitActions = compositionLocalOf<CockpitActions?> { null }
-internal data class CockpitPanes(val plan: CockpitLayoutPlan, val toggleDeck: () -> Unit)
+internal data class CockpitPanes(
+    val plan: CockpitLayoutPlan, val drivingPad: Boolean, val toggleDrivingPad: () -> Unit, val toggleDeck: () -> Unit,
+)
 internal val LocalCockpitPanes = compositionLocalOf<CockpitPanes?> { null }
 
 @OptIn(ExperimentalLayoutApi::class, ExperimentalMaterial3Api::class)
@@ -71,10 +74,17 @@ internal fun CockpitChat(
                     if (temporary) temporarySessions = plan.sessionsInSheet else sessionsExpanded = plan.sessionsInSheet
                 } else null
                 val dockable = plan.supportsThreePanes && plan.height == CockpitHeight.Full
-                val deck = plan.deckWidth
-                val reading = plan.mainWidth
+                var drivingPad by remember(state.identity) { mutableStateOf(false) }
+                val focus = androidx.compose.ui.platform.LocalFocusManager.current
+                val keyboard = androidx.compose.ui.platform.LocalSoftwareKeyboardController.current
+                val deck = if (drivingPad) 0.dp else plan.deckWidth
+                val reading = if (drivingPad) maxWidth else plan.mainWidth
                 var drawer by remember(dockable) { mutableStateOf(false) }
-                val panes = CockpitPanes(plan) {
+                val panes = CockpitPanes(plan, drivingPad, toggleDrivingPad = {
+                    focus.clearFocus()
+                    keyboard?.hide()
+                    drivingPad = !drivingPad
+                }) {
                     if (dockable) deckExpanded = !deckExpanded else drawer = true
                 }
                 val parkingStore = rememberCockpitParkingMemoStore()
@@ -109,7 +119,7 @@ internal fun CockpitChat(
                 CockpitThreeSlotRow(
                     reverseSlots = reverseSlots,
                     modifier = Modifier.fillMaxSize(),
-                    leading = if (plan.sessionsInSheet) null else ({
+                    leading = if (drivingPad || plan.sessionsInSheet) null else ({
                         Box(Modifier.width(plan.sessionsWidth).fillMaxHeight().background(colors.surface).testTag("chat.sidebar")) {
                             sidebar { focused = it }
                             VerticalDivider(Modifier.align(if (reverseSlots) Alignment.CenterStart else Alignment.CenterEnd))
@@ -197,11 +207,26 @@ internal fun CockpitTopBar(
         CockpitThreeSlotRow(
             reverseSlots = reverseSlots,
             modifier = Modifier.fillMaxSize(),
-            leading = if (sidebar == null) null else ({
-                ActionIcon(if (sidebar.hidden) Icons.AutoMirrored.Rounded.MenuOpen else Icons.Rounded.Menu,
-                    stringResource(if (sidebar.hidden) R.string.sidebar_show else R.string.sidebar_hide),
-                    modifier = Modifier.testTag("chat.sidebar.toggle"), onClick = sidebar.toggle)
-            }),
+            leading = {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    if (panes != null) {
+                        val label = stringResource(if (panes.drivingPad) R.string.car_full_chat else R.string.car_driving_pad)
+                        val icon = if (panes.drivingPad) Icons.AutoMirrored.Rounded.Chat else Icons.Rounded.DirectionsCar
+                        val tag = Modifier.testTag("chat.drivingPad.toggle")
+                        if ((full || panes.drivingPad) && !large) {
+                            TextButton(panes.toggleDrivingPad, tag.heightIn(min = 48.dp)) {
+                                Icon(icon, null)
+                                Text(label, Modifier.padding(start = 6.dp), maxLines = 1)
+                            }
+                        } else ActionIcon(icon, label, modifier = tag, onClick = panes.toggleDrivingPad)
+                    }
+                    if (sidebar != null && panes?.drivingPad != true) {
+                        ActionIcon(if (sidebar.hidden) Icons.AutoMirrored.Rounded.MenuOpen else Icons.Rounded.Menu,
+                            stringResource(if (sidebar.hidden) R.string.sidebar_show else R.string.sidebar_hide),
+                            modifier = Modifier.testTag("chat.sidebar.toggle"), onClick = sidebar.toggle)
+                    }
+                }
+            },
             center = {
                 Surface(onClick = selectSession, modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp).testTag("chat.session"),
                     border = BorderStroke(CockpitTokens.borderWidth, colors.border), color = colors.elevated,
@@ -225,7 +250,7 @@ internal fun CockpitTopBar(
                     }
                 }
             },
-            trailing = {
+            trailing = if (panes?.drivingPad == true) null else ({
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     if (actions != null) {
                         val briefing = stringResource(R.string.car_chat_briefing)
@@ -267,7 +292,7 @@ internal fun CockpitTopBar(
                         }
                     }
                 }
-            },
+            }),
         )
         HorizontalDivider(Modifier.align(Alignment.BottomCenter), color = colors.border)
     }

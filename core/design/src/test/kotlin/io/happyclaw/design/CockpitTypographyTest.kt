@@ -1,5 +1,6 @@
 package io.happyclaw.design
 
+import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.sp
 import io.happyclaw.domain.HCTextSizeScale
@@ -16,6 +17,13 @@ class CockpitTypographyTest {
         val global = happyClawTypography(FontFamily.Default, 1f, carMode = true)
         assertEquals(16.sp, global.bodyLarge.fontSize)
         assertEquals(14.sp, global.titleSmall.fontSize)
+    }
+
+    @Test fun drivingKeysUseTheCockpitContrastPairAndLargeReadingRole() {
+        val ratio = (CockpitTokens.accent.luminance() + .05f) / (CockpitTokens.drivingOnAccent.luminance() + .05f)
+        assertTrue(ratio > 9.8f)
+        assertEquals(24.sp, CockpitTypography().drivingConclusion.fontSize)
+        assertEquals(36.sp, CockpitTypography(scale = 1.5f).drivingConclusion.fontSize)
     }
 
     @Test fun preferenceScalesSpacingWhileInstrumentDigitsRemainTabular() {

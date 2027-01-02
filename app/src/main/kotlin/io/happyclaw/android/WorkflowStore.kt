@@ -1324,7 +1324,18 @@ class WorkflowStore(
         }
     }
 
-    private fun sendTo(targetKey: String, override: String?): Job? {
+    // Main-thread snapshot for the intercom timer. A rendered Compose frame can lag a
+    // session switch, a manual send or a stop by one frame.
+    internal val voiceState get() = state()
+    internal var sendRevision = 0L
+        private set
+
+    internal fun sendVoice(target: String, words: String, accepted: (MessageCreateResponse) -> Unit): Job? {
+        if (isOffline || isDemo || target != state().composerKey() || target in retiredSessions) return null
+        return sendTo(target, words, accepted)
+    }
+
+    private fun sendTo(targetKey: String, override: String?, accepted: ((MessageCreateResponse) -> Unit)? = null): Job? {
         val current = state()
         val ws = current.data.selectedWorkspaceJid ?: return null
         val draftKey = "$ws#draft"
@@ -1337,6 +1348,7 @@ class WorkflowStore(
         val payload = SendPayload(override ?: composer.draft, if (fromDraft) composer.images else emptyList(), composer.mode)
         if (payload.text.isEmpty() && payload.images.isEmpty()) return null
         val api = if (demo) null else (service() ?: return null)
+        sendRevision++
         val identity = current.identity
         val requestGeneration = generation
         return scope().launch(start = CoroutineStart.UNDISPATCHED) {
@@ -1370,6 +1382,7 @@ class WorkflowStore(
                     response.success == true || response.cleared == true || response.deduplicated == true || !response.messageId.isNullOrBlank() -> {
                         confirmSend(slot, send)
                         applySendResponse(key, send, response, runAtSend)
+                        accepted?.invoke(response)
                     }
                     else -> sendFailed(slot, send, rejected = false)
                 }
@@ -1434,6 +1447,7 @@ class WorkflowStore(
         val key = state().activeKey() ?: return null
         val run = chat(key).runId
         val requestGeneration = generation
+        sendRevision++
         return command("stop:$key", key) {
             if (state().isDemo) {
                 demoJobs.remove(key)?.cancel()

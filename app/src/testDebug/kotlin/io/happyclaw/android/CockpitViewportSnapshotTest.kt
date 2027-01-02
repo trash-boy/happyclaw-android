@@ -2,6 +2,18 @@ package io.happyclaw.android
 
 import android.graphics.Canvas
 import android.widget.FrameLayout
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.*
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.unit.dp
+import io.happyclaw.design.HappyClawTheme
+import io.happyclaw.design.LocalCockpitColors
+import io.happyclaw.domain.AppearancePreferences
+import io.happyclaw.domain.CockpitHandedness
+import io.happyclaw.domain.HappyClawAppearanceMode
+import io.happyclaw.kit.ChatMessage
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.platform.ComposeView
 import androidx.compose.ui.platform.ViewRootForTest
@@ -145,6 +157,55 @@ class CockpitViewportSnapshotTest(private val viewport: Viewport) {
         root.addView(view)
         paparazzi.snapshot(root)
         assertTrue("Expected inset frame to be verified", checked)
+    }
+
+    @Test fun drivingPad() {
+        val right = viewport.width == 1080
+        val preview = viewport.ime > 0
+        val phase = if (preview) IntercomState.Preview("今天下班路上会下雨吗？", 2500) else IntercomState.Idle
+        val chat = ChatSessionState(messages = listOf(
+            ChatMessage("r", "s", "assistant", "助手", "**下午有小雨**，建议带伞。后续详细说明。", "2026-01-01", true),
+            ChatMessage("u", "s", "u", "我", "后发的问题", "2026-01-02"),
+        ))
+        val mode = if (viewport.dark) HappyClawAppearanceMode.dark else HappyClawAppearanceMode.light
+        val view = ComposeView(paparazzi.context).apply {
+            setContent {
+                HappyClawTheme(AppearancePreferences(appearanceMode = mode), carMode = true) {
+                    CompositionLocalProvider(
+                        LocalCockpitHandedness provides if (right) CockpitHandedness.PassengerRight else CockpitHandedness.DriverLeft,
+                        LocalDensity provides androidx.compose.ui.unit.Density(1f, if (viewport.dark && !preview) 2f else 1f),
+                    ) {
+                        Column(Modifier.fillMaxSize().background(LocalCockpitColors.current.canvas).padding(bottom = viewport.ime.dp)) {
+                            if (phase is IntercomState.Preview) IntercomCancelBar(phase) {}
+                            DrivingPadContent(chat, true, phase, null, false, false, {}, {}, {})
+                        }
+                    }
+                }
+            }
+        }
+        var checked = false
+        val root = object : FrameLayout(paparazzi.context) {
+            override fun dispatchDraw(canvas: Canvas) {
+                super.dispatchDraw(canvas)
+                val nodes = descendants((view.getChildAt(0) as ViewRootForTest).semanticsOwner.unmergedRootSemanticsNode)
+                fun bounds(tag: String) = nodes.single { it.config.getOrNull(SemanticsProperties.TestTag) == tag }.boundsInRoot
+                val keys = listOf("talk", "briefing", "stop").map { bounds("chat.drivingPad.$it") }
+                assertTrue(keys.all { it.height >= 88 && it.width >= 88 && it.bottom <= HEIGHT - viewport.ime })
+                assertTrue(keys.zipWithNext().all { (a, b) -> a.bottom <= b.top })
+                if (preview) assertTrue(bounds("chat.intercom.cancel").height >= 88)
+                val card = bounds("chat.drivingPad.summary")
+                when (viewport.width) {
+                    1640 -> assertTrue(keys.first().right <= card.left)
+                    1080 -> assertTrue(card.right <= keys.first().left)
+                    540 -> assertTrue(keys.last().bottom <= card.top)
+                }
+                assertTrue(nodes.any { it.config.getOrNull(SemanticsProperties.Text)?.singleOrNull()?.text == "下午有小雨，建议带伞。" })
+                checked = true
+            }
+        }
+        root.addView(view)
+        paparazzi.snapshot(root)
+        assertTrue(checked)
     }
 
     private fun descendants(node: SemanticsNode): List<SemanticsNode> =

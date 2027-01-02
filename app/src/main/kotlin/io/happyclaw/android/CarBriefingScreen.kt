@@ -32,6 +32,8 @@ import io.happyclaw.design.LocalCarMode
 import io.happyclaw.design.LocalCockpitColors
 import io.happyclaw.design.LocalCockpitTypography
 import io.happyclaw.domain.CarBriefingItem
+import io.happyclaw.kit.rethrowIfCancellation
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 
 internal const val BRIEFING_ROUTE = "commuteBriefing"
@@ -45,6 +47,34 @@ internal fun CarBriefingScreen(
     progressRepository: BriefingProgressRepository? = null,
     back: () -> Unit,
 ) = key(store, identity) {
+    val session = rememberBriefingSession(store, serverOrigin, accountId, progressRepository)
+    val player = session.player
+    val exit = { session.cancelAutoPlay(); player?.dispose(); back() }
+    BackHandler(onBack = exit)
+    CarBriefingContent(
+        queue = session.queue,
+        state = session.playback,
+        back = exit,
+        toggle = { player?.toggle() },
+        previous = { player?.previous() },
+        next = { player?.next() },
+        speed = { player?.cycleRate() },
+        selectItem = { player?.selectItem(it) },
+    )
+}
+
+internal val LocalBriefingStore = compositionLocalOf<PlatformStore?> { null }
+internal data class BriefingSession(
+    val queue: List<CarBriefingItem>?, val player: CarBriefingPlayer?, val playback: BriefingPlayback,
+    val cancelAutoPlay: () -> Unit,
+)
+
+@Composable
+internal fun rememberBriefingSession(
+    store: PlatformStore, serverOrigin: String, accountId: String,
+    progressRepository: BriefingProgressRepository? = null,
+    requestedRevision: Long? = LocalCarAudio.current?.revision,
+): BriefingSession = key(store, serverOrigin, accountId) {
     val context = LocalContext.current.applicationContext
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     val scope = rememberCoroutineScope()
@@ -56,15 +86,23 @@ internal fun CarBriefingScreen(
     var queue by remember { mutableStateOf<List<CarBriefingItem>?>(null) }
     var savedProgress by remember { mutableStateOf<SavedBriefingProgress?>(null) }
 
+    var loadError by remember { mutableStateOf<Int?>(null) }
     LaunchedEffect(serverOrigin, accountId) {
-        val loadedProgress = progressStore.read(serverOrigin, accountId)
-        val loadedQueue = store.commuteBriefing()
-        savedProgress = loadedProgress
-        queue = loadedQueue
+        try {
+            val loadedProgress = progressStore.read(serverOrigin, accountId)
+            val loadedQueue = store.commuteBriefing()
+            kotlinx.coroutines.currentCoroutineContext().ensureActive()
+            savedProgress = loadedProgress
+            queue = loadedQueue
+        } catch (error: Exception) {
+            error.rethrowIfCancellation()
+            loadError = R.string.request_failed
+            queue = emptyList()
+        }
     }
 
     val audio = LocalCarAudio.current
-    val entryRevision = remember(audio) { audio?.revision }
+    val entryRevision = remember(audio) { requestedRevision }
     val player = remember(queue, savedProgress, lifecycle, audio, cloud) {
         if (audio == null || savedProgress == null) return@remember null
         queue?.takeIf { it.isNotEmpty() }?.let { items ->
@@ -106,19 +144,9 @@ internal fun CarBriefingScreen(
             }
         }
     }
-    val exit = { autoPlay = false; player?.dispose(); back() }
-    BackHandler(onBack = exit)
-    val playback = player?.state?.collectAsState()?.value ?: BriefingPlayback()
-    CarBriefingContent(
-        queue = queue,
-        state = playback,
-        back = exit,
-        toggle = { player?.toggle() },
-        previous = { player?.previous() },
-        next = { player?.next() },
-        speed = { player?.cycleRate() },
-        selectItem = { player?.selectItem(it) },
-    )
+    BriefingSession(queue, player, player?.state?.collectAsState()?.value ?: BriefingPlayback(error = loadError)) {
+        autoPlay = false
+    }
 }
 
 @OptIn(ExperimentalLayoutApi::class)
@@ -164,7 +192,7 @@ internal fun CarBriefingContent(
                     }
                     Spacer(Modifier.weight(1f))
                     Text(
-                        stringResource(if (queue == null) R.string.briefing_loading else R.string.briefing_empty),
+                        stringResource(state.error ?: if (queue == null) R.string.briefing_loading else R.string.briefing_empty),
                         style = MaterialTheme.typography.headlineSmall,
                         textAlign = TextAlign.Center,
                     )

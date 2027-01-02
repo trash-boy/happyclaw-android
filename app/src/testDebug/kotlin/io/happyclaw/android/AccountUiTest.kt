@@ -103,6 +103,10 @@ class AccountUiTest(private val scenario: Scenario) {
                 assertEquals(car, "优先使用内置录音转写" in texts)
                 assertEquals(car, nodes.any { it.config.getOrNull(SemanticsProperties.TestTag) == "settings.preferBuiltIn" &&
                     it.config.contains(SemanticsProperties.ToggleableState) })
+                assertEquals(car && BuildConfig.JITUO && !state.isDemo, nodes.any {
+                    it.config.getOrNull(SemanticsProperties.TestTag) == "settings.autoSendAndSpeakVoice" &&
+                        it.config.getOrNull(SemanticsProperties.ToggleableState) == androidx.compose.ui.state.ToggleableState.Off
+                })
                 assertEquals(state.isDemo, "Demo 体验模式" in texts)
                 assertEquals(!state.isDemo, "真实服务器" in texts)
                 assertEquals(!state.isDemo, "WebSocket" in texts)

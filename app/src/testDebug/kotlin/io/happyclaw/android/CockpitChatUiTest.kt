@@ -70,6 +70,32 @@ class CockpitChatUiTest {
         }
     }
 
+    @Test fun oneTapPadHidesSidePanesMirrorsKeysAndRestoresTheDraft() {
+        var step by mutableIntStateOf(0)
+        render(5, {
+            val right = step in 2..3
+            DesignPreview(PreviewScreen.ShellChat, dark = true, previewDraft = "原草稿", carMode = true,
+                cockpitHandedness = if (right) io.happyclaw.domain.CockpitHandedness.PassengerRight
+                    else io.happyclaw.domain.CockpitHandedness.DriverLeft)
+        }) { nodes ->
+            val toggle = nodes.tag("chat.drivingPad.toggle")
+            val session = nodes.tag("chat.session").boundsInRoot
+            if (step in 2..3) assertTrue(toggle.boundsInRoot.left >= session.right)
+            else assertTrue(toggle.boundsInRoot.right <= session.left)
+            if (step in 1..3) {
+                assertFalse(nodes.any { it.tag() in setOf("chat.timeline", "chat.sidebar", "chat.deck", "composer.input") })
+                val mic = nodes.tag("chat.drivingPad.talk").boundsInRoot
+                val card = nodes.tag("chat.drivingPad.summary").boundsInRoot
+                assertTrue(if (step == 1) mic.right <= card.left else mic.left >= card.right)
+            } else {
+                for (tag in listOf("chat.timeline", "chat.sidebar", "chat.deck", "composer.voice", "composer.action")) nodes.tag(tag)
+                assertEquals("原草稿", nodes.tag("composer.input").config[SemanticsProperties.EditableText].text)
+            }
+            if (step == 0 || step == 3) assertTrue(toggle.config[SemanticsActions.OnClick].action!!.invoke())
+            if (step < 4) step++
+        }
+    }
+
     @Test fun sidebarTitleOwnsFirstLineEvenWithTimeAndMenu() {
         val title = "车机音频协调器重构任务"
         render(1, {
