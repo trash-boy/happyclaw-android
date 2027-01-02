@@ -11,6 +11,8 @@ data class PlatformState(
     val versions: Map<String, MemoryVersionPage> = emptyMap(),
     val workDetails: Map<String, WorkItem> = emptyMap(),
     val runs: Map<String, List<AutomationRunRecord>> = emptyMap(),
+    val loadedRunHistories: Set<String> = emptySet(),
+    val loadedInboxSessions: Set<String> = emptySet(),
     val readyMemories: Set<String> = emptySet(),
     val mcp: List<McpServerItem> = emptyList(),
     val plugins: List<PluginItem> = emptyList(),
@@ -27,6 +29,25 @@ data class PlatformState(
     val errors: Map<String, AppMessage> = emptyMap(),
     val completed: Map<String, Long> = emptyMap(),
 )
+
+internal const val DECK_SOURCES = "deckSources"
+
+internal val AppState.canLoadDeck: Boolean
+    get() = isDemo || (connection == ConnectionState.connected && currentUser != null && !offline)
+
+private val AppState.workspaceListReady: Boolean
+    get() = isDemo || (workspaceSync == WorkspaceSync.ready && AppTab.workspaces !in loadingTabs)
+
+// Empty pages count as loaded. A socket delta or a cached session list does not.
+internal val AppState.briefingSourcesReady: Boolean
+    get() {
+        if (ServerCapability.workItems !in platform.loaded && ServerCapability.workItems !in workflow.unsupported) return false
+        if (!workspaceListReady) return false
+        if (!isDemo && !platform.loadedInboxSessions.containsAll(data.sessionsByWorkspace.sessionKeys())) return false
+        if (ServerCapability.automations in workflow.unsupported) return true
+        if (!isDemo && ServerCapability.automations !in platform.loaded) return false
+        return ServerCapability.automationRuns in workflow.unsupported || data.automations.all { it.id in platform.loadedRunHistories }
+    }
 
 internal enum class BadgeAvailability { hidden, loading, ready }
 internal fun AppState.badgeAvailability(destination: PlatformDestination): BadgeAvailability {
@@ -54,16 +75,18 @@ class PlatformStore(
 
     internal fun retireSession(key: String) {
         inboxReads.remove(key)?.cancel(SessionRetired())
+        if (key in state().platform.loadedInboxSessions) edit { it.copy(loadedInboxSessions = it.loadedInboxSessions - key) }
     }
 
     private val freshness = mutableMapOf<String, Long>()
     private val workRevisions = mutableMapOf<String, Int>()
-    private val runRevisions = mutableMapOf<String, Int>()
+    private val automationDeletes = mutableMapOf<String, Int>()
     private var memoryRequest: String? = null
     private var demoMemories = HappyClawFixtures.memories
     fun reset() {
         jobs.values.toList().forEach { it.cancel() }
-        jobs.clear(); inboxReads.clear(); freshness.clear(); workRevisions.clear(); runRevisions.clear()
+        jobs.clear(); inboxReads.clear(); freshness.clear(); workRevisions.clear()
+        automationDeletes.clear()
         memoryRequest = null; demoMemories = HappyClawFixtures.memories
     }
     private fun edit(block: (PlatformState) -> PlatformState) = update { it.copy(platform = block(it.platform)) }
@@ -239,31 +262,68 @@ class PlatformStore(
         when (event) {
             is HappyClawSocketEvent.WorkItemUpdated -> mergeWork(event.item)
             is HappyClawSocketEvent.AutomationRunUpdated -> {
-                runRevisions[event.id] = (runRevisions[event.id] ?: 0) + 1
-                edit { it.copy(runs = it.runs + (event.id to (listOf(event.run) + it.runs[event.id].orEmpty().filterNot { run -> run.id == event.run.id }))) }
+                if (event.id in automationDeletes && state().data.automations.none { it.id == event.id }) return
+                edit { current ->
+                    val rows = current.runs[event.id].orEmpty()
+                    val merged = mergeRuns(rows, listOf(event.run))
+                    current.copy(runs = current.runs + (event.id to merged))
+                }
             }
-            is HappyClawSocketEvent.AutomationChanged -> {
-                runRevisions[event.id] = (runRevisions[event.id] ?: 0) + 1
-                if (event.deleted) update { it.copy(data = it.data.copy(automations = it.data.automations.filterNot { a -> a.id == event.id }), platform = it.platform.copy(runs = it.platform.runs - event.id)) }
+            is HappyClawSocketEvent.AutomationChanged -> if (event.deleted) {
+                automationDeletes[event.id] = (automationDeletes[event.id] ?: 0) + 1
+                jobs["runs:${event.id}"]?.cancel()
+                jobs["runAction:${event.id}"]?.cancel()
+                update { current ->
+                    current.copy(
+                        data = current.data.copy(automations = current.data.automations.filterNot { it.id == event.id }),
+                        platform = current.platform.copy(runs = current.platform.runs - event.id,
+                            loadedRunHistories = current.platform.loadedRunHistories - event.id),
+                    )
+                }
             }
             else -> Unit
         }
     }
-    fun runs(id: String) = command("runs:$id") {
-        val before = runRevisions[id]
-        val values = if (state().isDemo) state().platform.runs[id] ?: HappyClawFixtures.automationRuns else fetch { it.runs(id) }
-        if (before == runRevisions[id]) edit { it.copy(runs = it.runs + (id to values)) }
+    private fun mergeRuns(history: List<AutomationRunRecord>, updates: List<AutomationRunRecord>): List<AutomationRunRecord> {
+        if (updates.isEmpty()) return history
+        val byId = history.associateBy { it.id }
+        val latest = updates.map { delta ->
+            val row = byId[delta.id] ?: return@map delta
+            // A delayed queued/running event cannot undo completion or a read acknowledgement.
+            val winner = when (delta.status) {
+                "queued" -> if (row.status != "queued") row else delta
+                "running" -> if (row.status != "queued" && row.status != "running") row else delta
+                else -> delta
+            }
+            winner.copy(readAt = winner.readAt ?: delta.readAt ?: row.readAt)
+        }
+        return (latest + history).distinctBy { it.id }
+    }
+
+    fun runs(id: String) = command("runs:$id") { loadRunHistory(id) }
+
+    private suspend fun loadRunHistory(id: String) {
+        val initial = state().platform
+        // Before the first successful page, every cached row came from a live event.
+        val baseline = if (id in initial.loadedRunHistories) initial.runs[id].orEmpty().associateBy { it.id } else emptyMap()
+        val values = if (state().isDemo) initial.runs[id] ?: HappyClawFixtures.automationRuns else fetch { it.runs(id) }
+        edit { current ->
+            val changes = current.runs[id].orEmpty().filter { baseline[it.id] != it }
+            current.copy(runs = current.runs + (id to mergeRuns(values, changes)),
+                loadedRunHistories = current.loadedRunHistories + id)
+        }
     }
     fun cancelRun(id: String, run: AutomationRunRecord) = command("runAction:$id") {
-        if (!state().isDemo) fetch { it.cancelRun(id, run.id) }
-        else edit { it.copy(runs = it.runs + (id to it.runs[id].orEmpty().map { r -> if (r.id == run.id) r.copy(status = "cancelled") else r })) }
-        if (!state().isDemo) { val before = runRevisions[id]; val values = fetch { it.runs(id) }; if (before == runRevisions[id]) edit { it.copy(runs = it.runs + (id to values)) } }
+        if (!state().isDemo) {
+            fetch { it.cancelRun(id, run.id) }
+            jobs["runs:$id"]?.cancel()
+            loadRunHistory(id)
+        } else edit { it.copy(runs = it.runs + (id to it.runs[id].orEmpty().map { r -> if (r.id == run.id) r.copy(status = "cancelled") else r })) }
     }
     fun markRunsRead(id: String) = command("runAction:$id") {
         val unread = state().platform.runs[id].orEmpty().filter { it.isFailure && it.readAt == null }.map { it.id }
         if (unread.isNotEmpty()) {
             if (!state().isDemo) fetch { it.readRuns(id, unread) }
-            runRevisions[id] = (runRevisions[id] ?: 0) + 1
             edit { it.copy(runs = it.runs + (id to it.runs[id].orEmpty().map { r -> if (r.id in unread) r.copy(readAt = java.time.Instant.now().toString()) else r })) }
         }
     }
@@ -271,8 +331,14 @@ class PlatformStore(
     internal suspend fun commuteBriefing(): List<CarBriefingItem> {
         val identity = state().identity
         if (!state().offline) {
-            val pending = jobs["inbox"] ?: if ("inbox" !in state().platform.completed) inbox() else null
+            val pending = jobs["inbox"] ?: jobs[DECK_SOURCES]
             pending?.join()
+            val current = state()
+            if (current.identity != identity) return emptyList()
+            // A failed workspace sync must be retriable even after an earlier inbox command completed.
+            if (!current.offline && (!current.workspaceListReady || (pending == null && "inbox" !in current.platform.completed))) {
+                inbox()?.join()
+            }
         }
         while (true) {
             val snapshot = state()
@@ -287,32 +353,89 @@ class PlatformStore(
         }
     }
 
-    fun inbox(force: Boolean = false) = command("inbox") {
-        if (!state().isDemo) refreshWorkspaces()?.join()
-        load(PlatformDestination.workItems, force)?.join()
-        if (!state().isDemo) {
+    /** The deck needs the same summary inputs as the radio, without paging through every chat. */
+    internal fun loadCockpitDeck(identity: Long, demo: Boolean) {
+        val current = state()
+        if (current.identity != identity || current.isDemo != demo || !current.canLoadDeck) return
+        cockpitSnapshot()
+        if (current.briefingSourcesReady || jobs["inbox"]?.isActive == true) return
+        command(DECK_SOURCES) {
+            loadBriefingSources(force = false, missingOnly = true)
+            // Sign-in can mount the deck before bootstrap has published the live session list.
+            if (!demo && AppTab.workspaces in state().loadingTabs) refreshWorkspaces()?.join()
+            loadInboxSessions(missingOnly = true, errorKey = DECK_SOURCES)
+            if (state().workspaceListReady) freshness[DECK_SOURCES] = clock()
+            else freshness.remove(DECK_SOURCES)
+        }
+    }
+
+    private suspend fun loadBriefingSources(force: Boolean, missingOnly: Boolean) {
+        val work = if (!missingOnly || ServerCapability.workItems !in state().platform.loaded) {
+            load(PlatformDestination.workItems, force)
+        } else null
+        val cap = ServerCapability.automations
+        if (!state().isDemo && cap !in state().workflow.unsupported && (!missingOnly || cap !in state().platform.loaded)) {
+            val before = state().data.automations
+            val deletes = automationDeletes.toMap()
             try {
                 val values = fetch { it.automations() }
-                update { it.copy(data = it.data.copy(automations = values)) }
+                // Do not resurrect a deleted task or discard the other reports in the same response.
+                fun removed(item: AutomationItem) = deletes[item.id] != automationDeletes[item.id]
+                if (state().data.automations == before.filterNot(::removed)) {
+                    update { it.copy(data = it.data.copy(automations = values.filterNot(::removed)),
+                        platform = it.platform.copy(loaded = it.platform.loaded + cap)) }
+                }
             } catch (e: HappyClawApiError.UnsupportedEndpoint) {
                 currentCoroutineContext().ensureActive()
                 update { it.copy(workflow = it.workflow.copy(unsupported = it.workflow.unsupported + e.capability)) }
             }
         }
-        for (automation in state().data.automations) runs(automation.id)?.join()
-        if (state().isDemo) return@command
-        // Bound parallel reads. Retiring one child must not cancel its live siblings.
-        val addresses = state().data.sessionsByWorkspace.flatMap { (ws, sessions) -> sessions.map { ws to it.id } }
-        for (batch in addresses.chunked(4)) coroutineScope {
-            val reads = batch.map { (ws, sid) -> async { readInboxSession(ws, sid) } }
-            for (read in reads) {
-                try { read.await() }
-                catch (_: SessionRetired) { currentCoroutineContext().ensureActive() }
+        if (cap !in state().workflow.unsupported) {
+            for (automation in state().data.automations) {
+                if (ServerCapability.automationRuns in state().workflow.unsupported) break
+                if (missingOnly && automation.id in state().platform.loadedRunHistories) continue
+                if (state().data.automations.any { it.id == automation.id }) runs(automation.id)?.join()
+            }
+        }
+        work?.join()
+    }
+
+    fun inbox(force: Boolean = false) = command("inbox") {
+        jobs[DECK_SOURCES]?.join()
+        val missingOnly = !force && state().workspaceListReady && freshness[DECK_SOURCES]?.let { clock() - it < 30_000L } == true
+        if (!state().isDemo && !missingOnly) refreshWorkspaces()?.join()
+        loadBriefingSources(force, missingOnly)
+        loadInboxSessions(missingOnly, errorKey = "inbox")
+    }
+
+    private suspend fun loadInboxSessions(missingOnly: Boolean, errorKey: String) {
+        if (state().isDemo) return
+        // Session changes can coalesce into this job while a page or trace is suspended. Drain
+        // new keys before finishing, but never retry failed or retired reads in the same pass.
+        val attempted = mutableSetOf<String>()
+        while (true) {
+            val current = state()
+            if (current.workspaceSync != WorkspaceSync.ready) return
+            val addresses = current.data.sessionsByWorkspace.flatMap { (ws, sessions) ->
+                sessions.mapNotNull { session ->
+                    val key = SessionAddress.runtimeJid(ws, session.id)
+                    if (!attempted.add(key) || (missingOnly && key in current.platform.loadedInboxSessions)) null
+                    else ws to session.id
+                }
+            }
+            if (addresses.isEmpty()) return
+            // Bound parallel reads. Retiring one child must not cancel its live siblings.
+            for (batch in addresses.chunked(4)) coroutineScope {
+                val reads = batch.map { (ws, sid) -> async { readInboxSession(ws, sid, missingOnly, errorKey) } }
+                for (read in reads) {
+                    try { read.await() }
+                    catch (_: SessionRetired) { currentCoroutineContext().ensureActive() }
+                }
             }
         }
     }
 
-    private suspend fun readInboxSession(ws: String, sid: String) {
+    private suspend fun readInboxSession(ws: String, sid: String, missingOnly: Boolean, errorKey: String) {
         fun AppState.isLive() = data.sessionsByWorkspace[ws]?.any { it.id == sid } == true
         if (!state().isLive()) return
         val key = SessionAddress.runtimeJid(ws, sid)
@@ -320,9 +443,12 @@ class PlatformStore(
         inboxReads[key] = job
         val revision = state().workflow.deletionRevision
         try {
-            val page = fetch { it.messages(ws, sid, null) }
+            // Reuse a chat page already hydrated by bootstrap, but still resolve pending questions.
+            val cached = state().workflow.chats[key]?.takeIf { missingOnly && it.latestPageLoaded && !it.olderPageLoaded }
+            val page = if (cached == null) fetch { it.messages(ws, sid, null) } else null
+            val messages = page?.messages ?: checkNotNull(cached).messages
             val traces = mutableMapOf<String, TurnTraceData>()
-            for (message in page.messages.asReversed()) {
+            for (message in messages.asReversed()) {
                 if (!state().isLive()) return
                 if (message.isHiddenFollowUpInTimeline || state().workflow.deletedSince(key, message.id, revision)) continue
                 if (!message.isFromMe) break
@@ -340,18 +466,22 @@ class PlatformStore(
                 if (!current.isLive()) return@update current
                 val workflow = current.workflow
                 val chat = workflow.chats[key] ?: ChatSessionState()
-                val rows = page.messages.filterNot { workflow.deletedSince(key, it.id, revision) }.map { it.copy(chatJid = key) }
+                val rows = messages.filterNot { workflow.deletedSince(key, it.id, revision) }.map { it.copy(chatJid = key) }
                 val validTraces = rows.mapNotNull { row -> traces[row.id]?.let { "$key:${row.turnId}" to it } }
-                val merged = chat.copy(messages = mergeMessageLists(rows, chat.messages, paginated = chat.olderPageLoaded),
+                val merged = if (page == null) chat else chat.copy(
+                    messages = mergeMessageLists(rows, chat.messages, paginated = chat.olderPageLoaded),
                     hasMore = page.hasMore || chat.hasMore)
-                current.copy(workflow = workflow.copy(chats = workflow.chats + (key to merged), traces = workflow.traces + validTraces))
+                current.copy(
+                    workflow = workflow.copy(chats = workflow.chats + (key to merged), traces = workflow.traces + validTraces),
+                    platform = current.platform.copy(loadedInboxSessions = current.platform.loadedInboxSessions + key),
+                )
             }
         } catch (e: CancellationException) { throw e }
         catch (e: Exception) {
             e.rethrowIfCancellation()
             currentCoroutineContext().ensureActive()
             if (e is HappyClawApiError.Unauthorized) throw e
-            edit { it.copy(errors = it.errors + ("inbox" to AppMessage(R.string.request_failed))) }
+            edit { it.copy(errors = it.errors + (errorKey to AppMessage(R.string.request_failed))) }
         } finally {
             inboxReads.remove(key, job)
         }

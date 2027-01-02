@@ -22,8 +22,15 @@ import io.happyclaw.design.HappyClawTheme
 import io.happyclaw.domain.AppearancePreferences
 import io.happyclaw.domain.CarDestination
 import io.happyclaw.domain.HappyClawAppearanceMode
+import io.happyclaw.kit.AutomationItem
+import io.happyclaw.kit.AutomationRunRecord
+import io.happyclaw.kit.ChatMessage
 import io.happyclaw.kit.CockpitSnapshot
 import io.happyclaw.kit.CockpitSnapshotStatus
+import io.happyclaw.kit.ServerCapability
+import io.happyclaw.kit.SessionInfo
+import io.happyclaw.kit.UserPublic
+import kotlinx.coroutines.CompletableDeferred
 import org.junit.Assert.*
 import org.junit.Rule
 import org.junit.Test
@@ -37,6 +44,107 @@ class CockpitContextDeckUiTest {
         theme = "android:style/Theme.Material.Light.NoActionBar",
         snapshotHandler = HtmlReportWriter(),
     )
+
+    @Test fun coldDeckLoadsOnceAfterVerificationAndShowsRadioTitleAndPendingCounts() {
+        val release = CompletableDeferred<Unit>()
+        val api = PlatformStoreTest.Fake().apply {
+            automationList = listOf(AutomationItem("a", "今日晨报"), AutomationItem("b", "昨日晨报"))
+            gate = { release.await() }
+        }
+        val service = object : AppService by api {
+            override suspend fun runs(id: String): List<AutomationRunRecord> {
+                api.hit("runs:$id")
+                return listOf(AutomationRunRecord(id, "success", summary = "签到完成",
+                    finishedAt = if (id == "a") java.time.Instant.now().toString() else "2000-01-01T00:00:00Z"))
+            }
+        }
+        var state by mutableStateOf(AppState(connection = ConnectionState.connected, workspaceSync = WorkspaceSync.ready,
+            data = StateSnapshot(sessionsByWorkspace = mapOf("ws" to listOf(SessionInfo("s", "会话")))),
+            workflow = WorkflowState(unsupported = setOf(ServerCapability.cockpitSnapshot))))
+        var mounts = 0
+        render(4, {
+            val scope = rememberCoroutineScope()
+            val store = remember { PlatformStore({ service }, { scope }, { state }, { state = it(state) }, {}) }
+            val actions = CockpitActions({}, {}) { identity, demo ->
+                mounts++
+                store.loadCockpitDeck(identity, demo)
+            }
+            HappyClawTheme(AppearancePreferences(appearanceMode = HappyClawAppearanceMode.dark), carMode = true) {
+                CompositionLocalProvider(LocalCockpitActions provides actions) {
+                    CockpitContextDeck(state, Modifier.width(348.dp), null, {}, {}, {})
+                }
+            }
+        }) { step, nodes ->
+            val texts = nodes.flatMap { node -> node.config.getOrNull(SemanticsProperties.Text).orEmpty().map { it.text } }
+            when (step) {
+                0 -> {
+                    assertEquals(0, mounts)
+                    state = state.copy(currentUser = UserPublic("u", "alice"))
+                }
+                1 -> {
+                    assertEquals(1, mounts)
+                    assertTrue("正在加载" in texts)
+                    assertFalse(texts.any { it.startsWith("0 条") || it == "0 项" })
+                    release.complete(Unit)
+                }
+                else -> {
+                    assertEquals(1, mounts)
+                    assertEquals(mapOf("automations" to 1, "workItems" to 1, "runs:a" to 1, "runs:b" to 1,
+                        "messages:ws" to 1), api.calls)
+                    assertTrue(state.briefingSourcesReady)
+                    assertTrue(texts.toString(), texts.any { it.startsWith("2 条") } && "今日晨报" in texts && "1 项" in texts)
+                    state = state.copy(wsConnected = true)
+                }
+            }
+        }
+    }
+
+    @Test fun mountedDeckReadsOnlyNewSessionsAndDistinguishesFailedSyncFromEmpty() {
+        val api = PlatformStoreTest.Fake().apply {
+            workList = emptyList()
+            messageLists = mapOf("other" to listOf(ChatMessage("report", "other#agent:s", "bot", "Bot",
+                "新增简报", java.time.Instant.now().toString(), true, sourceKind = "scheduled_task_result",
+                turnId = "t", hasTrace = true)))
+        }
+        val original = mapOf("ws" to listOf(SessionInfo("s", "当前会话")))
+        var state by mutableStateOf(AppState(connection = ConnectionState.connected, currentUser = UserPublic("u", "alice"),
+            workspaceSync = WorkspaceSync.failed, data = StateSnapshot(sessionsByWorkspace = original,
+                selectedWorkspaceJid = "ws", selectedSessionId = "s")))
+        render(5, {
+            val scope = rememberCoroutineScope()
+            val store = remember { PlatformStore({ api }, { scope }, { state }, { state = it(state) }, {}) }
+            HappyClawTheme(AppearancePreferences(appearanceMode = HappyClawAppearanceMode.dark), carMode = true) {
+                CompositionLocalProvider(LocalCockpitActions provides CockpitActions({}, {}, store::loadCockpitDeck)) {
+                    CockpitContextDeck(state, Modifier.width(348.dp), null, {}, {}, {})
+                }
+            }
+        }) { step, nodes ->
+            val texts = nodes.flatMap { node -> node.config.getOrNull(SemanticsProperties.Text).orEmpty().map { it.text } }
+            when (step) {
+                0 -> {
+                    assertTrue("请求失败，请稍后重试。" in texts)
+                    assertFalse(texts.any { it.startsWith("0 条") || it == "0 项" })
+                    assertNull(api.calls["messages:ws"])
+                    state = state.copy(workspaceSync = WorkspaceSync.ready)
+                }
+                1 -> {
+                    assertTrue(state.briefingSourcesReady)
+                    assertTrue(texts.any { it.startsWith("0 条") } && "0 项" in texts)
+                    state = state.copy(data = state.data.copy(sessionsByWorkspace = original +
+                        ("other" to listOf(SessionInfo("s", "新会话")))))
+                }
+                else -> {
+                    assertEquals("ws#agent:s", state.activeKey())
+                    assertTrue(state.briefingSourcesReady)
+                    assertTrue(texts.toString(), "Choose?" in texts && "1 项" in texts && texts.any { it.startsWith("2 条") })
+                    assertEquals(mapOf("automations" to 1, "workItems" to 1, "messages:ws" to 1,
+                        "messages:other" to 1, "trace" to 1), api.calls)
+                    state = state.copy(data = state.data.copy(sessionsByWorkspace = mapOf(
+                        "other" to listOf(SessionInfo("s", "改名 $step"))) + original))
+                }
+            }
+        }
+    }
 
     @Test fun deckRendersPartialSnapshotWithoutZeroesWorkspaceFallbackParkingAndReadOnlyInbox() {
         val base = designPreviewState().copy(isDemo = false, connection = ConnectionState.connected)

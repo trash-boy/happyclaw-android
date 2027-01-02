@@ -34,7 +34,7 @@ class PlatformStoreTest {
         override suspend fun workspaces() = HappyClawApiClient.WorkspacesWithSessions(listOf(WorkspaceGroup("ws", "workspace", "folder")), mapOf("ws" to listOf(SessionInfo("s", "session"))))
         override suspend fun agents() = emptyList<AgentProfile>()
         var automationList = emptyList<AutomationItem>()
-        override suspend fun automations() = automationList
+        override suspend fun automations(): List<AutomationItem> { hit("automations"); return automationList }
         override fun close() {}
         override suspend fun messages(ws: String, sid: String, before: String?, beforeSequence: Long?): HappyClawApiClient.MessagesPage { hit("messages:$ws"); return HappyClawApiClient.MessagesPage(messageLists[ws].orEmpty(), false) }
         override suspend fun trace(key: String, turn: String): TurnTraceData { hit("trace"); return TurnTraceData(turn, steps = listOf(StreamingStep("question", StepKind.tool, toolName = "AskUserQuestion", questions = listOf(StepQuestion("Choose?", options = listOf("A", "B")))))) }
@@ -63,7 +63,7 @@ class PlatformStoreTest {
     }
     private class Harness(test: TestScope, demo: Boolean = false) {
         val api = Fake()
-        var value = AppState(isDemo = demo, data = StateSnapshot(selectedWorkspaceJid = "ws"))
+        var value = AppState(isDemo = demo, workspaceSync = WorkspaceSync.ready, data = StateSnapshot(selectedWorkspaceJid = "ws"))
         var expired = false
         val scope = CoroutineScope(SupervisorJob() + StandardTestDispatcher(test.testScheduler))
         val store = PlatformStore({ api }, { scope }, { value }, { value = it(value) }, { expired = true }, { test.testScheduler.currentTime })
@@ -73,6 +73,212 @@ class PlatformStoreTest {
 
     private fun report(ws: String, content: String, id: String = "report") = ChatMessage(id, "$ws#agent:s", "bot", "Bot",
         content, "2026-12-06T00:01:00Z", true, sourceKind = "scheduled_task_result")
+
+    @Test fun deckWaitsForVerificationAndCoalescesWithRadioEvenForEmptyResults() = runTest {
+        val h = Harness(this)
+        val user = UserPublic("u", "alice")
+        h.store.loadCockpitDeck(0, false)
+        h.value = h.value.copy(connection = ConnectionState.connected)
+        h.store.loadCockpitDeck(0, false)
+        h.value = h.value.copy(currentUser = user, offline = true)
+        h.store.loadCockpitDeck(0, false)
+        h.value = h.value.copy(offline = false)
+        h.store.loadCockpitDeck(1, false)
+        h.store.loadCockpitDeck(0, true)
+        runCurrent()
+        assertTrue(h.api.calls.isEmpty() && h.value.platform.completed.isEmpty())
+
+        h.api.automationList = listOf(AutomationItem("a", "日报"))
+        h.api.runList = emptyList()
+        h.api.workList = emptyList()
+        val gate = CompletableDeferred<Unit>()
+        h.api.gate = { if (it == "runs") gate.await() }
+        repeat(3) { h.store.loadCockpitDeck(0, false) }
+        runCurrent()
+        val radio = async { h.store.commuteBriefing() }
+        runCurrent()
+        assertFalse(radio.isCompleted)
+        gate.complete(Unit)
+        assertTrue(radio.await().isEmpty())
+        assertTrue(h.value.briefingSourcesReady)
+        advanceTimeBy(90_000)
+        h.store.loadCockpitDeck(0, false); advanceUntilIdle()
+        assertEquals(mapOf("workItems" to 1, "automations" to 1, "runs" to 1), h.api.calls)
+        assertTrue(h.value.platform.busy.isEmpty())
+        h.scope.cancel()
+    }
+
+    @Test fun deckMergesRunEventsDuringTaskListingAndHistoryWithoutLosingReports() = runTest {
+        for (duringListing in listOf(true, false)) {
+            val h = Harness(this)
+            h.value = h.value.copy(connection = ConnectionState.connected, currentUser = UserPublic("u", "alice"))
+            val listing = CompletableDeferred<Unit>()
+            val history = CompletableDeferred<Unit>()
+            val now = java.time.Instant.now()
+            h.api.workList = emptyList()
+            h.api.automationList = listOf(AutomationItem("a", "今日晨报"))
+            h.api.runList = listOf(
+                AutomationRunRecord("active", "queued"),
+                AutomationRunRecord("ok", "success", summary = "天气晴朗", finishedAt = now.toString()),
+                AutomationRunRecord("err", "failed", failure = "未读失败"),
+            )
+            h.api.gate = { key ->
+                if (key == "automations") listing.await()
+                if (key == "runs") history.await()
+            }
+            fun push() {
+                h.store.handle(HappyClawSocketEvent.AutomationRunUpdated("a", AutomationRunRecord("active", "running")))
+                h.store.handle(HappyClawSocketEvent.AutomationRunUpdated("a", AutomationRunRecord("extra", "running")))
+            }
+            h.store.loadCockpitDeck(0, false); runCurrent()
+            assertEquals(1, h.api.calls["automations"])
+            if (duringListing) push()
+            listing.complete(Unit); runCurrent()
+            assertEquals(1, h.api.calls["runs"])
+            if (!duringListing) push()
+            assertFalse(h.value.briefingSourcesReady)
+            history.complete(Unit); advanceUntilIdle()
+            assertTrue(h.value.briefingSourcesReady)
+            assertEquals(2, h.value.briefingItems(now).size)
+            assertEquals(InboxKind.failure, h.value.inboxItems().single().kind)
+            val runs = h.value.platform.runs.getValue("a")
+            assertEquals(4, runs.size)
+            assertEquals("running", runs.single { it.id == "active" }.status)
+            assertTrue(runs.any { it.id == "extra" })
+            h.store.loadCockpitDeck(0, false); advanceUntilIdle()
+            assertEquals(h.value.briefingItems(now), h.store.commuteBriefing())
+            assertEquals(1, h.api.calls["runs"])
+            assertTrue(h.value.platform.busy.isEmpty() && h.value.platform.errors.isEmpty())
+            h.scope.cancel()
+        }
+    }
+
+    @Test fun deckRetriesIncompleteHistoryAndDeletionInvalidatesEvenLateResults() = runTest {
+        val h = Harness(this)
+        h.value = h.value.copy(connection = ConnectionState.connected, currentUser = UserPublic("u", "alice"))
+        h.api.automationList = listOf(AutomationItem("a", "晨报"))
+        h.api.failures["runs"] = IOException()
+        val event = HappyClawSocketEvent.AutomationRunUpdated("a", AutomationRunRecord("r", "running"))
+        h.store.handle(event)
+        h.store.loadCockpitDeck(0, false); advanceUntilIdle()
+        assertFalse(h.value.briefingSourcesReady)
+        assertTrue("runs:a" in h.value.platform.errors)
+        h.api.failures.clear()
+        h.store.loadCockpitDeck(0, false); advanceUntilIdle()
+        assertTrue(h.value.briefingSourcesReady)
+        assertTrue(h.value.platform.runs.getValue("a").single().isFailure)
+        assertEquals(2, h.api.calls["runs"])
+        val gate = CompletableDeferred<Unit>()
+        h.api.gate = { if (it == "runs") withContext(NonCancellable) { gate.await() } }
+        h.store.runs("a"); runCurrent()
+        h.store.handle(HappyClawSocketEvent.AutomationChanged("a", true))
+        h.store.handle(event)
+        gate.complete(Unit); advanceUntilIdle()
+        assertTrue(h.value.data.automations.isEmpty() && h.value.platform.runs.isEmpty())
+        assertTrue(h.value.platform.loadedRunHistories.isEmpty())
+        assertTrue(h.value.platform.busy.isEmpty() && h.value.platform.errors.isEmpty())
+        h.scope.cancel()
+    }
+
+    @Test fun deckDoesNotResurrectDeletedAutomationOrOverwriteNewerWorkWhileLoading() = runTest {
+        val h = Harness(this)
+        h.value = h.value.copy(connection = ConnectionState.connected, currentUser = UserPublic("u", "alice"))
+        h.api.automationList = listOf(AutomationItem("a", "已删除"), AutomationItem("b", "保留"))
+        val gate = CompletableDeferred<Unit>()
+        h.api.gate = { gate.await() }
+        h.store.loadCockpitDeck(0, false); runCurrent()
+        h.store.handle(HappyClawSocketEvent.AutomationChanged("a", true))
+        h.store.handle(HappyClawSocketEvent.WorkItemUpdated(h.api.work.copy(status = "ended")))
+        gate.complete(Unit); advanceUntilIdle()
+        assertEquals(setOf("b"), h.value.platform.runs.keys)
+        assertEquals("ended", h.value.workflow.workItems.single().status)
+        assertEquals("保留", h.value.inboxItems().single().title)
+        assertTrue(h.value.briefingSourcesReady)
+        h.scope.cancel()
+    }
+
+    @Test fun deckSkipsUnsupportedSourcesAndRetriesOnlyMissingInputsAfterFailure() = runTest {
+        val h = Harness(this)
+        h.value = h.value.copy(connection = ConnectionState.connected, currentUser = UserPublic("u", "alice"),
+            workflow = WorkflowState(unsupported = setOf(ServerCapability.cockpitSnapshot)))
+        h.api.automationList = listOf(AutomationItem("a", "日报"), AutomationItem("b", "周报"))
+        h.api.failures["runs"] = HappyClawApiError.UnsupportedEndpoint(ServerCapability.automationRuns)
+        h.api.failures["workItems"] = IOException("offline")
+        h.store.loadCockpitDeck(0, false); advanceUntilIdle()
+        assertTrue(ServerCapability.automationRuns in h.value.workflow.unsupported)
+        assertTrue("workItems" in h.value.platform.errors)
+        assertFalse(h.value.briefingSourcesReady)
+        assertTrue(h.value.platform.busy.isEmpty())
+        h.api.failures.clear()
+        repeat(2) { h.store.loadCockpitDeck(0, false); advanceUntilIdle() }
+        assertEquals(mapOf("workItems" to 2, "automations" to 1, "runs" to 1), h.api.calls)
+        assertTrue(h.value.platform.errors.isEmpty() && h.value.briefingSourcesReady)
+        assertEquals(h.api.work.title, h.value.briefingItems().single().title)
+        assertEquals(InboxKind.approval, h.value.inboxItems().single().kind)
+        h.scope.cancel()
+    }
+
+    @Test fun sessionsAddedDuringDeckOrInboxReadsAreDrainedOnceWithoutLoopingOnFailure() = runTest {
+        for (inboxFirst in listOf(false, true)) {
+            val h = Harness(this)
+            val gate = CompletableDeferred<Unit>()
+            val session = listOf(SessionInfo("s", "会话"))
+            h.value = h.value.copy(connection = ConnectionState.connected, currentUser = UserPublic("u", "alice"),
+                data = StateSnapshot(sessionsByWorkspace = mapOf("ws" to session)))
+            h.api.workList = emptyList()
+            h.api.gate = { if (it == "messages:ws") gate.await() }
+            h.api.failures["messages:ws"] = IOException()
+            h.api.messageLists = mapOf("new" to listOf(report("new", "新增简报").copy(turnId = "t", hasTrace = true)))
+            if (inboxFirst) h.store.inbox() else h.store.loadCockpitDeck(0, false)
+            runCurrent()
+            assertEquals(1, h.api.calls["messages:ws"])
+            h.value = h.value.copy(data = h.value.data.copy(sessionsByWorkspace = mapOf("ws" to session, "new" to session)))
+            repeat(2) { h.store.loadCockpitDeck(0, false) }
+            gate.complete(Unit); advanceUntilIdle()
+            assertEquals(setOf("new#agent:s"), h.value.platform.loadedInboxSessions)
+            assertEquals("Choose?", h.value.inboxItems().single().title)
+            assertFalse(h.value.briefingSourcesReady)
+            assertTrue(h.value.platform.busy.isEmpty())
+            assertEquals(mapOf("automations" to 1, "workItems" to 1, "messages:ws" to 1,
+                "messages:new" to 1, "trace" to 1), h.api.calls)
+            h.api.failures.clear()
+            h.store.loadCockpitDeck(0, false); advanceUntilIdle()
+            assertTrue(h.value.briefingSourcesReady)
+            assertEquals(2, h.api.calls["messages:ws"])
+            assertEquals(1, h.api.calls["messages:new"])
+            h.scope.cancel()
+        }
+    }
+
+    @Test fun deckBoundsSessionReadsAndRetriesOnlyFailedPagesWithUnsupportedAutomations() = runTest {
+        val h = Harness(this)
+        val gate = CompletableDeferred<Unit>()
+        val sessions = (1..6).associate { "ws$it" to listOf(SessionInfo("s", "会话")) }
+        h.value = h.value.copy(connection = ConnectionState.connected, currentUser = UserPublic("u", "alice"),
+            data = StateSnapshot(sessionsByWorkspace = sessions),
+            workflow = WorkflowState(unsupported = setOf(ServerCapability.automations, ServerCapability.workItems)))
+        h.api.failures["messages:ws1"] = IOException()
+        h.api.failures["trace"] = HappyClawApiError.UnsupportedEndpoint(ServerCapability.turnTraces)
+        h.api.messageLists = mapOf("ws2" to listOf(report("ws2", "最新摘要").copy(hasTrace = true, turnId = "t")))
+        h.api.gate = { if (it.startsWith("messages:")) gate.await() }
+        repeat(2) { h.store.loadCockpitDeck(0, false) }; runCurrent()
+        assertFalse(h.value.briefingSourcesReady)
+        assertEquals(4, h.api.calls.values.sum())
+        gate.complete(Unit); advanceUntilIdle()
+        assertFalse(h.value.briefingSourcesReady)
+        assertTrue(DECK_SOURCES in h.value.platform.errors && h.value.platform.busy.isEmpty())
+        assertTrue("最新摘要" in h.value.briefingItems().single().speech)
+        assertTrue(ServerCapability.turnTraces in h.value.workflow.unsupported)
+        h.api.failures.clear()
+        h.api.messageLists = mapOf("ws1" to listOf(report("ws1", "恢复摘要").copy(hasTrace = true, turnId = "t")))
+        h.store.loadCockpitDeck(0, false); advanceUntilIdle()
+        assertTrue(h.value.briefingSourcesReady && h.value.platform.errors.isEmpty())
+        assertEquals(2, h.value.briefingItems().size)
+        assertEquals(1, h.api.calls["trace"])
+        assertEquals(2, h.api.calls["messages:ws1"])
+        assertEquals(8, h.api.calls.values.sum())
+        h.scope.cancel()
+    }
 
     @Test fun offlineBriefingAndInboxExcludeOrphanQuestionsReportsAndRunningSessions() = runTest {
         val h = Harness(this)

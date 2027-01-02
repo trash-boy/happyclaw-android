@@ -14,6 +14,7 @@ import kotlinx.coroutines.sync.withLock
 /** Resource-backed errors keep state tests independent of Context and all UI copy localizable. */
 data class AppMessage(val resource: Int, val detail: String? = null)
 enum class ConnectionState { signedOut, authenticating, connected }
+enum class WorkspaceSync { pending, ready, failed }
 
 data class AppState(
     val identity: Long = 0,
@@ -33,6 +34,7 @@ data class AppState(
     val loadingTabs: Set<AppTab> = emptySet(),
     val refreshingTabs: Set<AppTab> = emptySet(),
     val refreshFailed: Boolean = false,
+    val workspaceSync: WorkspaceSync = WorkspaceSync.pending,
     val platform: PlatformState = PlatformState(),
     val workflow: WorkflowState = WorkflowState(),
     val demoMessages: List<ChatMessage> = emptyList(),
@@ -65,7 +67,7 @@ class AppStore(
 ) : Closeable {
     private val mutableState = MutableStateFlow(AppState(restoring = autoRestore))
     val state = mutableState.asStateFlow()
-    private val mutableAppearance = MutableStateFlow(AppearancePreferences())
+    private val mutableAppearance = MutableStateFlow(defaultAppearance())
     val appearance = mutableAppearance.asStateFlow()
     private val appearanceWrites = Channel<AppearancePreferences>(Channel.CONFLATED)
     private var appearanceEdited = false
@@ -521,9 +523,14 @@ class AppStore(
             return job
         }
         val requestIdentity = identity
+        // A completed Job can still mean a failed request or a partially cached session list.
+        var workspaceResult = WorkspaceSync.failed
         fun cleanup(job: Job?) {
             if (refreshJobs[key] != job) return
-            if (identity == requestIdentity) mutableState.update { it.copy(loadingTabs = it.loadingTabs - key, refreshingTabs = it.refreshingTabs - key) }
+            if (identity == requestIdentity) mutableState.update {
+                it.copy(loadingTabs = it.loadingTabs - key, refreshingTabs = it.refreshingTabs - key,
+                    workspaceSync = if (key == AppTab.workspaces) workspaceResult else it.workspaceSync)
+            }
             refreshJobs.remove(key)
         }
         return sessionScope.launch(start = CoroutineStart.LAZY) {
@@ -572,13 +579,15 @@ class AppStore(
                                 .withSessionData(old.data.copy(workspaces = result.workspaces, sessionsByWorkspace = sessions,
                                     selectedWorkspaceJid = ws?.jid, selectedSessionId = sid?.id))
                         }
+                        if (sessionError == null) workspaceResult = WorkspaceSync.ready
                     }
                     AppTab.agents -> { val items = client.agents(); ensureActive(); mutableState.update { it.copy(refreshFailed = false, banner = null, data = it.data.copy(agents = items)) } }
                     AppTab.automations -> {
                         try {
                             val items = client.automations()
                             ensureActive()
-                            mutableState.update { it.copy(banner = null, data = it.data.copy(automations = items)) }
+                            mutableState.update { it.copy(banner = null, data = it.data.copy(automations = items),
+                                platform = it.platform.copy(loaded = it.platform.loaded + ServerCapability.automations)) }
                             persistSnapshot()
                         } catch (e: HappyClawApiError.UnsupportedEndpoint) {
                             ensureActive()
@@ -587,7 +596,8 @@ class AppStore(
                         }
                         val work = client.workItems()
                         ensureActive()
-                        mutableState.update { it.copy(refreshFailed = false, workflow = it.workflow.copy(workItems = work)) }
+                        mutableState.update { it.copy(refreshFailed = false, workflow = it.workflow.copy(workItems = work),
+                            platform = it.platform.copy(loaded = it.platform.loaded + ServerCapability.workItems)) }
                     }
                     else -> Unit
                 }

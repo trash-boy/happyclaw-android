@@ -254,7 +254,7 @@ private fun TabContent(tab: AppTab, state: AppState, model: AppViewModel, imeOpe
         ) {
             if (tab == AppTab.platform) PlatformHub(state, model.platforms, open, imeOpen)
             else CompositionLocalProvider(
-                LocalCockpitActions provides CockpitActions(open, model::refresh, { model.platforms.cockpitSnapshot() })
+                LocalCockpitActions provides CockpitActions(open, model::refresh, model.platforms::loadCockpitDeck)
             ) {
                 WorkflowContent(tab, state, model, selectSession)
             }

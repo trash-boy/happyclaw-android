@@ -6,12 +6,17 @@ import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import io.happyclaw.domain.AppearancePreferences
+import io.happyclaw.domain.HappyClawAppearanceMode
 import io.happyclaw.kit.*
 import java.io.File
 import java.io.IOException
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.map
 import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.decodeFromJsonElement
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 
 private val Context.appearanceDataStore by preferencesDataStore("appearance")
 
@@ -26,9 +31,25 @@ class AppearanceStore(private val context: Context) : AppearanceRepository {
     }
 }
 
-internal fun decodeAppearance(raw: String?): AppearancePreferences =
-    raw?.let { runCatching { HappyClawJson.decodeFromString<AppearancePreferences>(it) }.getOrNull() }
-        ?: AppearancePreferences()
+internal fun defaultAppearance(jituo: Boolean = BuildConfig.JITUO) =
+    if (jituo) AppearancePreferences(appearanceMode = HappyClawAppearanceMode.dark) else AppearancePreferences()
+
+internal fun decodeAppearance(raw: String?, jituo: Boolean = BuildConfig.JITUO): AppearancePreferences {
+    if (raw == null) return defaultAppearance(jituo)
+    return try {
+        val fields = HappyClawJson.parseToJsonElement(raw).jsonObject
+        val saved = HappyClawJson.decodeFromJsonElement<AppearancePreferences>(fields)
+        // Legacy records can lack a mode. Explicit system is persisted too (encodeDefaults = true).
+        val mode = fields["appearanceMode"]?.jsonPrimitive?.content
+        if (jituo && HappyClawAppearanceMode.entries.none { it.name == mode }) {
+            saved.copy(appearanceMode = HappyClawAppearanceMode.dark)
+        } else saved
+    } catch (e: CancellationException) {
+        throw e
+    } catch (_: IllegalArgumentException) {
+        defaultAppearance(jituo)
+    }
+}
 
 class AppContainer(context: Context) {
     // Authenticated snapshots are account-scoped above. Avoid a shared HTTP disk cache across logins.

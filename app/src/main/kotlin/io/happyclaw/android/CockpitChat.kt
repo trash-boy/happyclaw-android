@@ -33,7 +33,7 @@ internal val LocalCockpitWindowWidth = compositionLocalOf<Dp?> { null }
 internal data class CockpitActions(
     val open: (String) -> Unit,
     val refresh: () -> Unit,
-    val loadCockpitSnapshot: () -> Unit = {},
+    val loadDeck: (Long, Boolean) -> Unit = { _, _ -> },
 )
 internal val LocalCockpitActions = compositionLocalOf<CockpitActions?> { null }
 internal data class CockpitPanes(val plan: CockpitLayoutPlan, val toggleDeck: () -> Unit)
