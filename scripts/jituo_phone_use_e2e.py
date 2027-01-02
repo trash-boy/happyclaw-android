@@ -12,7 +12,7 @@ from pathlib import Path
 from phone_use import Phone, is_tag, require
 
 PACKAGE = 'io.happyclaw.android'
-COCKPIT = '3280x1920'
+COCKPIT, COCKPIT_SPLIT, COCKPIT_NARROW = '3280x1920', '2186x1720', '1094x1720'
 FULL, SPLIT, NARROW = '2560x1600', '1706x1400', '854x1400'
 TABS = ('chat', 'workspaces', 'agents', 'automations', 'platform')
 
@@ -51,17 +51,42 @@ def mode_selected(nodes, mode):
     return node.flag('checked' if str(node.attrs.get('checkable')).lower() == 'true' else 'selected')
 
 
-def display_value(output, key):
+def display_settings(output, key):
     pattern = r'\d+x\d+' if key == 'size' else r'\d+'
-    values = dict(re.findall(rf'^(Physical|Override) {key}: ({pattern})\s*$', output, re.M))
-    require('Physical' in values and ('Override' not in output or 'Override' in values),
+    rows = re.findall(rf'^(Physical|Override) {key}: ({pattern})\s*$', output, re.M)
+    values = dict(rows)
+    require(len(rows) == len(values) and 'Physical' in values and ('Override' not in output or 'Override' in values),
             f'Unrecognized wm {key} response')
-    return values.get('Override', 'reset')
+    return values['Physical'], values.get('Override', 'reset')
+
+
+def display_value(output, key):
+    return display_settings(output, key)[1]
+
+
+def default_display(output):
+    """Read only display 0, the display changed by wm without -d."""
+    sections = re.split(r'(?m)^\s*Display:\s*mDisplayId=(\d+)\b', output)
+    if len(sections) > 1:
+        primary = [body for number, body in zip(sections[1::2], sections[2::2]) if number == '0']
+        require(len(primary) == 1, 'Missing or ambiguous default display')
+        output = primary[0]
+    sizes = re.findall(r'\bcur=(\d+x\d+)\b', output)
+    require(len(sizes) == 1, 'Missing or ambiguous current display size')
+    # DisplayFrames describes the live display, unlike individual window rotations.
+    rotations = re.findall(r'\bDisplayFrames\b[^\n]*?\br=(\w+)', output)
+    if not rotations:
+        rotations = re.findall(r'\b(?:mDisplayRotation|mRotation|rotation)[= ]+(\w+)', output)
+    values = {'0': 0, '1': 1, '2': 2, '3': 3,
+              'ROTATION_0': 0, 'ROTATION_90': 1, 'ROTATION_180': 2, 'ROTATION_270': 3}
+    turns = {values.get(rotation) for rotation in rotations}
+    require(len(turns) == 1 and None not in turns, 'Missing or ambiguous display rotation')
+    return sizes[0], turns.pop()
 
 
 def layout(nodes, size, typing=False):
     width, height = map(int, size.split('x'))
-    narrow = size == NARROW
+    narrow = size in (NARROW, COCKPIT_NARROW)
     if has(nodes, 'chat.settings') == typing or has(nodes, 'chat.appearance') == typing:
         return False
     if narrow:
@@ -207,16 +232,30 @@ class Suite:
 
     def wm(self, key, value):
         self.phone.shell('wm', key, value)
-        output = self.phone.shell('wm', key)
-        override = display_value(output, key)
+        physical, override = display_settings(self.phone.shell('wm', key), key)
         # Android omits an override that equals the physical panel setting.
-        require(override == value or (override == 'reset' and f'Physical {key}: {value}' in output.splitlines()),
+        require(override == value or (override == 'reset' and physical == value),
                 f'wm {key} did not apply')
 
     def resize(self, size):
+        def display():
+            return default_display(self.phone.shell('dumpsys', 'window', 'displays'))
+
         def change():
+            _, rotation = display()
+            # wm uses the physical panel's rotation-0 axes, even for portrait splits.
+            base = 'x'.join(reversed(size.split('x'))) if rotation in (1, 3) else size
             self.wm('density', '320')
-            self.wm('size', size)
+            self.wm('size', base)
+            # WindowManager may still report the previous configuration briefly.
+            deadline = time.monotonic() + 5
+            while True:
+                current, actual_rotation = display()
+                if current == size:
+                    return
+                require(time.monotonic() < deadline,
+                        f'Expected cur={size}, got cur={current} (rotation={actual_rotation}, wm size {base})')
+                time.sleep(.25)
         self.step(size, change, lambda n: layout(n, size))
 
     def tc01(self):
@@ -224,7 +263,7 @@ class Suite:
         if has(self.phone.tree(), 'chat.deck.toggle'):
             self.tap('chat.deck.toggle', lambda n: not has(n, 'chat.deck') and has(n, 'chat.timeline'))
             self.tap('chat.deck.toggle', lambda n: has(n, 'chat.deck') and layout(n, COCKPIT))
-        for size in (FULL, SPLIT, NARROW):
+        for size in (COCKPIT_SPLIT, COCKPIT_NARROW, FULL, SPLIT, NARROW):
             self.resize(size)
         self.step('reset viewport', lambda: (self.wm('size', 'reset'), self.wm('density', 'reset')),
                   lambda n: has(n, 'composer.input'))
@@ -422,13 +461,13 @@ class Suite:
             for key in ('收起键盘', '展开会话列表'):
                 if has(nodes, key):
                     nodes = self.tap(key, lambda n: not has(n, key))
-        except Exception as exc:
-            self.report['errors'].append(f'overlay cleanup: {exc}')
+        except (Exception, KeyboardInterrupt) as exc:
+            self.report['errors'].append(f'overlay cleanup: {type(exc).__name__} {exc}')
         for key, original in self.report.get('display', {}).items():
             try:
                 self.wm(key, original)
-            except Exception as exc:
-                self.report['errors'].append(f'restore {key}: {exc}')
+            except (Exception, KeyboardInterrupt) as exc:
+                self.report['errors'].append(f'restore {key}: {type(exc).__name__} {exc}')
         if self.pid:
             try:
                 self.step('restored display', None, lambda n: has(n, 'nav.tab.chat'))
@@ -442,7 +481,9 @@ class Suite:
             self.pid = self.phone.shell('pidof', PACKAGE)
             require(self.pid.isdigit(), 'Start the test session before running')
             self.step('foreground chat', None, lambda n: selected(n, 'chat') and has(n, 'composer.voice'))
-            self.report['display'] = {k: display_value(self.phone.shell('wm', k), k) for k in ('size', 'density')}
+            physical, original = display_settings(self.phone.shell('wm', 'size'), 'size')
+            self.report['physicalSize'] = physical
+            self.report['display'] = {'size': original, 'density': display_value(self.phone.shell('wm', 'density'), 'density')}
             self.save()
             for i in range(1, 10):
                 self.case = f'TC{i:02}'
@@ -465,7 +506,7 @@ def interrupt(*_):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--device', required=True, help='android:<serial>')
+    parser.add_argument('--device', required=True, help='android:<hardware-serial> or android:<ip>:<port>')
     parser.add_argument('--output', type=Path, required=True, help='new private directory')
     parser.add_argument('--disposable-pending', action='store_true', help='allow clearing the single synthetic pending recording')
     parser.add_argument('--updates', choices=['enabled', 'disabled'], default='enabled')

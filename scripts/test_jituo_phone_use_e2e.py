@@ -7,9 +7,9 @@ import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from jituo_phone_use_e2e import (COCKPIT, FULL, SPLIT, NARROW, TABS, Suite, briefing_ready,
-                                countdown, display_value, layout, matches_key, mode_selected,
-                                progress, selected)
+from jituo_phone_use_e2e import (COCKPIT, COCKPIT_SPLIT, COCKPIT_NARROW, FULL, SPLIT, NARROW,
+                                TABS, Suite, briefing_ready, countdown, default_display, display_value,
+                                layout, matches_key, mode_selected, progress, selected)
 from phone_use import Node, Phone, elements, is_tag, selection_confirmed
 
 
@@ -27,7 +27,7 @@ def tabs(active='chat', narrow=False):
 
 
 def chat(size, ime=False):
-    narrow = size == NARROW
+    narrow = size in (NARROW, COCKPIT_NARROW)
     nodes = [] if narrow and ime else tabs(narrow=narrow)
     nodes += [node('composer.' + tag) for tag in ('input', 'voice', 'action')]
     if ime:
@@ -40,7 +40,26 @@ def chat(size, ime=False):
 
 
 class ProtocolTest(unittest.TestCase):
-    def local_phone(self, selection, *responses):
+    def setUp(self):
+        run = patch('phone_use.subprocess.run')
+        self.run_adb = run.start()
+        self.addCleanup(run.stop)
+        self.transports = {'fixture': 'fixture'}
+
+        def response(command, **kwargs):
+            if command == ['adb', 'devices']:
+                lines = [f'{serial}\tdevice' for serial in self.transports]
+                return Mock(stdout='List of devices attached\n' + '\n'.join(lines))
+            serial = command[2]
+            self.assertEqual(['adb', '-s', serial, 'shell'], command[:4])
+            if command[4:] == ['getprop', 'ro.serialno']:
+                return Mock(stdout=self.transports[serial] + '\n')
+            self.assertEqual(['pidof', 'test'], command[4:])
+            return Mock(stdout='42')
+
+        self.run_adb.side_effect = response
+
+    def local_phone(self, selection, *responses, requested='fixture'):
         # Mirror the local tools/list contract, including tools with no properties.
         schemas = {'phone_select_device': ['device'], 'phone_list_elements': ['limit', 'filter'],
                    'phone_tap_element': ['text', 'match', 'index', 'id'], 'phone_screenshot': ['x', 'y', 'width', 'height']}
@@ -48,13 +67,78 @@ class ProtocolTest(unittest.TestCase):
                   'required': {'phone_select_device': ['device'], 'phone_tap_element': ['text']}.get(name, []),
                   'additionalProperties': False}} for name, fields in schemas.items()]
         tools.append({'name': 'phone_status', 'inputSchema': {'type': 'object'}})
-        phone = Phone('fixture')
-        phone.shell = Mock(side_effect=AssertionError('Unexpected shell call'))
+        phone = Phone(requested)
+        if requested == 'fixture':
+            phone.shell = Mock(side_effect=AssertionError('Unexpected shell call'))
         phone.rpc = Mock(side_effect=[{}, None, {'tools': tools}, selection, *responses])
-        with patch('phone_use.subprocess.Popen'):
+        with patch('phone_use.subprocess.Popen') as spawn:
             phone.__enter__()
+            self.assertEqual(phone.adb_serial, spawn.call_args.kwargs['env']['ANDROID_SERIAL'])
         self.addCleanup(phone.close)
         return phone
+
+    def test_wifi_and_usb_bind_mcp_and_shell_to_one_device(self):
+        hardware, endpoint = '613afbe5', '192.168.0.109:35463'
+        mdns = 'adb-613afbe5-abc._adb-tls-connect._tcp.'
+        for requested, transport, confirmed in (
+            (hardware, hardware, hardware), (hardware, endpoint, hardware), (hardware, mdns, hardware),
+            (endpoint, endpoint, hardware), (endpoint, endpoint, endpoint), (mdns, mdns, hardware),
+        ):
+            with self.subTest(requested=requested, transport=transport, confirmed=confirmed):
+                self.transports = {'other': 'other', transport: hardware}
+                reply = {'content': [{'type': 'text', 'text': f'已经在控制 24018RPACC (android, android:{confirmed})'}]}
+                phone = self.local_phone(reply, {}, requested=requested)
+                self.assertEqual(transport, phone.adb_serial)
+                self.assertEqual('android:613afbe5', phone.mcp_device_id)
+                phone.call('phone_screenshot')
+                self.assertEqual({'name': 'phone_select_device', 'arguments': {'device': 'android:613afbe5'}},
+                                 phone.rpc.call_args_list[-2].args[1])
+                self.assertEqual('42', phone.shell('pidof', 'test'))
+                self.assertEqual(['adb', '-s', transport, 'shell', 'pidof', 'test'], self.run_adb.call_args.args[0])
+
+    def test_wifi_rejects_ambiguous_missing_or_invalid_binding_before_mcp(self):
+        hardware, endpoint = '613afbe5', '192.168.0.109:35463'
+        for requested, devices in (
+            (hardware, {endpoint: hardware + '2'}), (hardware, {hardware: 'wrong'}),
+            (endpoint, {'192.168.0.109:35464': hardware}), (hardware, {}),
+            (endpoint, {endpoint: ''}), (endpoint, {endpoint: 'unknown'}),
+            (endpoint, {endpoint: 'other\n613afbe5'}),
+            (endpoint, {hardware: hardware, endpoint: hardware}),
+            (endpoint, {hardware: 'wrong', endpoint: hardware}),
+            (hardware, {endpoint: hardware, '192.168.0.110:34567': hardware}),
+        ):
+            with self.subTest(requested=requested, devices=devices), patch('phone_use.subprocess.Popen') as spawn:
+                self.transports = devices
+                with self.assertRaises(RuntimeError):
+                    Phone(requested).__enter__()
+                spawn.assert_not_called()
+        for state in ('offline', 'unauthorized'):
+            self.run_adb.side_effect = [Mock(stdout=f'{endpoint}\t{state}\n')]
+            with patch('phone_use.subprocess.Popen') as spawn, self.assertRaisesRegex(RuntimeError, 'offline'):
+                Phone(endpoint).__enter__()
+            spawn.assert_not_called()
+
+    def test_wifi_confirmation_checks_every_id_and_blocks_followup_calls(self):
+        endpoint = '192.168.0.109:35463'
+        self.transports = {endpoint: '613afbe5'}
+        verified = {'ok': True, 'deviceId': 'android:613afbe5', 'serial': endpoint}
+        phone = self.local_phone({'structuredContent': verified}, {}, requested=endpoint)
+        phone.call('phone_screenshot')
+        self.assertTrue(phone.selected)
+        for reply in (
+            {'structuredContent': dict(verified, serial='other')},
+            {'structuredContent': dict(verified, deviceId='android:other')},
+            {'structuredContent': verified, 'content': [{'type': 'text', 'text': '已切换到 android:other'}]},
+            {'content': [{'type': 'text', 'text': '已经在控制 Pad (android, android:613afbe52)'}]},
+            {'content': [{'type': 'text', 'text': f'已切换到 android:{endpoint} (android:613afbe5)'}]},
+        ):
+            with self.subTest(reply=reply):
+                phone = self.local_phone(reply, requested=endpoint)
+                with self.assertRaisesRegex(RuntimeError, 'confirm'):
+                    phone.listing()
+                with self.assertRaisesRegex(RuntimeError, 'previously failed'):
+                    phone.call('phone_screenshot')
+                self.assertEqual('phone_select_device', phone.rpc.call_args.args[1]['name'])
 
     def test_local_device_selected_once_and_identifier_is_not_a_row_index(self):
         phone = self.local_phone({'content': [{'type': 'text', 'text': '已切换到平板 (android:fixture)'}]},
@@ -267,6 +351,81 @@ class AcceptanceTest(unittest.TestCase):
         for size in (FULL, SPLIT, NARROW):
             self.assertTrue(layout(chat(size), size))
         self.assertFalse(layout(chat(NARROW), FULL))
+
+    def test_default_display_ignores_external_screens_and_rejects_unknown_rotation(self):
+        external = 'Display: mDisplayId=7\n  cur=3280x1920 rotation=0\n'
+        primary = ('Display: mDisplayId=0 (organized)\n  init=2032x3048 cur=3048x2032 app=3048x1900\n'
+                   '  DisplayFrames w=3048 h=2032 r=ROTATION_90\n')
+        for output in (external + primary, primary + external):
+            self.assertEqual(('3048x2032', 1), default_display(output))
+        for output in ('', external, 'cur=3048x2032', 'rotation=1', 'cur=3048x2032 rotation=4',
+                       'cur=3048x2032 rotation=1 rotation=0', primary + primary):
+            with self.subTest(output=output), self.assertRaises(RuntimeError):
+                default_display(output)
+
+    def test_tc01_rotated_pad_runs_both_matrices_and_resets_native_axes(self):
+        physical = {'size': '2032x3048', 'density': '360'}
+        overrides = {}
+        writes = []
+        viewports = [COCKPIT, COCKPIT_SPLIT, COCKPIT_NARROW, FULL, SPLIT, NARROW]
+
+        def shell(command, *args):
+            if command == 'wm':
+                key = args[0]
+                if len(args) == 2:
+                    writes.append(args)
+                    if args[1] == 'reset':
+                        overrides.pop(key, None)
+                    else:
+                        overrides[key] = args[1]
+                    return ''
+                output = f'Physical {key}: {physical[key]}'
+                return output + (f'\nOverride {key}: {overrides[key]}' if key in overrides else '')
+            if command == 'dumpsys':
+                self.assertEqual(('window', 'displays'), args)
+                w, h = overrides.get('size', physical['size']).split('x')
+                return f'Display: mDisplayId=0\n  init=2032x3048 cur={h}x{w}\n  mRotation=ROTATION_90'
+            return {'date': self.suite.start, 'pidof': '42', 'logcat': ''}[command]
+
+        self.phone.shell.side_effect = shell
+        self.phone.tree.side_effect = [chat(FULL), chat(COCKPIT)] + [chat(s) for s in viewports] + [chat(FULL)] * 3
+        for i in range(2, 10):
+            setattr(self.suite, f'tc{i:02}', Mock())
+        self.assertTrue(self.suite.run(), self.suite.report['errors'])
+        self.assertEqual('2032x3048', self.suite.report['physicalSize'])
+        self.assertEqual(['1920x3280', '1720x2186', '1720x1094', '1600x2560', '1400x1706', '1400x854',
+                          'reset', 'reset'], [value for key, value in writes if key == 'size'])
+        self.assertEqual(['320'] * 6 + ['reset', 'reset'], [value for key, value in writes if key == 'density'])
+        self.assertEqual([('size', 'reset'), ('density', 'reset')], writes[-2:])
+        self.assertEqual({}, overrides)
+        self.assertFalse(layout(chat(COCKPIT_NARROW), COCKPIT_SPLIT))
+        self.assertFalse(layout(chat(COCKPIT_SPLIT), COCKPIT_NARROW))
+
+    def test_resize_rechecks_rotation_and_waits_for_live_display(self):
+        self.suite.wm = Mock()
+        self.phone.tree.return_value = chat(FULL)
+        for rotation, base in [(0, FULL), (1, '1600x2560'), (2, FULL), (3, '1600x2560')]:
+            old = f'cur=3048x2032 rotation={rotation}'
+            self.phone.shell.side_effect = [old, old, f'cur={FULL} rotation={rotation}', '42', '']
+            with patch('jituo_phone_use_e2e.time.sleep') as sleep:
+                self.suite.resize(FULL)
+            sleep.assert_called_once()
+            self.suite.wm.assert_called_with('size', base)
+
+    def test_wrong_logical_size_fails_despite_wm_and_restores_original_overrides(self):
+        self.phone.tree.return_value = chat(FULL)
+        self.phone.shell.side_effect = [self.suite.start, '42', '42', '',
+            'Physical size: 2032x3048\nOverride size: 1800x2700', 'Physical density: 360\nOverride density: 300',
+            'cur=2700x1800 rotation=1', '', 'Physical density: 360\nOverride density: 320',
+            '', 'Physical size: 2032x3048\nOverride size: 1920x3280', 'cur=1920x3280 rotation=0', '42', '',
+            '', 'Physical size: 2032x3048\nOverride size: 1800x2700', '', 'Physical density: 360\nOverride density: 300',
+            '42', '']
+        with patch('jituo_phone_use_e2e.time.monotonic', side_effect=[0, 0, 6, 7]):
+            self.assertFalse(self.suite.run())
+        self.assertIn('Expected cur=3280x1920, got cur=1920x3280', self.suite.report['errors'][0])
+        self.assertEqual([('wm', 'density', '320'), ('wm', 'size', '1920x3280'),
+                          ('wm', 'size', '1800x2700'), ('wm', 'density', '300')],
+                         [c.args for c in self.phone.shell.call_args_list if c.args[0] == 'wm' and len(c.args) == 3])
 
     def test_tc02_requires_ime_chrome_and_visible_controls(self):
         for size in (FULL, NARROW):
